@@ -129,7 +129,7 @@ position = "2 0 0";
             models = root / 'models'; models.mkdir(); (models / 'shared.json').write_text('{}')
             install = SimpleNamespace(find=lambda *a: None, converted={}, datablocks=lambda *a: {name: {'shape': 'shared'} for name in ('prop', 'armor', 'humantownbot')})
             index = dict(blockMap=[0], materialList='test.dml', unit=1, columns=1, rows=1)
-            block = dict(size=1, heights=struct.pack('<4f', 0, 0, 0, 0), materials=b'', light=b'', lightWidth=2)
+            block = dict(size=1, heights=struct.pack('<4f', 0, 0, 0, 0), materials=bytes(2), light=bytes(8), lightWidth=2)
             dml = SimpleNamespace(load_binary=lambda _: None, materials=[])
             with patch.object(t1, 'mission_resources', return_value=([], {}, [], [], lambda _: b'')), \
                     patch.object(t1, 'read_terrain_index', return_value=index), \
