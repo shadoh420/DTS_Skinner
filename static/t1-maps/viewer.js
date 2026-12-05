@@ -63,7 +63,8 @@ window.addEventListener('DOMContentLoaded', async () => {
   async function buildTerrain(terrain) {
     const [heightData, squareData, lightData] = await Promise.all(['heights.bin', 'materials.bin', 'light.bin']
       .map(async name => (await get(`${data}maps/${mapId}/${name}`)).arrayBuffer()));
-    const heights = new Float32Array(heightData), squares = new Uint8Array(squareData), light = new Uint16Array(lightData);
+    const heights = new Float32Array(heightData), light = new Uint16Array(lightData);
+    const squares = terrain.wideMaterials ? new Uint16Array(squareData) : new Uint8Array(squareData);
     // A pack with pieces draws a k x k piece of its slot's texture on each square (pieces.bin: piece index, row-major from the top).
     const pieces = terrain.pieces && new Uint8Array(await (await get(`${data}maps/${mapId}/pieces.bin`)).arrayBuffer());
     const size = terrain.squares, unit = terrain.unit, lightStep = (terrain.lightWidth - 1) / size;

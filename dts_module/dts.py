@@ -216,6 +216,13 @@ class dts:
                 kv = helper.get_int(data, curr_data_index)      # u4
                 mat_idx = helper.get_int(data, curr_data_index) # u4
                 self.keyframes.append(dts_key_frames(pos, kv, mat_idx))
+        elif self.version == 9:
+            for _ in range(self.num_keyframes):
+                pos, key, material, flags = struct.unpack_from('<fIHBx', data, curr_data_index[0])
+                curr_data_index[0] += 12
+                if key > 1048575:
+                    raise ValueError('DTS v9 keyframe value out of range')
+                self.keyframes.append(dts_key_frames(pos, key, material, flags & 15))
         elif self.version >= 8: # Kaitai: keyframe (f4, u2, u2)
             for _ in range(self.num_keyframes):
                 pos = helper.get_float(data, curr_data_index)      # f4
@@ -505,10 +512,13 @@ class dts_sub_sequence:
         self.first_key_frame = first_key_frame
 
 class dts_key_frames:
-    def __init__(self, position, key_value, mat_index):
+    def __init__(self, position, key_value, mat_index, flags=None):
         self.position = position
         self.key_value = key_value
-        self.mat_index = mat_index
+        # mat_index is the packed legacy word used by existing track readers.
+        self.material_slot = mat_index & 0xfff if flags is None else mat_index
+        self.mat_index = mat_index if flags is None else (
+            (mat_index & 0xfff) | sum(0x8000 >> bit for bit in range(4) if flags & (1 << bit)))
 
 class dts_transform:
     def __init__(self, rotate_quat, translate_vec, scale_vec): # Changed params for clarity

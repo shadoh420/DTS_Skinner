@@ -209,6 +209,17 @@ def read_block(data, offset, size, compression):
     return bytes(output)
 
 
+def unpack_wide_materials(raw):
+    # Disk cells have no padding. Map packs use equal-width flag/index pairs.
+    cells = np.frombuffer(raw, dtype=[('flags', 'u1'), ('index', '<u2')])
+    pairs = np.empty((len(cells), 2), dtype='<u2')
+    pairs[:, 0], pairs[:, 1] = cells['flags'], cells['index']
+    holes = cells['index'] >= 4096  # Includes Joe's 0xffff NoMaterial.
+    pairs[holes, 0] |= 8
+    pairs[holes, 1] = 0xffff
+    return pairs
+
+
 def read_terrain_block(data):
     """GBLK terrain block: heights, material (flags, index) pairs and 4-bit RGB lightmap.
 
@@ -217,7 +228,7 @@ def read_terrain_block(data):
     as raw top and bottom rows with the rows between delta-coded along the row (Terrain/Code/grdBlock.cpp GridBlock::read).
     """
     magic, _, version, _, _, light_scale, lowest, highest, size_x, size_y = struct.unpack_from('<4sIi16siiffii', data)
-    if magic != b'GBLK' or version not in (0, 3, 4, 5) or size_x != size_y or light_scale < 0:
+    if magic != b'GBLK' or version not in (0, 3, 4, 5, 6) or size_x != size_y or light_scale < 0:
         raise ValueError('Unsupported terrain block')
     offset = 52
 
@@ -254,7 +265,9 @@ def read_terrain_block(data):
     tolerance = 1 if version == 3 else .01  # Byte steps lose a little height; the stored range is the source's.
     if abs(min(values) - lowest) > tolerance or abs(max(values) - highest) > tolerance:
         raise ValueError('Decoded terrain heights do not match the block height range')
-    materials = compressed(size_x ** 2 * 2)
+    materials = compressed(size_x ** 2 * (3 if version == 6 else 2))
+    if version == 6:
+        materials = unpack_wide_materials(materials).tobytes()
     for _ in range(11 if version else 0):  # Pin maps: level-of-detail hints, unused here.
         offset += 2 + struct.unpack_from('<H', data, offset)[0]
     light_width = (size_x << light_scale) + 1
@@ -263,7 +276,8 @@ def read_terrain_block(data):
         raise ValueError('Unexpected terrain block layout')
     if not version and not any(light[1::2]):  # Raw blocks light with one 8-bit level per word; widen it to 4:4:4:4 grey.
         light = b''.join(struct.pack('<H', (level >> 4) * 0x1111) for level in light[::2])
-    return {'size': size_x, 'heights': heights, 'materials': materials, 'lightWidth': light_width, 'light': light}
+    return {'size': size_x, 'heights': heights, 'materials': materials, 'lightWidth': light_width, 'light': light,
+            **({'wideMaterials': True} if version == 6 else {})}
 
 
 def read_terrain_index(data):
@@ -810,6 +824,11 @@ def export_mounted_interior(stem, source, read, texture_png):
         return model
 
 
+def terrain_material_pairs(block):
+    dtype = '<u2' if block.get('wideMaterials') else 'u1'
+    return np.frombuffer(block['materials'], dtype).reshape(block['size'], block['size'], 2)
+
+
 def stitch_terrain(index, read_block):
     """A terrain of several different blocks (Starsiege: a 12 x 12 grid of 32 blocks) as one block: the grid's
     heights, materials and lightmaps laid side by side, neighbours sharing their edge rows. Rows run along file y."""
@@ -822,18 +841,19 @@ def stitch_terrain(index, read_block):
     if rows != columns:
         raise ValueError('Only square terrain grids are supported')
     heights = np.zeros((rows * size + 1, columns * size + 1), '<f4')
-    materials = np.zeros((rows * size, columns * size), '<u2')
+    wide = any(block.get('wideMaterials') for block in blocks.values())
+    materials = np.zeros((rows * size, columns * size, 2), '<u2' if wide else 'u1')
     light = np.zeros((rows * step + 1, columns * step + 1), '<u2')
     for row in range(rows):
         for column in range(columns):
             block = blocks[index['blockMap'][row * columns + column]]
             heights[row * size:(row + 1) * size + 1, column * size:(column + 1) * size + 1] = \
                 np.frombuffer(block['heights'], '<f4').reshape(size + 1, size + 1)
-            materials[row * size:(row + 1) * size, column * size:(column + 1) * size] = np.frombuffer(block['materials'], '<u2').reshape(size, size)
+            materials[row * size:(row + 1) * size, column * size:(column + 1) * size] = terrain_material_pairs(block)
             light[row * step:(row + 1) * step + 1, column * step:(column + 1) * step + 1] = \
                 np.frombuffer(block['light'], '<u2').reshape(light_width, light_width)
     return {'size': rows * size, 'heights': heights.tobytes(), 'materials': materials.tobytes(), 'lightWidth': rows * step + 1,
-            'light': light.tobytes()}
+            'light': light.tobytes(), **({'wideMaterials': True} if wide else {})}
 
 
 def import_mission(install, mission_path, root, model_dir=ROOT / 'static/model_json', mission=None):
@@ -898,7 +918,9 @@ def import_mission(install, mission_path, root, model_dir=ROOT / 'static/model_j
         index = {**index, 'columns': 1, 'rows': 1}
     # The block's own size is used: its arrays prove it, while some editors write a wrong detail count in the index.
     terrain_materials, textures = material_names(index['materialList']), {}
-    for slot in sorted(set(block['materials'][1::2])):
+    for slot in np.unique(terrain_material_pairs(block)[:, :, 1]).tolist():
+        if slot == 0xffff:
+            continue
         stored = texture(terrain_materials[slot]) if slot < len(terrain_materials) else None
         if stored:
             textures[slot] = stored
@@ -1170,7 +1192,7 @@ def import_mission(install, mission_path, root, model_dir=ROOT / 'static/model_j
         'id': map_id(mission_path.stem), 'mission': mission_path.stem, 'type': kind[1] if kind else '',
         'terrain': {'squares': block['size'], 'unit': index['unit'], 'columns': index['columns'], 'rows': index['rows'],
                     'position': floats(terrain_node.get('position', '0 0 0')), 'lightWidth': block['lightWidth'],
-                    'textures': textures,
+                    'textures': textures, **({'wideMaterials': True} if block.get('wideMaterials') else {}),
                     'visibleDistance': float(terrain_node.get('visibledistance', 500)),
                     'hazeDistance': float(terrain_node.get('hazedistance', 250)),
                     # The viewer draws haze the way DarkStar does (see applySettings); other games' packs leave this out.
