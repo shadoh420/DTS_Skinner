@@ -1,9 +1,10 @@
-import helper
-import tribes_lzh
-import volumer
+from pathlib import Path
+
+if __package__:
+    from . import helper
+else:
+    import helper
 import numpy as np
-import cv2 as cv
-import csv
 
 
 class terrain:
@@ -91,36 +92,36 @@ class terrain:
             print(f"Bov hasn't implemented v{gblk_version} yet...1 Rick0 compression, 2 pin maps, 3 high res light")
             return
 
-        # heightmap decompression
-        self.heightmap = np.zeros((self.size_y + 1, self.size_x + 1), np.single)
-        decomp, size, bytes_read = tribes_lzh.read_compress_block(data, curr_data_index[0])
-        curr_data_index[0] += bytes_read
-        decomp_index = [0]
-        for i in reversed(range(0, self.size_y + 1)):
-            self.heightmap[i:i+1] = helper.get_float_array(decomp, self.size_x + 1, decomp_index)
+        from tools.import_t1_map import lzh_expand, unpack_wide_materials
 
-        # material information
-        self.mat_flags = np.zeros((self.size_y, self.size_x), np.uint8)
-        self.mat_index = np.zeros((self.size_y, self.size_x), np.uint8)
-        decomp, size, bytes_read = tribes_lzh.read_compress_block(data, curr_data_index[0])
-        curr_data_index[0] += bytes_read
-        for i in range(0, self.size_y):
-            self.mat_flags[i:i+1, 0:] = [list(decomp[2 * (self.size_y - i - 1) * self.size_x: 2 * ((self.size_y - i - 1) + 1) * self.size_x: 2])]
-            self.mat_index[i:i+1, 0:] = [list(decomp[2 * (self.size_y - i - 1) * self.size_x + 1: 2 * ((self.size_y - i - 1) + 1) * self.size_x: 2])]
+        def compressed(expected):
+            if helper.get_int(data, curr_data_index) != expected:
+                raise ValueError('Unexpected terrain block layout')
+            raw, consumed = lzh_expand(data, curr_data_index[0], expected)
+            curr_data_index[0] += consumed
+            return raw
 
-        # There are pin maps and light scale stuff...but I don't think there is much use for it
+        heights = compressed((self.size_x + 1) * (self.size_y + 1) * 4)
+        self.heightmap = np.frombuffer(heights, '<f4').reshape(self.size_y + 1, self.size_x + 1)[::-1].copy()
+        wide = gblk_version == 6
+        raw = compressed(self.size_x * self.size_y * (3 if wide else 2))
+        cells = unpack_wide_materials(raw) if wide else np.frombuffer(raw, 'u1')
+        cells = cells.reshape(self.size_y, self.size_x, 2)[::-1]
+        self.mat_flags = cells[:, :, 0].astype(np.uint8)
+        self.mat_index = cells[:, :, 1].copy()
         return True
 
     def load_file(self, file, file_name_extension = b".ted"):
-        if file[-3:] == 'vol':
-            volume = volumer.volumer()
-            volume.load_file(file)
-            return self.load_binary(volume.get_file_data(file_name_extension, True))
-        if file[-3:] == 'ted':
-            volume = volumer.volumer()
-            volume.load_file(file)
-            self.load_dtf_binary(volume.get_file_data(b'.dtf', True))
-            return self.load_binary(volume.get_file_data(b'.dtb', True))
+        path = Path(file)
+        if path.suffix.lower() in ('.ted', '.vol'):
+            from tools.import_t1_map import open_volume
+            members = open_volume(path)
+            def first(suffix):
+                return next(reader for name, reader in members.items() if name.endswith(suffix))()
+            if path.suffix.lower() == '.ted':
+                self.load_dtf_binary(first('.dtf'))
+                return self.load_binary(first('.dtb'))
+            return self.load_binary(first(file_name_extension.decode().lower()))
 
         print("For a full solution for terrain load a ted file or a vol file with a ted file inside of it."
               "Otherwise you will get partial information")
@@ -170,6 +171,7 @@ class terrain:
         return res
 
     def render_material_image(self, dml, material_size=128):
+        import cv2 as cv
         # reading in all image files from lush.dml
         mat_image = []
         for mat in dml.materials:
@@ -181,6 +183,8 @@ class terrain:
         for pos_y in range(0, self.size_y):
             for pos_x in range(0, self.size_x):
                 mat_index = self.mat_index[pos_y, pos_x]
+                if mat_index == 0xffff:
+                    continue
                 flag = self.mat_flags[pos_y, pos_x] & 7
                 current_image = np.copy(mat_image[mat_index])
 
@@ -201,6 +205,7 @@ class terrain:
 
     #In theory Tribes actually has an internal shadow mask for the terrain textures, but in this case I want a better command map
     def get_shadow_mask_image(self, height_map, shadow_pronounceness = 5, max_shade = 0.5):
+        import cv2 as cv
         grad_kernel_h = np.array([[1, -1]])
         grad_kernel_v = np.array([[1], [-1]])
         height_grad_map_h = np.abs(cv.filter2D(src=height_map, ddepth=cv.CV_32F, kernel=grad_kernel_h))

@@ -261,7 +261,7 @@ def load_animated_model(name, source_path, preview_data, only=None):
                                              times=times, duration=duration,
                                              loop=bool(sequence.cyclic), interpolation='LINEAR'))
         first = sequence.first_ifl_subsequence
-        ifl = [[(float(key.position) * duration, key.mat_index & 0x0fff, key.key_value)
+        ifl = [[(float(key.position) * duration, key.material_slot, key.key_value)
                 for key in shape.keyframes[sub.first_key_frame:sub.first_key_frame + sub.num_key_frames]]
                for sub in shape.sub_sequences[first:first + sequence.num_ifl_subsequences]]
         if ifl:
