@@ -1,5 +1,7 @@
 # Store text files with LF line endings whatever the committing tool wrote (app.py came in with CRLF once).
 * text=auto
+# The native build's shell scripts stay LF in checkouts too: sh reads a CRLF script's \r as part of each command.
+/native/**/*.sh text eol=lf
 # Keep the imported image catalog out of ordinary Git object history.
 /static/textures/t2/*.png filter=lfs diff=lfs merge=lfs -text
 # Preserve generated upstream shader/script literals and license notices verbatim.
