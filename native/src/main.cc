@@ -1,0 +1,3486 @@
+// DTS Skinner native: a Tribes 1 DTS viewer/skinner in one executable.
+//   skinner [model.dts] [--library DIR] [--textures DIR] [--slot N=image]... [--view WxH] [--settings FILE]   open the window
+//   skinner --export-glb OUT.glb model.dts [--textures DIR] [--slot N=image]... [--xform N=90xy]...         no window
+//   skinner --export-obj OUT.zip model.dts [--textures DIR] [--slot N=image]... [--xform N=90xy]...         no window
+//   skinner --list DIR [--meta]               print the library scan (models, families, textures [size, hue])
+//   skinner --selftest OUTDIR (model.dts [--slot N=image]... | [--library DIR]) [--settings FILE]  drive the window
+// A library is a folder (searched recursively) of .dts and texture files, and of .zip volumes holding them, as a
+// Tribes install keeps them. Zip entries are named "archive.zip|entry". A slot's texture is looked up beside the
+// model, then anywhere in the library.
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <dirent.h>
+#include <fcntl.h>
+#include <functional>
+#include <map>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <strings.h>
+#include <sys/stat.h>
+#include <thread>
+#include <time.h>
+#include <vector>
+#include <unistd.h>
+#include "dts.h"
+#include "gl.h"
+#include "glb.h"
+#include "plat.h"
+#include "../third_party/stb/stb_image.h"
+#include "../third_party/stb/stb_image_write.h"
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wnarrowing"  // C table: char rows written as 0x00-0xFF
+#include "../third_party/font8x8/font8x8_basic.h"
+#pragma GCC diagnostic pop
+
+// The shipped T1 families (static/t1-families.json, the web app's default families), embedded at build time.
+__asm__(".section .rodata\nskinner_t1_families:\n.incbin \"../static/t1-families.json\"\n.byte 0\n.previous");
+extern "C" const char skinner_t1_families[];
+__asm__(".section .rodata\nskinner_t1_buildings:\n.incbin \"o/t1-buildings.txt\"\n.byte 0\n.previous");  // build.sh makes it
+extern "C" const char skinner_t1_buildings[];
+__asm__(".section .rodata\nskinner_shared_palettes:\n.incbin \"../tools/t1_shared_palettes.bin\"\nskinner_shared_palettes_end:\n.previous");
+extern "C" const char skinner_shared_palettes[], skinner_shared_palettes_end[];
+#define skinner_shared_palettes_size ((size_t)(skinner_shared_palettes_end - skinner_shared_palettes))
+
+#define X(ret, name, args) ret(GLAPI_ *gl##name) args;
+GL_FUNCS(X)
+GL2_FUNCS(X)
+#undef X
+static bool gl2_load() {  // the optional shader entry points; false if any is missing
+  bool ok = true;
+#define X(ret, name, args) ok = (*(void **)&gl##name = plat_gl("gl" #name)) && ok;
+  GL2_FUNCS(X)
+#undef X
+  return ok;
+}
+
+extern "C" int gl_load(char *missing, int len) {
+#define X(ret, name, args) \
+  if (!(*(void **)&gl##name = plat_gl("gl" #name))) { snprintf(missing, len, "gl" #name); return -1; }
+  GL_FUNCS(X)
+#undef X
+  return 0;
+}
+
+// ---- files, zip volumes, paths ----
+static std::string lower(std::string s) { for (auto &c : s) c = (char)tolower((unsigned char)c); return s; }
+// Unicode lowercase for what the web app lowercases as text (searches: toLocaleLowerCase; tags: casefold; family
+// keys); file lookups stay ASCII, as Windows file names compare. ponytail: casefold's few expansions (ß -> ss) differ.
+static std::string ulower(const std::string &s) {
+  if (std::all_of(s.begin(), s.end(), [](char c) { return (unsigned char)c < 128; })) return lower(s);
+  std::vector<char> out(s.size() * 3 + 8);
+  plat_lower(s.c_str(), out.data(), (int)out.size());
+  return out.data();
+}
+static size_t u8len(const std::string &s) { size_t n = 0; for (unsigned char c : s) n += (c & 0xc0) != 0x80; return n; }
+static std::string utf8(unsigned cp) {
+  std::string s;
+  if (cp < 0x80) s += (char)cp;
+  else if (cp < 0x800) { s += (char)(0xc0 | cp >> 6); s += (char)(0x80 | (cp & 63)); }
+  else if (cp < 0x10000) { s += (char)(0xe0 | cp >> 12); s += (char)(0x80 | (cp >> 6 & 63)); s += (char)(0x80 | (cp & 63)); }
+  else { s += (char)(0xf0 | cp >> 18); s += (char)(0x80 | (cp >> 12 & 63)); s += (char)(0x80 | (cp >> 6 & 63)); s += (char)(0x80 | (cp & 63)); }
+  return s;
+}
+static std::vector<unsigned> codepoints(const std::string &s) {  // UTF-8 decode; a broken byte reads as itself
+  std::vector<unsigned> out;
+  for (size_t i = 0; i < s.size();) {
+    unsigned char c = s[i];
+    int n = c >= 0xf0 ? 3 : c >= 0xe0 ? 2 : c >= 0xc0 ? 1 : 0;
+    unsigned cp = n ? c & (0x3f >> n) : c;
+    bool ok = i + n < s.size() || !n;
+    for (int k = 1; ok && k <= n; k++) ok = ((unsigned char)s[i + k] & 0xc0) == 0x80, cp = cp << 6 | (s[i + k] & 63);
+    out.push_back(ok ? cp : c);
+    i += ok ? n + 1 : 1;
+  }
+  return out;
+}
+static void paste_text(std::string &s) {  // a browser's single-line input drops line breaks from pasted text
+  char buf[4096];
+  if (!plat_clipboard(buf, sizeof buf)) return;
+  for (char *p = buf; *p; p++) if (*p != '\r' && *p != '\n') s += *p;
+}
+static bool read_plain(const std::string &path, std::vector<uint8_t> &out) {
+  FILE *f = fopen(path.c_str(), "rb");
+  if (!f) return false;
+  fseek(f, 0, SEEK_END);
+  long n = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  out.resize(n > 0 ? n : 0);
+  bool ok = n >= 0 && fread(out.data(), 1, out.size(), f) == out.size();
+  fclose(f);
+  return ok;
+}
+static bool write_file(const std::string &path, const std::vector<uint8_t> &data) {
+  FILE *f = fopen(path.c_str(), "wb");
+  if (!f) return false;
+  bool ok = fwrite(data.data(), 1, data.size(), f) == data.size();
+  return fclose(f) == 0 && ok;
+}
+static size_t last_sep(const std::string &p) { size_t i = p.find_last_of("/\\|"); return i; }
+static std::string base_of(const std::string &p) { size_t i = last_sep(p); return i == std::string::npos ? p : p.substr(i + 1); }
+static std::string prefix_of(const std::string &p) { size_t i = last_sep(p); return i == std::string::npos ? "" : p.substr(0, i + 1); }
+static std::string stem_of(const std::string &p) { std::string b = base_of(p); return b.substr(0, b.rfind('.')); }
+static bool ends_with_ci(const std::string &s, const char *ext) {
+  size_t n = strlen(ext);
+  return s.size() >= n && !strcasecmp(s.c_str() + s.size() - n, ext);
+}
+static bool is_model(const std::string &n) { return ends_with_ci(n, ".dts") || ends_with_ci(n, ".dis"); }  // shapes, interiors
+static bool is_texture(const std::string &n) {  // texture_workshop.TEXTURE_SUFFIXES
+  return ends_with_ci(n, ".png") || ends_with_ci(n, ".jpg") || ends_with_ci(n, ".jpeg") || ends_with_ci(n, ".dds");
+}
+
+// DDS as Pillow reads it (DdsImagePlugin + bcn.c): DXT1/DXT3/DXT5 blocks, texture_storage's RXGB swizzle, and
+// uncompressed RGB(A) by channel masks. Only the top mip. ponytail: BC4/BC5/BC7 and DX10 headers return null (shown
+// as missing); T1 libraries hold PNGs, add them when a library needs them.
+static unsigned char *decode_dds(const std::vector<uint8_t> &b, int *w, int *h) {
+  auto u32 = [&](size_t o) { return (uint32_t)b[o] | b[o + 1] << 8 | b[o + 2] << 16 | (uint32_t)b[o + 3] << 24; };
+  if (b.size() < 128 || memcmp(b.data(), "DDS ", 4) || u32(4) != 124) return nullptr;
+  uint32_t H = u32(12), W = u32(16), flags = u32(80), fourcc = u32(84), bits = u32(88);
+  if (!W || !H || W > 16384 || H > 16384) return nullptr;
+  size_t n = (size_t)W * H;
+  const uint8_t *src = b.data() + 128;
+  size_t left = b.size() - 128;
+  auto fcc = [](const char *s) { return (uint32_t)s[0] | s[1] << 8 | s[2] << 16 | (uint32_t)s[3] << 24; };
+  unsigned char *out = (unsigned char *)malloc(n * 4);  // freed with stbi_image_free (free)
+  if (!out) return nullptr;
+  if (flags & 4) {  // DDPF_FOURCC
+    int kind = fourcc == fcc("DXT1") ? 1 : fourcc == fcc("DXT3") ? 3 : fourcc == fcc("DXT5") ? 5 : fourcc == fcc("RXGB") ? 6 : 0;
+    size_t bw = (W + 3) / 4, bh = (H + 3) / 4, bs = kind == 1 ? 8 : 16;
+    if (!kind || left < bw * bh * bs) { free(out); return nullptr; }
+    for (size_t by = 0; by < bh; by++)
+      for (size_t bx = 0; bx < bw; bx++) {
+        const uint8_t *blk = src + (by * bw + bx) * bs, *col = kind == 1 ? blk : blk + 8;
+        uint8_t px[16][4];
+        unsigned c0 = col[0] | col[1] << 8, c1 = col[2] | col[3] << 8;
+        int p[4][4];
+        auto c565 = [](unsigned v, int *c) {  // bcn.c decode_565
+          int r = (v & 0xf800) >> 8, g = (v & 0x07e0) >> 3, bl = (v & 0x1f) << 3;
+          c[0] = r | r >> 5; c[1] = g | g >> 6; c[2] = bl | bl >> 5; c[3] = 255;
+        };
+        c565(c0, p[0]);
+        c565(c1, p[1]);
+        if (c0 > c1 || kind != 1) {
+          for (int k = 0; k < 3; k++) { p[2][k] = (2 * p[0][k] + p[1][k]) / 3; p[3][k] = (p[0][k] + 2 * p[1][k]) / 3; }
+          p[2][3] = p[3][3] = 255;
+        } else {
+          for (int k = 0; k < 3; k++) { p[2][k] = (p[0][k] + p[1][k]) / 2; p[3][k] = 0; }
+          p[2][3] = 255; p[3][3] = 0;
+        }
+        uint32_t idx = col[4] | col[5] << 8 | col[6] << 16 | (uint32_t)col[7] << 24;
+        for (int i = 0; i < 16; i++)
+          for (int k = 0; k < 4; k++) px[i][k] = (uint8_t)p[idx >> (2 * i) & 3][k];
+        if (kind == 3)
+          for (int i = 0; i < 16; i++) { int a = blk[i / 2] >> (4 * (i & 1)) & 15; px[i][3] = (uint8_t)(a | a << 4); }
+        if (kind >= 5) {  // bcn.c decode_bc3_alpha
+          int a[8] = {blk[0], blk[1]};
+          if (a[0] > a[1]) for (int k = 2; k < 8; k++) a[k] = ((8 - k) * a[0] + (k - 1) * a[1]) / 7;
+          else { for (int k = 2; k < 6; k++) a[k] = ((6 - k) * a[0] + (k - 1) * a[1]) / 5; a[6] = 0; a[7] = 255; }
+          uint64_t bitsA = 0;
+          for (int k = 0; k < 6; k++) bitsA |= (uint64_t)blk[2 + k] << (8 * k);
+          for (int i = 0; i < 16; i++) px[i][3] = (uint8_t)a[bitsA >> (3 * i) & 7];
+        }
+        if (kind == 6)  // RXGB: red is stored in alpha, alpha is opaque
+          for (int i = 0; i < 16; i++) { px[i][0] = px[i][3]; px[i][3] = 255; }
+        for (int i = 0; i < 16; i++) {
+          size_t x = bx * 4 + (i & 3), y = by * 4 + i / 4;
+          if (x < W && y < H) memcpy(out + (y * W + x) * 4, px[i], 4);
+        }
+      }
+  } else if ((flags & 0x40) && (bits == 24 || bits == 32)) {  // DDPF_RGB, alpha if DDPF_ALPHAPIXELS
+    uint32_t m[4] = {u32(92), u32(96), u32(100), flags & 1 ? u32(104) : 0};
+    size_t step = bits / 8;
+    if (left < n * step) { free(out); return nullptr; }
+    for (size_t i = 0; i < n; i++) {
+      uint32_t v = src[i * step] | src[i * step + 1] << 8 | src[i * step + 2] << 16 | (step == 4 ? (uint32_t)src[i * step + 3] << 24 : 0);
+      for (int k = 0; k < 4; k++) {
+        if (!m[k]) { out[i * 4 + k] = 255; continue; }
+        int shift = __builtin_ctz(m[k]);
+        uint32_t c = (v & m[k]) >> shift, top = m[k] >> shift;
+        out[i * 4 + k] = (uint8_t)(top == 255 ? c : c * 255 / top);
+      }
+    }
+  } else { free(out); return nullptr; }
+  *w = (int)W; *h = (int)H;
+  return out;
+}
+// ---- classic bitmaps: palettes from the library's PL98 sets (import_t1_map.read_palettes) ----
+// Built by scan_library before any decoding thread starts; read only afterwards.
+struct Pal { uint8_t rgb[768], a[256]; };
+static std::vector<std::pair<std::string, std::map<uint32_t, Pal>>> pal_sets;  // lowercase .ppl name, its palettes; by name
+static uint32_t le32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+static const std::map<uint32_t, Pal> &shared_palettes() {  // tools/t1_shared_palettes.bin: ids all 1.11 world sets share
+  static const std::map<uint32_t, Pal> m = [] {  // built once, thread-safe
+    std::map<uint32_t, Pal> r;
+    for (size_t at = 0; at + 772 <= skinner_shared_palettes_size; at += 772) {
+      Pal p;
+      memcpy(p.rgb, skinner_shared_palettes + at + 4, 768);
+      memset(p.a, 255, 256);
+      r[le32((const uint8_t *)skinner_shared_palettes + at)] = p;
+    }
+    return r;
+  }();
+  return m;
+}
+static bool read_pl98(const std::vector<uint8_t> &d, std::map<uint32_t, Pal> &out) {
+  if (d.size() < 20 || memcmp(d.data(), "PL98", 4)) return false;
+  int32_t count = (int32_t)le32(&d[4]);
+  for (int32_t i = 0; i < count; i++) {
+    size_t rec = 52 + (size_t)i * 1032;
+    if (rec + 1028 > d.size()) return false;
+    Pal p;
+    for (int k = 0; k < 256; k++) {
+      memcpy(&p.rgb[k * 3], &d[rec + k * 4], 3);
+      p.a[k] = d[rec + k * 4 + 3];
+    }
+    out[le32(&d[rec + 1024])] = p;  // a later record of the same id wins, as in the dict
+  }
+  return true;
+}
+// A bitmap's palette id: from the set of its own world first (lushWorld.vol, lushDML.vol: lush.*.ppl; id 1071
+// differs per world), then the first set that has it, then the shared ids. ponytail: a mission names its palette,
+// which only the map importer knows; day sorts before night.
+static const Pal *find_palette(uint32_t id, const std::string &path) {
+  size_t bar = path.find('|');
+  std::string where = lower(base_of(bar == std::string::npos ? prefix_of(path).substr(0, prefix_of(path).size() ? prefix_of(path).size() - 1 : 0) : path.substr(0, bar)));
+  for (int pass = 0; pass < 2; pass++)
+    for (auto &[name, set] : pal_sets) {
+      std::string world = name.substr(0, name.find('.'));
+      if (pass == 0 && (world.empty() || where.compare(0, world.size(), world) != 0)) continue;
+      auto it = set.find(id);
+      if (it != set.end()) return &it->second;
+    }
+  auto it = shared_palettes().find(id);
+  return it == shared_palettes().end() ? nullptr : &it->second;
+}
+// import_t1_map.bitmap_png for a DarkStar PBMP (8-bit, PiDX names the palette) and an 8-bit Windows bitmap (its
+// bfReserved2 names a game palette, else its own palette stands). keep_alpha: a PBMP flagged colour-keyed (1) has
+// index 0 clear, flagged translucent (4) takes the palette's alpha, as import_mission keeps for shapes; interiors
+// stay opaque.
+static unsigned char *decode_pbmp(const std::vector<uint8_t> &d, int *w, int *h, const std::string &path, bool keep_alpha) {
+  std::map<std::string, std::pair<size_t, size_t>> chunks;  // tag: offset, length (clamped like a slice)
+  for (size_t o = 8; o + 8 <= d.size();) {
+    size_t n = le32(&d[o + 4]);
+    chunks[std::string((const char *)&d[o], 4)] = {o + 8, std::min(n, d.size() - (o + 8))};
+    if (n > d.size()) break;
+    o += 8 + n;
+  }
+  auto head = chunks.find("head"), data = chunks.find("data"), pidx = chunks.find("PiDX");
+  if (head == chunks.end() || head->second.second < 16 || data == chunks.end()) return nullptr;
+  const uint8_t *hp = &d[head->second.first];
+  int32_t W = (int32_t)le32(hp + 4), H = (int32_t)le32(hp + 8), depth = (int32_t)le32(hp + 12);
+  uint32_t flags = head->second.second >= 20 ? le32(hp + 16) : 0;
+  if (pidx != chunks.end() && pidx->second.second != 4) return nullptr;
+  const Pal *pal = pidx != chunks.end() ? find_palette(le32(&d[pidx->second.first]), path) : nullptr;
+  if (!pal) pal = find_palette(1136, path);  // bitmap_png: an unknown or absent PiDX takes the first palette; here the shape one
+  size_t stride = ((size_t)W + 3) & ~(size_t)3;
+  if (depth != 8 || !pal || W <= 0 || H <= 0 || W > 16384 || H > 16384 || data->second.second < stride * H) return nullptr;
+  unsigned char *out = (unsigned char *)malloc((size_t)W * H * 4);
+  if (!out) return nullptr;
+  const uint8_t *px = &d[data->second.first];
+  bool keyed = keep_alpha && (flags & 5);
+  for (int32_t y = 0; y < H; y++)
+    for (int32_t x = 0; x < W; x++) {
+      uint8_t i = px[y * stride + x];
+      unsigned char *o = out + ((size_t)y * W + x) * 4;
+      memcpy(o, &pal->rgb[i * 3], 3);
+      o[3] = !keyed ? 255 : flags & 4 ? pal->a[i] : i == 0 ? 0 : 255;
+    }
+  *w = W; *h = H;
+  return out;
+}
+static unsigned char *decode_bmp8(const std::vector<uint8_t> &d, int *w, int *h, const std::string &path) {
+  if (d.size() < 54) return nullptr;
+  uint32_t off = le32(&d[10]);
+  int32_t W = (int32_t)le32(&d[18]), H = (int32_t)le32(&d[22]);
+  uint16_t bpp = d[28] | d[29] << 8;
+  if (bpp != 8 || le32(&d[30]) != 0 || W <= 0 || W > 16384 || H == 0 || abs(H) > 16384) return nullptr;
+  const Pal *pal = find_palette(d[8] | d[9] << 8, path);
+  size_t stride = ((size_t)W + 3) & ~(size_t)3, rows = (size_t)abs(H);
+  if (!pal || off + stride * rows > d.size()) return nullptr;  // no game palette: stb_image reads its own
+  unsigned char *out = (unsigned char *)malloc((size_t)W * rows * 4);
+  if (!out) return nullptr;
+  for (size_t y = 0; y < rows; y++) {
+    const uint8_t *row = &d[off + (H > 0 ? rows - 1 - y : y) * stride];  // bottom-up unless the height is negative
+    for (int32_t x = 0; x < W; x++) { memcpy(out + (y * W + x) * 4, &pal->rgb[row[x] * 3], 3); out[(y * W + x) * 4 + 3] = 255; }
+  }
+  *w = W; *h = (int)rows;
+  return out;
+}
+unsigned char *decode_image(const std::vector<uint8_t> &bytes, int *w, int *h, const std::string &path, bool keep_alpha) {
+  if (bytes.size() >= 4 && !memcmp(bytes.data(), "DDS ", 4)) return decode_dds(bytes, w, h);
+  if (bytes.size() >= 4 && !memcmp(bytes.data(), "PBMP", 4)) return decode_pbmp(bytes, w, h, path, keep_alpha);
+  if (bytes.size() >= 2 && bytes[0] == 'B' && bytes[1] == 'M')
+    if (unsigned char *px = decode_bmp8(bytes, w, h, path)) return px;
+  int c;
+  return stbi_load_from_memory(bytes.data(), (int)bytes.size(), w, h, &c, 4);
+}
+
+struct ZipEntry { std::string name; uint32_t method, csize, usize, offset; };
+// fd stays open: opening the archive per entry cost 0.1 ms, most of a texture read. Cosmopolitan opens with
+// FILE_SHARE_DELETE, so the zip can still be replaced or deleted while it is open; pread keeps threads apart.
+struct Zip { bool ok = false; int fd = -1; std::vector<ZipEntry> entries; std::map<std::string, int> by_lower; };
+static std::map<std::string, Zip> zips;
+static uint32_t u16(const uint8_t *p) { return p[0] | p[1] << 8; }
+static uint32_t u32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+
+// A Tribes volume (import_t1_map.open_volume, PVOL): "vols" names, then a "voli" index of 17-byte records whose
+// offset points at a "VBLK" header. Members are kept with method PVOL_STORED; ponytail: RLE (1) and LZH (3) members
+// are indexed but not read (PVOL_PACKED). No local install (32,606 members surveyed) packs any.
+enum { PVOL_STORED = 1000, PVOL_PACKED = 1001 };
+static bool pvol_index(FILE *f, long size, Zip &z) {
+  uint8_t h[8];
+  if (fseek(f, 0, SEEK_SET) || fread(h, 1, 8, f) != 8 || memcmp(h, "PVOL", 4)) return false;
+  uint32_t names_at = u32(h + 4);
+  uint8_t n[8];
+  if ((long)names_at + 8 > size || fseek(f, names_at, SEEK_SET) || fread(n, 1, 8, f) != 8 || memcmp(n, "vols", 4)) return false;
+  uint32_t names_size = u32(n + 4);
+  if ((long)names_at + 8 + names_size + 8 > size) return false;
+  std::string names(names_size, '\0');
+  if (fread(names.data(), 1, names_size, f) != names_size) return false;
+  long index_at = (long)names_at + 8 + names_size + (names_size & 1);
+  std::vector<std::string> list;  // split(b'\0')[:-1]
+  for (size_t s = 0, e; (e = names.find('\0', s)) != std::string::npos; s = e + 1) list.push_back(names.substr(s, e - s));
+  uint8_t ih[8];
+  if (fseek(f, index_at, SEEK_SET) || fread(ih, 1, 8, f) != 8 || memcmp(ih, "voli", 4) || u32(ih + 4) != list.size() * 17) return false;
+  if (index_at + 8 + (long)list.size() * 17 > size) return false;
+  std::vector<uint8_t> index(list.size() * 17);
+  if (fread(index.data(), 1, index.size(), f) != index.size()) return false;
+  for (size_t i = 0; i < list.size(); i++) {
+    const uint8_t *r = &index[i * 17 + 8];
+    uint32_t offset = u32(r), length = u32(r + 4);
+    if ((long)offset + 8 + (long)length > size || list[i].empty()) continue;  // never trust what the file cannot hold
+    int method = r[8] == 0 ? PVOL_STORED : PVOL_PACKED;
+    z.by_lower.emplace(lower(list[i]), (int)z.entries.size());
+    z.entries.push_back({list[i], (uint32_t)method, length, length, offset});
+  }
+  return true;
+}
+
+static const Zip &zip_index(const std::string &path) {  // central directory only; entries are read on demand
+  auto it = zips.find(path);
+  if (it != zips.end()) return it->second;
+  Zip &z = zips[path];
+  FILE *f = fopen(path.c_str(), "rb");
+  if (!f) return z;
+  fseek(f, 0, SEEK_END);
+  long size = ftell(f), tail = std::min(size, 65557L);
+  if (pvol_index(f, size, z)) {
+    fclose(f);
+    z.ok = true;
+    z.fd = open(path.c_str(), O_RDONLY);
+    return z;
+  }
+  std::vector<uint8_t> t(tail > 0 ? tail : 0);
+  fseek(f, size - tail, SEEK_SET);
+  if (tail >= 22 && fread(t.data(), 1, tail, f) == (size_t)tail) {
+    for (long i = tail - 22; i >= 0; i--) {
+      if (u32(&t[i]) != 0x06054b50) continue;
+      uint32_t cd_size = u32(&t[i + 12]), cd_off = u32(&t[i + 16]);
+      if ((long)cd_off + (long)cd_size > size) break;  // corrupt: never allocate what the file cannot hold
+      std::vector<uint8_t> cd(cd_size);
+      fseek(f, cd_off, SEEK_SET);
+      if (fread(cd.data(), 1, cd_size, f) != cd_size) break;
+      for (size_t p = 0; p + 46 <= cd.size() && u32(&cd[p]) == 0x02014b50;) {
+        uint32_t nlen = u16(&cd[p + 28]), total = 46 + nlen + u16(&cd[p + 30]) + u16(&cd[p + 32]);
+        if (p + total > cd.size()) break;
+        ZipEntry e{std::string((const char *)&cd[p + 46], nlen), u16(&cd[p + 10]), u32(&cd[p + 20]), u32(&cd[p + 24]), u32(&cd[p + 42])};
+        bool encrypted = u16(&cd[p + 8]) & 1;
+        if (!encrypted && (e.method == 0 || e.method == 8) && !e.name.empty() && e.name.back() != '/') {
+          z.by_lower.emplace(lower(e.name), (int)z.entries.size());
+          z.entries.push_back(e);
+        }
+        p += total;
+      }
+      z.ok = true;
+      break;
+    }
+  }
+  fclose(f);
+  if (z.ok) z.fd = open(path.c_str(), O_RDONLY);
+  return z;
+}
+
+static bool read_zip_entry(const std::string &archive, const std::string &name, std::vector<uint8_t> &out) {
+  const Zip &z = zip_index(archive);
+  auto it = z.by_lower.find(lower(name));
+  if (it == z.by_lower.end()) return false;
+  const ZipEntry &e = z.entries[it->second];
+  if (e.method >= PVOL_STORED) {  // VBLK: an 8-byte header, then the member
+    if (e.method != PVOL_STORED) return false;
+    std::vector<uint8_t> in(8 + (size_t)e.csize);
+    bool ok;
+    if (z.fd >= 0) ok = pread(z.fd, in.data(), in.size(), e.offset) == (ssize_t)in.size();
+    else {
+      FILE *f = fopen(archive.c_str(), "rb");
+      ok = f && fseek(f, e.offset, SEEK_SET) == 0 && fread(in.data(), 1, in.size(), f) == in.size();
+      if (f) fclose(f);
+    }
+    if (!ok || memcmp(in.data(), "VBLK", 4)) return false;
+    out.assign(in.begin() + 8, in.end());
+    return true;
+  }
+  uint8_t h[30];
+  std::vector<uint8_t> in(e.csize);
+  bool ok;
+  if (z.fd >= 0) {
+    ok = pread(z.fd, h, 30, e.offset) == 30 && u32(h) == 0x04034b50 &&
+         pread(z.fd, in.data(), in.size(), (off_t)e.offset + 30 + u16(h + 26) + u16(h + 28)) == (ssize_t)in.size();
+  } else {
+    FILE *f = fopen(archive.c_str(), "rb");
+    if (!f) return false;
+    ok = fseek(f, e.offset, SEEK_SET) == 0 && fread(h, 1, 30, f) == 30 && u32(h) == 0x04034b50 &&
+         fseek(f, e.offset + 30 + u16(h + 26) + u16(h + 28), SEEK_SET) == 0 && fread(in.data(), 1, in.size(), f) == in.size();
+    fclose(f);
+  }
+  if (!ok) return false;
+  if (e.method == 0) { out = std::move(in); return true; }
+  out.resize(e.usize);
+  return stbi_zlib_decode_noheader_buffer((char *)out.data(), (int)out.size(), (const char *)in.data(), (int)in.size()) == (int)e.usize;
+}
+
+bool read_any(const std::string &path, std::vector<uint8_t> &out) {
+  size_t bar = path.find('|');
+  return bar == std::string::npos ? read_plain(path, out) : read_zip_entry(path.substr(0, bar), path.substr(bar + 1), out);
+}
+static bool exists_any(const std::string &path) {
+  size_t bar = path.find('|');
+  if (bar == std::string::npos) { struct stat st; return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode); }
+  const Zip &z = zip_index(path.substr(0, bar));
+  return z.by_lower.count(lower(path.substr(bar + 1))) > 0;
+}
+
+// ---- JSON (the families and tags files: objects, arrays and strings; other values are skipped) ----
+struct J {
+  char t = 0;  // 's' string, 'a' array, 'o' object, 'x' other
+  std::string s;
+  std::vector<J> a;
+  std::vector<std::pair<std::string, J>> o;
+  const J *get(const std::string &k) const { for (auto &kv : o) if (kv.first == k) return &kv.second; return nullptr; }
+};
+static void jws(const char *&p) { while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') p++; }
+static unsigned jhex(const char *&p) {
+  unsigned v = 0;
+  for (int i = 0; i < 4; i++, p++) {
+    if (!isxdigit((unsigned char)*p)) throw std::runtime_error("bad \\u escape");
+    v = v * 16 + (isdigit((unsigned char)*p) ? *p - '0' : (tolower(*p) - 'a' + 10));
+  }
+  return v;
+}
+static std::string jstr(const char *&p) {
+  std::string o;
+  for (p++; *p != '"'; ) {
+    if (!*p) throw std::runtime_error("unterminated string");
+    if (*p != '\\') { o += *p++; continue; }
+    char c = *++p;
+    p++;
+    if (c == 'n') o += '\n'; else if (c == 't') o += '\t'; else if (c == 'r') o += '\r'; else if (c == 'b') o += '\b'; else if (c == 'f') o += '\f';
+    else if (c == 'u') {
+      unsigned cp = jhex(p);
+      if (cp >= 0xD800 && cp < 0xDC00 && p[0] == '\\' && p[1] == 'u') { p += 2; cp = 0x10000 + ((cp - 0xD800) << 10) + (jhex(p) - 0xDC00); }
+      if (cp < 0x80) o += (char)cp;
+      else if (cp < 0x800) { o += (char)(0xC0 | cp >> 6); o += (char)(0x80 | (cp & 63)); }
+      else if (cp < 0x10000) { o += (char)(0xE0 | cp >> 12); o += (char)(0x80 | (cp >> 6 & 63)); o += (char)(0x80 | (cp & 63)); }
+      else { o += (char)(0xF0 | cp >> 18); o += (char)(0x80 | (cp >> 12 & 63)); o += (char)(0x80 | (cp >> 6 & 63)); o += (char)(0x80 | (cp & 63)); }
+    } else if (c) o += c;
+    else throw std::runtime_error("unterminated string");
+  }
+  p++;
+  return o;
+}
+static J jval(const char *&p) {
+  jws(p);
+  J v;
+  if (*p == '"') { v.t = 's'; v.s = jstr(p); return v; }
+  if (*p == '{' || *p == '[') {
+    char close = *p == '{' ? '}' : ']';
+    v.t = *p == '{' ? 'o' : 'a';
+    p++;
+    jws(p);
+    if (*p == close) { p++; return v; }
+    for (;;) {
+      jws(p);
+      if (v.t == 'o') {
+        if (*p != '"') throw std::runtime_error("expected a key");
+        std::string k = jstr(p);
+        jws(p);
+        if (*p++ != ':') throw std::runtime_error("expected ':'");
+        v.o.emplace_back(k, jval(p));
+      } else v.a.push_back(jval(p));
+      jws(p);
+      if (*p == ',') { p++; continue; }
+      if (*p++ == close) return v;
+      throw std::runtime_error("expected ',' or a closing bracket");
+    }
+  }
+  const char *start = p;
+  while (*p && !strchr(",}] \n\r\t", *p)) p++;
+  if (p == start) throw std::runtime_error("unexpected end");
+  v.t = 'x';
+  v.s.assign(start, p);  // kept verbatim, so a rewritten file keeps its numbers, true, false and null
+  return v;
+}
+static J parse_json(const std::string &text) { const char *p = text.c_str(); J v = jval(p); jws(p); if (*p) throw std::runtime_error("trailing data"); return v; }
+static J jstring(const std::string &s) { J v; v.t = 's'; v.s = s; return v; }
+static J jraw(const std::string &s) { J v; v.t = 'x'; v.s = s; return v; }
+// Python json.dump(indent=2): ", " becomes ",\n", ": " between key and value; ascii=true is ensure_ascii.
+static void jdump(const J &v, std::string &out, bool ascii, int depth = 0) {
+  auto str = [&](const std::string &s) {
+    out += '"';
+    for (size_t i = 0; i < s.size(); i++) {
+      unsigned char c = s[i];
+      const char *esc = c == '"' ? "\\\"" : c == '\\' ? "\\\\" : c == '\n' ? "\\n" : c == '\r' ? "\\r" : c == '\t' ? "\\t" : c == '\b' ? "\\b" : c == '\f' ? "\\f" : nullptr;
+      char u[16];
+      if (esc) out += esc;
+      else if (c < 0x20 || (ascii && c == 0x7f)) { snprintf(u, sizeof u, "\\u%04x", c); out += u; }
+      else if (c < 0x80 || !ascii) out += (char)c;
+      else {  // UTF-8 sequence to \uXXXX, astral code points as a surrogate pair
+        int n = c >= 0xf0 ? 3 : c >= 0xe0 ? 2 : 1;
+        unsigned cp = c & (0x3f >> n);
+        for (int k = 0; k < n && i + 1 < s.size(); k++) cp = cp << 6 | (s[++i] & 63);
+        if (cp >= 0x10000) { cp -= 0x10000; snprintf(u, sizeof u, "\\u%04x\\u%04x", 0xd800 + (cp >> 10), 0xdc00 + (cp & 1023)); }
+        else snprintf(u, sizeof u, "\\u%04x", cp);
+        out += u;
+      }
+    }
+    out += '"';
+  };
+  std::string pad(2 * (depth + 1), ' '), close(2 * depth, ' ');
+  if (v.t == 's') str(v.s);
+  else if (v.t == 'x') out += v.s;
+  else if (v.t == 'a') {
+    if (v.a.empty()) { out += "[]"; return; }
+    out += "[\n";
+    for (size_t i = 0; i < v.a.size(); i++) { out += pad; jdump(v.a[i], out, ascii, depth + 1); out += i + 1 < v.a.size() ? ",\n" : "\n"; }
+    out += close + "]";
+  } else {
+    if (v.o.empty()) { out += "{}"; return; }
+    out += "{\n";
+    for (size_t i = 0; i < v.o.size(); i++) {
+      out += pad; str(v.o[i].first); out += ": "; jdump(v.o[i].second, out, ascii, depth + 1);
+      out += i + 1 < v.o.size() ? ",\n" : "\n";
+    }
+    out += close + "}";
+  }
+}
+static J *jset(J &obj, const std::string &k, J v) {  // dict assignment: replaces in place, else appends
+  for (auto &kv : obj.o) if (kv.first == k) { kv.second = std::move(v); return &kv.second; }
+  obj.o.emplace_back(k, std::move(v));
+  return &obj.o.back().second;
+}
+static void jerase(J &obj, const std::string &k) {
+  obj.o.erase(std::remove_if(obj.o.begin(), obj.o.end(), [&](const auto &kv) { return kv.first == k; }), obj.o.end());
+}
+
+// tools/model_data.py model_sort_key: text runs casefolded, digit runs as numbers; then casefolded name, then name.
+static bool natural_less(const std::string &a, const std::string &b) {
+  size_t i = 0, j = 0;
+  while (i < a.size() && j < b.size()) {
+    bool da = isdigit((unsigned char)a[i]), db = isdigit((unsigned char)b[j]);
+    if (da && db) {
+      size_t ei = i, ej = j;
+      while (ei < a.size() && isdigit((unsigned char)a[ei])) ei++;
+      while (ej < b.size() && isdigit((unsigned char)b[ej])) ej++;
+      size_t si = i, sj = j;
+      while (si + 1 < ei && a[si] == '0') si++;
+      while (sj + 1 < ej && b[sj] == '0') sj++;
+      if (ei - si != ej - sj) return ei - si < ej - sj;
+      int c = a.compare(si, ei - si, b, sj, ej - sj);
+      if (c) return c < 0;
+      i = ei; j = ej;
+    } else if (da != db) {
+      return da;  // a text run ends where digits start; the shorter text run sorts first
+    } else {
+      unsigned char ca = (unsigned char)tolower((unsigned char)a[i]), cb = (unsigned char)tolower((unsigned char)b[j]);
+      if (ca != cb) return ca < cb;
+      i++; j++;
+    }
+  }
+  if ((i < a.size()) != (j < b.size())) return j < b.size();
+  std::string la = lower(a), lb = lower(b);
+  return la != lb ? la < lb : a < b;
+}
+
+// ---- library ----
+struct Entry { std::string name, path, family, import_family, label; };
+struct TexItem {
+  std::string name, path, search;
+  std::vector<std::string> tags;  // texture-tags.json["t1"][name]
+  int w = 0, h = 0, meta = 0;     // meta: 0 not read yet, 1 read, 2 unreadable
+  double hue = -1;                // degrees, or -1: neutral (texture_workshop hue None)
+};
+struct Library {
+  std::string dir;
+  std::vector<Entry> models;
+  std::vector<TexItem> textures;
+  std::map<std::string, std::string> by_name;  // lowercased texture file name -> first path
+  std::map<std::string, std::string> parts;    // lowercased .dig/.dml name -> first path (DIS interiors' pieces)
+  std::vector<std::string> families;           // sorted, distinct
+  std::string note;                            // families/tags file problems
+  int gen = 0;                                 // bumped when families or tags change, so the lists refilter
+} L;
+static std::string tag_search(const TexItem &t) {  // skinner.js: `${name} ${tags.join(' ')}`, lowercased
+  std::string s = t.name + " ";
+  for (size_t i = 0; i < t.tags.size(); i++) s += (i ? " " : "") + t.tags[i];
+  return ulower(s);
+}
+static void apply_family_file(const J &root);  // model-families.json and texture-tags.json onto the library
+static void apply_tag_file(const J &root);
+static void list_families() {
+  L.families.clear();
+  for (auto &m : L.models) L.families.push_back(m.family);
+  std::sort(L.families.begin(), L.families.end(), natural_less);
+  L.families.erase(std::unique(L.families.begin(), L.families.end()), L.families.end());
+  L.gen++;
+}
+
+static std::string data_dir() {  // the web app's shared data folder (read only here)
+  if (const char *d = getenv("SKINNER_DATA_DIR")) return d;
+  const char *l = getenv("LOCALAPPDATA");
+  return l ? std::string(l) + "/DTS-Skinner/local-data" : "";
+}
+static J read_json_file(const std::string &path, std::string &note) {
+  std::vector<uint8_t> bytes;
+  if (path.empty() || !read_plain(path, bytes)) return J();
+  try {
+    return parse_json(std::string(bytes.begin(), bytes.end()));
+  } catch (const std::exception &e) {
+    note += base_of(path) + " not read (" + e.what() + "). ";
+    return J();
+  }
+}
+
+static void busy_start();  // progress screen for long steps (defined with the drawing code)
+static void busy(const std::string &what, size_t done, size_t total);
+static void busy_end();
+
+// The listing's own entry types: stat opens a handle per file on Windows (WinSxS's 89k files: 271 s with stat,
+// 22 s through Cosmopolitan's readdir, which opens each entry for its inode). Only links and junctions (followed, as
+// before) and unknown types are stat'ed. kind: 1 file, 2 directory, else unknown.
+static void scan_dir(const std::string &dir, int depth, std::vector<std::string> &files) {
+  if (depth > 12 || files.size() > 200000) return;
+  busy("Scanning " + dir, files.size(), 0);
+  std::vector<std::pair<std::string, int>> found;  // collected first: no handle stays open through the recursion
+  auto each = [](void *ctx, const char *name, int kind) { ((std::vector<std::pair<std::string, int>> *)ctx)->emplace_back(name, kind); };
+  if (plat_list_dir(dir.c_str(), each, &found)) {
+    DIR *d = opendir(dir.c_str());
+    if (!d) return;
+    while (struct dirent *e = readdir(d))
+      if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) found.emplace_back(e->d_name, e->d_type == DT_REG ? 1 : e->d_type == DT_DIR ? 2 : 0);
+    closedir(d);
+  }
+  for (auto &[n, kind] : found) {
+    std::string p = dir + (dir.empty() || dir.back() == '/' || dir.back() == '\\' ? "" : "/") + n;
+    bool is_dir = kind == 2, is_file = kind == 1;
+    if (!is_dir && !is_file) {
+      struct stat st;
+      if (stat(p.c_str(), &st)) continue;
+      is_dir = S_ISDIR(st.st_mode);
+      is_file = S_ISREG(st.st_mode);
+    }
+    if (is_dir) scan_dir(p, depth + 1, files);
+    else if (is_file) files.push_back(p);
+  }
+}
+
+static void scan_library(const std::string &dir) {
+  Library n;
+  n.dir = dir;
+  std::vector<std::string> files, items;
+  busy_start();
+  if (!dir.empty()) scan_dir(dir, 0, files);
+  std::sort(files.begin(), files.end());
+  int packed = 0;
+  std::set<std::string> from_volume;  // members of .vol files: their bitmaps join the texture list
+  for (size_t i = 0; i < files.size(); i++) {
+    const std::string &f = files[i];
+    busy("Reading zip and volume directories", i, files.size());
+    bool vol = ends_with_ci(f, ".vol");
+    if (ends_with_ci(f, ".zip") || vol)
+      for (auto &e : zip_index(f).entries) {
+        if (e.method == PVOL_PACKED) { packed++; continue; }
+        items.push_back(f + "|" + e.name);
+        if (vol) from_volume.insert(items.back());
+      }
+    else items.push_back(f);
+  }
+  if (packed) n.note += std::to_string(packed) + " compressed volume members skipped (RLE/LZH not read yet). ";
+  // Palettes before anything decodes (texture metadata threads read them): every PL98 set, sorted by name.
+  pal_sets.clear();
+  for (auto &p : items)
+    if (ends_with_ci(p, ".ppl")) {
+      std::vector<uint8_t> b;
+      std::map<uint32_t, Pal> set;
+      if (read_any(p, b) && read_pl98(b, set)) pal_sets.emplace_back(lower(base_of(p)), std::move(set));
+    }
+  std::stable_sort(pal_sets.begin(), pal_sets.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+  std::map<std::string, std::string> shipped, shipped_lower;
+  J s = parse_json(skinner_t1_families);
+  for (auto &kv : s.o) if (kv.second.t == 's') { shipped[kv.first] = kv.second.s; shipped_lower.emplace(lower(kv.first), kv.second.s); }
+  // app.py: receipt interiors are "Custom map buildings", ahead of the shipped families. add_t1_buildings merged six
+  // team pairs whose geometry is identical (be_rig + ds_rig = rig): stem -> the model name it is listed under.
+  std::map<std::string, std::string> buildings;
+  for (const char *c = skinner_t1_buildings; *c;) {
+    const char *e = strchr(c, '\n'), *t = (const char *)memchr(c, '\t', e ? e - c : 0);
+    if (!e) break;
+    if (t) buildings.emplace(std::string(c, t), std::string(t + 1, e));
+    c = e + 1;
+  }
+  // A mission keeps its own copy of each interior it places (NAME.0.dis, NAME.1.dis): add_t1_buildings' interior_stem
+  // folds them into NAME, and a NAME.dis elsewhere is the one listed.
+  auto dis_stem = [](const std::string &name) {
+    size_t dot = name.rfind('.');
+    bool digits = dot != std::string::npos && dot + 1 < name.size() && name.find_first_not_of("0123456789", dot + 1) == std::string::npos;
+    return digits ? name.substr(0, dot) : name;
+  };
+  std::set<std::string> plain_dis, instances;
+  std::map<std::string, std::string> pair_source;  // merged model -> the stem listed for it: the first by name (the BE
+  for (auto &p : items)                            // one, as the receipt's models[name].source) the library has
+    if (ends_with_ci(p, ".dis")) {
+      std::string st = lower(dis_stem(stem_of(p)));
+      if (st == lower(stem_of(p))) plain_dis.insert(st);
+      auto b = buildings.find(st);
+      if (b != buildings.end() && b->second != b->first) {
+        auto [it, fresh] = pair_source.emplace(b->second, st);
+        if (!fresh && st < it->second) it->second = st;
+      }
+    }
+  std::map<std::string, int> seen;
+  for (auto &p : items) {
+    std::string b = base_of(p);
+    if (ends_with_ci(b, ".dig") || ends_with_ci(b, ".dml")) n.parts.emplace(lower(b), p);  // what a DIS names
+    if (is_model(b)) {
+      std::string name = stem_of(p);
+      bool dis = ends_with_ci(b, ".dis");
+      if (dis && dis_stem(name) != name) {
+        name = dis_stem(name);
+        if (plain_dis.count(lower(name)) || !instances.insert(lower(name)).second) continue;
+      }
+      auto bm = dis ? buildings.find(lower(name)) : buildings.end();
+      if (bm != buildings.end() && bm->second != bm->first) {  // half of a merged pair: one entry, the neutral name
+        if (pair_source[bm->second] != bm->first) continue;
+        name = bm->second;
+      }
+      auto a = shipped.find(name);
+      auto l = a == shipped.end() ? shipped_lower.find(lower(name)) : shipped_lower.end();
+      std::string import_family = bm != buildings.end() ? "Custom map buildings"
+                                  : a != shipped.end() ? a->second : l != shipped_lower.end() ? l->second : "Complete T1 catalog";
+      n.models.push_back({name, p, import_family, import_family, name});
+      seen[lower(name)]++;
+    } else if (is_texture(b) || (ends_with_ci(b, ".bmp") && from_volume.count(p))) {  // the web lists png/dds/jpg only
+      TexItem t;
+      t.name = b; t.path = p;
+      n.textures.push_back(t);
+      n.by_name.emplace(lower(b), p);
+    }
+  }
+  for (auto &m : n.models)  // same name in two places: say where
+    if (seen[lower(m.name)] > 1) m.label = m.name + " (" + base_of(prefix_of(m.path).substr(0, prefix_of(m.path).size() - 1)) + ")";
+  std::stable_sort(n.models.begin(), n.models.end(), [](const Entry &a, const Entry &b) { return natural_less(a.label, b.label); });
+  std::stable_sort(n.textures.begin(), n.textures.end(), [](const TexItem &a, const TexItem &b) { return natural_less(a.name, b.name); });
+  std::string dd = data_dir();
+  J fam = read_json_file(dd.empty() ? "" : dd + "/model-families.json", n.note), tags = read_json_file(dd.empty() ? "" : dd + "/texture-tags.json", n.note);
+  int gen = L.gen;
+  L = std::move(n);
+  L.gen = gen;
+  apply_family_file(fam);
+  apply_tag_file(tags);
+  busy_end();
+}
+
+// texture_workshop._image_metadata: size, and the alpha-weighted circular mean hue of a 64 px NEAREST thumbnail
+// (Pillow Image.thumbnail: aspect-preserving size, then ImagingScaleAffine's pixel-centre sampling).
+static void texture_meta(TexItem &t) {
+  if (t.meta) return;
+  std::vector<uint8_t> bytes;
+  int w, h;
+  unsigned char *px = read_any(t.path, bytes) ? decode_image(bytes, &w, &h, t.path) : nullptr;
+  if (!px) { t.meta = 2; return; }
+  int tw = w, th = h;
+  if (!(64 >= w && 64 >= h)) {
+    double aspect = (double)w / h;
+    auto round_aspect = [](double number, const std::function<double(int)> &key) {
+      int a = (int)floor(number), b = (int)ceil(number);
+      return std::max(key(b) < key(a) ? b : a, 1);
+    };
+    tw = 64; th = 64;
+    if (64.0 / 64 >= aspect) tw = round_aspect(64 * aspect, [&](int n) { return fabs(aspect - n / 64.0); });
+    else th = round_aspect(64 / aspect, [&](int n) { return n == 0 ? 0.0 : fabs(aspect - 64.0 / n); });
+  }
+  std::vector<int> xs(tw), ys(th);
+  double sx = (double)w / tw, sy = (double)h / th, xo = sx * .5, yo = sy * .5;
+  for (int i = 0; i < tw; i++, xo += sx) xs[i] = xo < 0 ? -1 : (int)xo;  // accumulated like Pillow, then truncated
+  for (int i = 0; i < th; i++, yo += sy) ys[i] = yo < 0 ? -1 : (int)yo;
+  double x = 0, y = 0, weight = 0;
+  for (int j = 0; j < th; j++)
+    for (int i = 0; i < tw; i++) {
+      const unsigned char *p = &px[((size_t)ys[j] * w + xs[i]) * 4];
+      int mx = std::max({p[0], p[1], p[2]}), mn = std::min({p[0], p[1], p[2]});
+      double amount = (mx - mn) / 255.0 * (p[3] / 255.0);
+      double r = p[0] / 255.0, g = p[1] / 255.0, b = p[2] / 255.0, maxc = mx / 255.0, minc = mn / 255.0, hue = 0;
+      if (mx != mn) {  // colorsys.rgb_to_hsv
+        double range = maxc - minc, rc = (maxc - r) / range, gc = (maxc - g) / range, bc = (maxc - b) / range;
+        hue = r == maxc ? bc - gc : g == maxc ? 2.0 + rc - bc : 4.0 + gc - rc;
+        hue = fmod(hue / 6.0, 1.0);
+        if (hue < 0) hue += 1.0;
+      }
+      hue *= 2 * M_PI;
+      x += cos(hue) * amount;
+      y += sin(hue) * amount;
+      weight += amount;
+    }
+  stbi_image_free(px);
+  t.w = w; t.h = h; t.meta = 1;
+  t.hue = -1;
+  if (weight && hypot(x, y) / weight > .05) {
+    t.hue = fmod(atan2(y, x) * (180.0 / M_PI), 360.0);  // math.degrees, then Python's float %
+    if (t.hue < 0) t.hue += 360;
+  }
+}
+
+// ---- settings: key=value lines beside the shared data folder, never inside it ----
+struct Settings { std::string path; std::map<std::string, std::string> kv; } CFG;
+static void load_settings(const std::string &path) {
+  CFG.path = path;
+  std::vector<uint8_t> b;
+  if (path.empty() || !read_plain(path, b)) return;
+  std::string text(b.begin(), b.end()), line;
+  for (size_t i = 0; i <= text.size(); i++) {
+    if (i < text.size() && text[i] != '\n') { if (text[i] != '\r') line += text[i]; continue; }
+    size_t eq = line.find('=');
+    if (eq != std::string::npos) CFG.kv[line.substr(0, eq)] = line.substr(eq + 1);
+    line.clear();
+  }
+}
+static void save_settings() {
+  if (CFG.path.empty()) return;
+  std::string text = "# DTS Skinner native settings\n";
+  for (auto &kv : CFG.kv) text += kv.first + "=" + kv.second + "\n";
+  std::string dir = prefix_of(CFG.path);
+  if (!dir.empty()) mkdir(dir.substr(0, dir.size() - 1).c_str(), 0755);
+  write_file(CFG.path, std::vector<uint8_t>(text.begin(), text.end()));
+}
+static std::string setting(const char *k, const char *fallback) { auto it = CFG.kv.find(k); return it == CFG.kv.end() ? fallback : it->second; }
+
+// ---- document: one DTS and its slots' current textures ----
+struct Doc {
+  std::string path, texdir;
+  dts::Shape shape;
+  dts::Model pose;                              // the viewer's static preview pose (export_model.py)
+  std::vector<std::string> base, names, files;  // original slot names, current names, current texture files
+  std::vector<TexXform> xf;                     // each slot's texture copy transform (skinner.js override transform)
+  bool interior = false;                        // a DIS (export_interior.py): static, no shape
+};
+
+// Beside the model, else in the library. A classic install has NAME.bmp where the slot says NAME.png (import_mission
+// tries .png, then .bmp); same-named bitmaps in other volumes differ, so beside the model comes first for both.
+static std::string slot_file(const Doc &d, const std::string &name) {
+  if (name.empty() || name[0] == '[') return "";
+  std::string dir = d.texdir.empty() ? prefix_of(d.path) : d.texdir + "/", here = dir + name, bmp = stem_of(name) + ".bmp";
+  if (exists_any(here)) return here;
+  if (exists_any(dir + bmp)) return dir + bmp;
+  auto it = L.by_name.find(lower(name));
+  if (it == L.by_name.end()) it = L.by_name.find(lower(bmp));
+  return it != L.by_name.end() ? it->second : here;
+}
+
+static void load_doc(Doc &d, const std::string &path, const std::string &texdir) {
+  std::vector<uint8_t> bytes;
+  if (!read_any(path, bytes)) throw std::runtime_error("cannot read " + path);
+  Doc n;
+  n.path = path;
+  n.texdir = texdir;
+  if ((n.interior = ends_with_ci(path, ".dis"))) {
+    // export_interior reads the DML and DIG beside the DIS; a library may keep them elsewhere, so then by name.
+    auto read_named = [&](const std::string &name, std::vector<uint8_t> &out) {
+      if (read_any(prefix_of(path) + name, out)) return true;
+      auto it = L.parts.find(lower(base_of(name)));
+      return it != L.parts.end() && read_any(it->second, out);
+    };
+    auto texture_size = [&](const std::string &png, int *w, int *h) {
+      std::vector<uint8_t> b;
+      std::string f = slot_file(n, png);
+      unsigned char *px = !f.empty() && read_any(f, b) ? decode_image(b, w, h, f) : nullptr;
+      bool ok = px != nullptr;
+      free(px);
+      return ok;
+    };
+    n.pose = dts::interior(bytes, read_named, texture_size);
+  } else {
+    n.shape = dts::parse(bytes);
+    n.pose = dts::preview(n.shape);
+  }
+  if (n.pose.vertices.empty()) throw std::runtime_error("no visible geometry in this model");
+  n.base = n.names = n.pose.material_textures;
+  for (auto &name : n.names) n.files.push_back(slot_file(n, name));
+  n.xf.assign(n.names.size(), TexXform());
+  d = std::move(n);
+}
+
+// Skinner's material override: the slot takes the image's file name, read from where the user picked it.
+static void set_slot(Doc &d, int slot, const std::string &file, TexXform xf = TexXform()) {
+  d.names[slot] = base_of(file); d.files[slot] = file; d.xf[slot] = xf;
+}
+static void reset_slot(Doc &d, int slot) { d.names[slot] = d.base[slot]; d.files[slot] = slot_file(d, d.base[slot]); d.xf[slot] = TexXform(); }
+static std::string xf_label(const TexXform &t) {
+  return (t.rotation ? " r" + std::to_string(t.rotation) : "") + (t.flip_x ? " H" : "") + (t.flip_y ? " V" : "");
+}
+
+// GLB with the current slot textures and the DTS sequences baked as clips (app.py export_glb for t1).
+static std::vector<uint8_t> export_glb(const Doc &d, std::string &note, int *clips) {
+  dts::Model m = d.pose;
+  m.material_textures = d.names;
+  if (d.interior) {  // animate_t1.load_animated_model: a DIS is static
+    if (clips) *clips = 0;
+    return model_to_glb(m, d.files, "{\"animation_status\":\"Static DIS interior; no DTS model sequences\",\"exporter\":\"DTS Skinner native\"}", d.xf, false);
+  }
+  std::string status = "Source DTS sequences baked";
+  try {
+    m = dts::animated(d.shape, m);
+    if (d.shape.sequences.empty()) status = "Source DTS has no sequences";
+    else if (!m.unsupported.empty()) status = "Partial: malformed source sequences excluded";
+  } catch (const std::exception &e) {
+    status = std::string("Animation not exported: ") + e.what();
+    note = status;
+  }
+  std::string meta = "{\"game\":\"t1\",\"animation_source\":" + json_string(base_of(d.path)) + ",\"animation_status\":" + json_string(status) +
+                     ",\"source_sequence_count\":" + std::to_string(d.shape.sequences.size()) + ",\"sample_rate\":30,\"source_version\":" +
+                     std::to_string(d.shape.version) + ",\"unsupported_sequences\":[";
+  for (size_t i = 0; i < m.unsupported.size(); i++) meta += (i ? "," : "") + json_string(m.unsupported[i]);
+  meta += "],\"exporter\":\"DTS Skinner native\"}";
+  if (clips) *clips = (int)m.clips.size();
+  return model_to_glb(m, d.files, meta, d.xf);
+}
+
+// ---- OBJ + MTL + textures in a ZIP (tools/obj_exporter.py json_to_obj_zip, for t1) ----
+static uint32_t crc32_of(const std::vector<uint8_t> &d) {
+  static uint32_t table[256];
+  if (!table[1])
+    for (uint32_t i = 0; i < 256; i++) { uint32_t c = i; for (int k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >> 1) : c >> 1; table[i] = c; }
+  uint32_t c = 0xFFFFFFFF;
+  for (uint8_t b : d) c = table[(c ^ b) & 255] ^ (c >> 8);
+  return c ^ 0xFFFFFFFF;
+}
+// ponytail: stored (uncompressed) entries; the server deflates. Readers take either.
+static std::vector<uint8_t> zip_stored(const std::vector<std::pair<std::string, std::vector<uint8_t>>> &files) {
+  std::vector<uint8_t> out, cd;
+  auto put16 = [](std::vector<uint8_t> &v, uint32_t x) { v.push_back(x & 255); v.push_back(x >> 8 & 255); };
+  auto put32 = [&](std::vector<uint8_t> &v, uint32_t x) { put16(v, x & 0xffff); put16(v, x >> 16); };
+  time_t now = time(nullptr);
+  struct tm lt;
+  localtime_r(&now, &lt);
+  uint32_t dtime = lt.tm_hour << 11 | lt.tm_min << 5 | lt.tm_sec / 2, ddate = (lt.tm_year - 80) << 9 | (lt.tm_mon + 1) << 5 | lt.tm_mday;
+  for (auto &[name, data] : files) {
+    uint32_t crc = crc32_of(data), off = (uint32_t)out.size(), utf8 = 0;
+    for (char c : name) if ((unsigned char)c >= 0x80) utf8 = 0x800;
+    for (int central = 0; central < 2; central++) {
+      std::vector<uint8_t> &v = central ? cd : out;
+      put32(v, central ? 0x02014b50 : 0x04034b50);
+      if (central) put16(v, 20);
+      put16(v, 20); put16(v, utf8); put16(v, 0); put16(v, dtime); put16(v, ddate);
+      put32(v, crc); put32(v, (uint32_t)data.size()); put32(v, (uint32_t)data.size()); put16(v, (uint32_t)name.size()); put16(v, 0);
+      if (central) { put16(v, 0); put16(v, 0); put16(v, 0); put32(v, 0); put32(v, off); }
+      v.insert(v.end(), name.begin(), name.end());
+    }
+    out.insert(out.end(), data.begin(), data.end());
+  }
+  uint32_t cd_off = (uint32_t)out.size();
+  out.insert(out.end(), cd.begin(), cd.end());
+  put32(out, 0x06054b50); put16(out, 0); put16(out, 0); put16(out, (uint32_t)files.size()); put16(out, (uint32_t)files.size());
+  put32(out, (uint32_t)cd.size()); put32(out, cd_off); put16(out, 0);
+  return out;
+}
+static std::vector<uint8_t> text_file(const std::string &s) {  // Python text mode on Windows: \n is written as \r\n
+  std::vector<uint8_t> v;
+  for (char c : s) { if (c == '\n') v.push_back('\r'); v.push_back((uint8_t)c); }
+  return v;
+}
+static const char *OBJ_README = R"(DTS Skinner - OBJ Export
+========================================
+
+Model: %s
+Export Date: Auto-generated
+Scale Factor: 1.0 (pre-applied)
+
+Contents:
+---------
+- %s.obj   (3D geometry)
+- %s.mtl   (material definitions)
+- *.png             (textures)
+
+Import Instructions:
+--------------------
+1. Extract all files to your project folder
+2. Import the .obj file into your 3D application
+3. Materials should auto-link via the .mtl file
+4. If textures don't appear, manually assign them to materials
+
+Coordinate System:
+------------------
+- Right-handed, Y-up coordinate system
+- Standard OBJ format
+- UV coordinates: Bottom-left origin
+
+Troubleshooting:
+----------------
+- Model too large/small: Adjust scale in your 3D application
+- Textures not loading: Check texture files are in same folder as .obj
+- Materials appear grey: Manually assign textures to material slots
+- Wrong orientation: May need rotation adjustment depending on target application
+
+Notes:
+------
+- Original format: Tribes 1 DTS/DIS
+- Processed by DTS Skinner
+- GitHub: https://github.com/shadoh420/DTS_Skinner
+
+For issues or questions, please open an issue on GitHub.
+)";
+static unsigned char *load_image(const std::string &path, int *w, int *h, bool keep_alpha = true);
+static std::vector<uint8_t> export_obj_zip(const Doc &d, const std::string &model, int *texture_count = nullptr) {
+  const dts::Model &m = d.pose;
+  const auto &p = m.vertices;
+  const auto &ix = m.indices;
+  size_t n = d.names.size();
+  auto f6 = [](double v) { char s[48]; snprintf(s, sizeof s, "%.6f", v); return std::string(s); };
+  auto is_jpg = [](const std::string &f) {  // obj_exporter's copies (.dds, .jpg), and a classic install's bitmaps
+    return ends_with_ci(f, ".jpg") || ends_with_ci(f, ".jpeg") || ends_with_ci(f, ".dds") || ends_with_ci(f, ".bmp");
+  };
+  // Transformed copies (and JPGs) are written as PNGs under texture_workshop.transformed_name, never over another file's name.
+  std::vector<std::string> names = d.names;
+  std::map<std::string, int> reserved;
+  for (auto &s : names) reserved[lower(s)] = 1;
+  std::map<std::pair<std::string, std::string>, std::string> copies;
+  for (size_t s = 0; s < n; s++) {
+    if (!(!d.xf[s].identity() || is_jpg(d.files[s])) || d.names[s].rfind("[", 0) == 0) continue;
+    auto key = std::make_pair(d.files[s], xform_json(d.xf[s]));
+    if (!copies.count(key)) {
+      const TexXform &t = d.xf[s];
+      std::string suffix = (t.rotation ? "_r" + std::to_string(t.rotation) : "") + (t.flip_x ? "_flipx" : "") + (t.flip_y ? "_flipy" : "");
+      std::string c = stem_of(names[s]) + (suffix.empty() ? "_copy" : suffix) + ".png";
+      while (reserved.count(lower(c))) c = "_" + c;
+      reserved[lower(c)] = 1;
+      copies[key] = c;
+    }
+    names[s] = copies[key];
+  }
+  // compute_smooth_normals: (v1 - v0) x (v2 - v0) summed per vertex; written negated with the winding reversed (t1 is cw).
+  std::vector<double> acc(p.size(), 0.0);
+  for (size_t i = 0; i + 2 < ix.size(); i += 3) {
+    const double *a = &p[ix[i] * 3], *b = &p[ix[i + 1] * 3], *c = &p[ix[i + 2] * 3];
+    double e1[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]}, e2[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
+    double f[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
+    for (int v = 0; v < 3; v++)
+      for (int k = 0; k < 3; k++) acc[ix[i + v] * 3 + k] += f[k];
+  }
+  std::string o = "# Exported from DTS Skinner\n# Model: " + model + "\n# Right-handed, Y-up coordinate system\n# Scale factor: 1.0 applied\nmtllib " + model + ".mtl\n\n";
+  o += "# Vertices: " + std::to_string(p.size() / 3) + "\n";
+  for (size_t i = 0; i + 2 < p.size(); i += 3) o += "v " + f6(p[i]) + " " + f6(p[i + 1]) + " " + f6(p[i + 2]) + "\n";
+  o += "\n# Texture coordinates: " + std::to_string(m.uvs.size() / 2) + "\n";
+  for (size_t i = 0; i + 1 < m.uvs.size(); i += 2) o += "vt " + f6(m.uvs[i]) + " " + f6(1.0 - (double)m.uvs[i + 1]) + "\n";
+  o += "\n# Normals: " + std::to_string(p.size() / 3) + "\n";
+  for (size_t i = 0; i < acc.size(); i += 3) {
+    double l = sqrt(acc[i] * acc[i] + acc[i + 1] * acc[i + 1] + acc[i + 2] * acc[i + 2]);
+    double nx = l < 1e-6 ? 0 : acc[i] / l, ny = l < 1e-6 ? 1 : acc[i + 1] / l, nz = l < 1e-6 ? 0 : acc[i + 2] / l;
+    o += "vn " + f6(-1 * nx) + " " + f6(-1 * ny) + " " + f6(-1 * nz) + "\n";
+  }
+  o += "\n# Faces\n";
+  auto faces = [&](size_t start, size_t count) {
+    for (size_t i = start; i < start + count; i += 3) {
+      if (i + 2 >= ix.size()) break;
+      std::string a = std::to_string(ix[i] + 1), b = std::to_string(ix[i + 1] + 1), c = std::to_string(ix[i + 2] + 1);
+      o += "f " + a + "/" + a + "/" + a + " " + c + "/" + c + "/" + c + " " + b + "/" + b + "/" + b + "\n";
+    }
+  };
+  if (!m.groups.empty())
+    for (auto &g : m.groups) {
+      int mat = g.material < 0 || g.material >= (int)n ? 0 : g.material;
+      o += "usemtl material_" + std::to_string(mat) + "\n";
+      faces(g.start, g.count);
+      o += "\n";
+    }
+  else { o += "usemtl material_0\n"; faces(0, ix.size()); }
+  if (!o.empty() && o.back() == '\n') o.pop_back();  // '\n'.join(lines): no newline after the last line
+  std::string mtl = "# Material library for " + model + "\n# Generated by DTS Skinner\n\n";
+  for (size_t s = 0; s < n; s++) {
+    mtl += "newmtl material_" + std::to_string(s) + "\nKa 1.000 1.000 1.000\nKd 1.000 1.000 1.000\nKs 0.000 0.000 0.000\nNs 0.000\nd 1.0\nillum 1\n";
+    if (!names[s].empty() && names[s].rfind("[Slot", 0) != 0) {
+      mtl += "map_Kd " + names[s] + "\n";
+      if (s < m.material_flags.size() && !m.material_flags.empty() && (m.material_flags[s] & 4)) mtl += "map_d " + names[s] + "\n";
+    }
+    mtl += "\n";
+  }
+  mtl.pop_back();
+  std::string readme = OBJ_README;
+  for (size_t at = 0; (at = readme.find("%s", at)) != std::string::npos; at += model.size()) readme.replace(at, 2, model);
+  std::vector<std::string> missing;
+  for (size_t s = 0; s < n; s++)
+    if (names[s].rfind("[", 0) != 0 && (d.files[s].empty() || !exists_any(d.files[s])) && std::find(missing.begin(), missing.end(), names[s]) == missing.end())
+      missing.push_back(names[s]);
+  if (!missing.empty()) {
+    readme += "\nMissing textures (not included):\n";
+    for (size_t i = 0; i < missing.size(); i++) readme += (i ? "\n" : "") + missing[i];
+    readme += "\n";
+  }
+  std::vector<std::pair<std::string, std::vector<uint8_t>>> files = {
+      {model + ".obj", text_file(o)}, {model + ".mtl", text_file(mtl)}, {"README.txt", text_file(readme)}};
+  if (!copies.empty()) {  // metadata.json: json.dumps(indent=2), written as bytes
+    J meta;
+    meta.t = 'o';
+    J a[5];
+    for (auto &x : a) x.t = 'a';
+    for (size_t s = 0; s < n; s++) {
+      a[0].a.push_back(jstring(d.names[s]));
+      a[1].a.push_back(jstring("t1"));
+      a[2].a.push_back(jstring(names[s]));
+      J t;
+      t.t = 'o';
+      jset(t, "rotation", jraw(std::to_string(d.xf[s].rotation)));
+      jset(t, "flip_x", jraw(d.xf[s].flip_x ? "true" : "false"));
+      jset(t, "flip_y", jraw(d.xf[s].flip_y ? "true" : "false"));
+      a[3].a.push_back(t);
+    }
+    for (auto f : m.material_flags) a[4].a.push_back(jraw(std::to_string(f)));
+    const char *keys[5] = {"material_textures", "material_texture_games", "material_texture_paths", "material_texture_transforms", "material_flags"};
+    for (int k = 0; k < 5; k++) jset(meta, keys[k], a[k]);
+    std::string text;
+    jdump(meta, text, true);
+    files.push_back({"metadata.json", std::vector<uint8_t>(text.begin(), text.end())});
+  }
+  // Each exported name once, in first-seen order, from the last slot that uses it (dict(zip(...)) in the server).
+  std::vector<std::string> order;
+  std::map<std::string, size_t> last;
+  for (size_t s = 0; s < n; s++) { if (!last.count(names[s])) order.push_back(names[s]); last[names[s]] = s; }
+  int copied = 0;
+  for (auto &name : order) {
+    size_t s = last[name];
+    if (name.empty() || name[0] == '[' || d.files[s].empty() || !exists_any(d.files[s])) continue;
+    std::vector<uint8_t> bytes;
+    if (!d.xf[s].identity() || is_jpg(d.files[s])) {
+      int w, h, tw, th;
+      unsigned char *px = load_image(d.files[s], &w, &h, !d.interior);
+      if (!px) continue;
+      std::vector<unsigned char> turned = transform_rgba(px, w, h, d.xf[s], &tw, &th);
+      stbi_image_free(px);
+      stbi_write_png_to_func([](void *ctx, void *data, int size) { auto *v = (std::vector<uint8_t> *)ctx; v->insert(v->end(), (uint8_t *)data, (uint8_t *)data + size); },
+                             &bytes, tw, th, 4, turned.data(), tw * 4);
+    } else if (!read_any(d.files[s], bytes)) continue;
+    files.push_back({name, bytes});
+    copied++;
+  }
+  if (texture_count) *texture_count = copied;
+  return zip_stored(files);
+}
+
+// ---- view state ----
+struct Tex { unsigned id = 0; bool alpha = false, missing = false; };
+struct Thumb { unsigned id = 0; int w = 0, h = 0, state = 0; };  // state: 1 queued, 2 ready, 3 unreadable
+static const int LP = 300, RP = 340, S = 2, GLYPH = 8 * S, ROW = 26;
+struct Rect { int x = 0, y = 0, w = 0, h = 0; int cx() const { return x + w / 2; } int cy() const { return y + h / 2; } };
+
+// skinner.js view settings that undo records (its historyFields), and the model group's rotation and position.
+struct Opts {
+  bool wire = false, light = false, turn = false, fly = false;  // fly: navigationStyle "fly" (else walk)
+  unsigned bg = 0x182229;
+  int fov = 45, preset = 0;              // preset: index into PRESETS
+  double step = 1, speed = 5;            // Move step; walkSpeed (model units / second)
+  double rot[3] = {0, 0, 0};             // group.rotation, three.js Euler XYZ
+  double pos[3] = {0, 0, 0};             // group.position
+  bool operator==(const Opts &) const = default;
+};
+// skinner.js texture filters: the search, size bounds, tolerances and the size/hue references (sizeReference, hueReference).
+struct TexRef { bool on = false; std::string name; int w = 0, h = 0; double hue = -1; bool operator==(const TexRef &) const = default; };
+struct Filters {
+  std::string query, wmin, wmax, hmin, hmax, stol = "16", htol = "20";
+  TexRef size, hue;
+  bool operator==(const Filters &) const = default;
+};
+static const char *PRESETS[7] = {"Perspective", "Front", "Back", "Left", "Right", "Top", "Bottom"};
+static const double PRESET_DIRS[7][3] = {{0, .25, 1}, {0, 0, 1}, {0, 0, -1}, {-1, 0, 0}, {1, 0, 0}, {0, 1, .0001}, {0, -1, .0001}};
+// Text boxes. Below F_FOV the text is live (searches, filter fields, tags, family name); from F_FOV on a box edits a
+// copy in V.edit that Enter or leaving the box commits. F_POSX + 0..2 are the position fields.
+enum { F_MODEL = 1, F_TEX, F_WMIN, F_WMAX, F_HMIN, F_HMAX, F_STOL, F_HTOL, F_TAGS, F_FAMILY, F_FOV, F_BG, F_STEP, F_SPEED, F_POSX };
+
+struct View {
+  Doc doc;
+  bool loaded = false;
+  std::vector<Tex> tex;
+  std::vector<float> verts, uvs, norms;
+  double radius = 1;
+  Opts o;
+  std::map<std::string, TexXform> drafts;  // texture copy transforms by texture path (skinner.js drafts)
+  Filters f;
+  std::string tags_edit, tags_for;         // the tag box's text, and the texture it was filled from
+  std::string family_name;                 // the Family name box
+  bool walking = false, full = false;      // walk/fly navigation; fullscreen 3D view
+  std::map<int, bool> keys;                // keys held (virtual key codes), from key-down/up messages
+  int tab = 0;                             // right panel: 0 textures, 1 find, 2 view and model, 3 info
+  bool preset_open = false;
+  std::string edit;                        // the focused number/colour box's text while typing
+  std::map<int, Rect> boxes;               // text boxes drawn last frame, for focus at mouse-down
+  std::string png_request;                 // Save view PNG: written right after the next 3D draw
+  Rect r_tab[4], r_light, r_wire, r_rotx, r_walk, r_full, r_similar_size, r_similar_hue, r_save_tags, r_move_sel, r_obj;
+  Rect r_fov, r_pick;                      // the FOV slider, when drawn this frame; the colour button
+  bool fov_drag = false;
+  int fov_before = 45;                     // the FOV when the drag began: the drag is one undo step
+  double target[3] = {0, 0, 0}, theta = 0, phi = 1, dist = 1, near_ = .01, far_ = 1000;
+  int slot = 0, drag = -1, last_x = 0, last_y = 0, click_x = -1, click_y = -1, mouse_x = 0, mouse_y = 0;
+  float wheel = 0;
+  int focus = 0;  // text box with keyboard focus (an F_ id), 0 none
+  std::string model_query, family, tex_sel, hover_tex;
+  bool family_open = false;
+  std::string chosen;  // library entry last picked from the list or by Previous/Next
+  int model_scroll = 0, model_rows = 1, slot_scroll = 0, tex_scroll = 0, thumb = 120;
+  std::vector<int> shown_models, shown_tex;
+  std::string shown_key;
+  std::map<std::string, Thumb> thumbs;
+  std::deque<std::string> thumb_queue;
+  Rect view, r_msearch, r_mrow0, r_tsearch, r_thumb0, r_apply;
+  std::string status = "Choose library: pick your Tribes folder. Or open a .dts.";
+  unsigned font = 0;
+} V;
+
+static unsigned upload(const unsigned char *rgba, int w, int h) {
+  unsigned id;
+  glGenTextures(1, &id);
+  glBindTexture(GL_TEXTURE_2D, id);
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+  return id;
+}
+static unsigned char *load_image(const std::string &path, int *w, int *h, bool keep_alpha) {
+  std::vector<uint8_t> bytes;
+  return read_any(path, bytes) ? decode_image(bytes, w, h, path, keep_alpha) : nullptr;
+}
+
+// skinner.js makeTexture for t1: flipY false, nearest, repeat; any alpha < 255 makes the material transparent.
+static void load_slot_texture(int slot) {
+  Tex &t = V.tex[slot];
+  if (t.id) glDeleteTextures(1, &t.id);
+  t = Tex();
+  const std::string &file = V.doc.files[slot];
+  if (file.empty()) return;  // placeholder slot: grey
+  int w, h;
+  unsigned char *px = load_image(file, &w, &h, !V.doc.interior);
+  if (!px) { t.missing = true; return; }
+  for (int i = 0; i < w * h && !t.alpha; i++) t.alpha = px[i * 4 + 3] < 255;
+  const TexXform &xf = V.doc.xf[slot];
+  if (xf.identity()) t.id = upload(px, w, h);
+  else {  // the server's transformed copy (texture_workshop.transform_image)
+    int tw, th;
+    std::vector<unsigned char> turned = transform_rgba(px, w, h, xf, &tw, &th);
+    t.id = upload(turned.data(), tw, th);
+  }
+  stbi_image_free(px);
+}
+
+static void frame_model() {  // skinner.js frameModel: the chosen view's direction, aimed at the model's position
+  double fov = V.o.fov * M_PI / 180, aspect = (double)V.view.w / std::max(V.view.h, 1);
+  double half = std::min(fov / 2, atan(tan(fov / 2) * aspect));
+  V.dist = V.radius / sin(half) * 1.18;
+  const double *d = PRESET_DIRS[V.o.preset];
+  V.theta = atan2(d[0], d[2]);
+  V.phi = acos(d[1] / sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]));
+  for (int k = 0; k < 3; k++) V.target[k] = V.o.pos[k];
+  V.near_ = std::max(std::min(V.radius / 10000, .01), .0001);
+  V.far_ = std::max(V.radius * 100, 10.0);
+}
+
+// ---- the model group's transform: three.js Euler XYZ <-> rotation matrix (row-major m[row * 3 + col]) ----
+static void euler_matrix(const double r[3], double m[9]) {  // Matrix4.makeRotationFromEuler, order XYZ
+  double a = cos(r[0]), b = sin(r[0]), c = cos(r[1]), d = sin(r[1]), e = cos(r[2]), f = sin(r[2]);
+  double ae = a * e, af = a * f, be = b * e, bf = b * f;
+  double out[9] = {c * e, -c * f, d, af + be * d, ae - bf * d, -b * c, bf - ae * d, be + af * d, a * c};
+  memcpy(m, out, sizeof out);
+}
+static void matrix_euler(const double m[9], double r[3]) {  // Euler.setFromRotationMatrix, order XYZ
+  r[1] = asin(std::min(std::max(m[2], -1.0), 1.0));
+  if (fabs(m[2]) < 0.9999999) { r[0] = atan2(-m[5], m[8]); r[2] = atan2(-m[1], m[0]); }
+  else { r[0] = atan2(m[7], m[4]); r[2] = 0; }
+}
+// Per-model orientation and position, kept like skinner.js's localStorage keys (skinner.orientation.t1.<name>).
+static std::string transform_key(const char *kind) { return std::string(kind) + ".t1." + base_of(V.doc.path); }
+static void save_transform(int which = 3) {  // 1 orientation, 2 position: skinner.js saves each on its own
+  const double *v[2] = {V.o.rot, V.o.pos};
+  const char *kinds[2] = {"orientation", "position"};
+  for (int i = 0; i < 2; i++) {
+    if (!(which & (1 << i))) continue;
+    if (!v[i][0] && !v[i][1] && !v[i][2]) { CFG.kv.erase(transform_key(kinds[i])); continue; }
+    char s[96];
+    snprintf(s, sizeof s, "%.17g,%.17g,%.17g", v[i][0], v[i][1], v[i][2]);
+    CFG.kv[transform_key(kinds[i])] = s;
+  }
+  save_settings();
+}
+static void load_transform() {
+  double *v[2] = {V.o.rot, V.o.pos};
+  const char *kinds[2] = {"orientation", "position"};
+  for (int i = 0; i < 2; i++) {
+    double t[3];
+    std::string s = setting(transform_key(kinds[i]).c_str(), "");
+    bool ok = sscanf(s.c_str(), "%lf,%lf,%lf", &t[0], &t[1], &t[2]) == 3 && std::isfinite(t[0]) && std::isfinite(t[1]) && std::isfinite(t[2]);
+    for (int k = 0; k < 3; k++) v[i][k] = ok ? t[k] : 0;
+  }
+}
+
+static bool open_model(const std::string &path, const std::string &texdir) {
+  try {
+    load_doc(V.doc, path, texdir);
+  } catch (const std::exception &e) {
+    V.status = std::string("Could not open ") + base_of(path) + ": " + e.what();
+    return false;
+  }
+  for (auto &t : V.tex) if (t.id) glDeleteTextures(1, &t.id);
+  V.tex.assign(V.doc.names.size(), Tex());
+  for (size_t i = 0; i < V.tex.size(); i++) load_slot_texture((int)i);
+  // three.js computeBoundingSphere: box centre, farthest vertex; the viewer centres geometry on it.
+  const auto &p = V.doc.pose.vertices;
+  double lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY}, c[3], r2 = 0;
+  for (size_t i = 0; i < p.size(); i++) { lo[i % 3] = std::min(lo[i % 3], p[i]); hi[i % 3] = std::max(hi[i % 3], p[i]); }
+  for (int k = 0; k < 3; k++) c[k] = (lo[k] + hi[k]) / 2;
+  for (size_t i = 0; i < p.size(); i += 3) {
+    double dx = p[i] - c[0], dy = p[i + 1] - c[1], dz = p[i + 2] - c[2];
+    r2 = std::max(r2, dx * dx + dy * dy + dz * dz);
+  }
+  V.radius = std::max(sqrt(r2), 0.001);
+  V.verts.resize(p.size());
+  for (size_t i = 0; i < p.size(); i++) V.verts[i] = (float)(p[i] - c[i % 3]);
+  V.uvs.assign(V.doc.pose.uvs.begin(), V.doc.pose.uvs.end());
+  // three.js computeVertexNormals: area-weighted face normals (C-B) x (A-B), summed per index, normalised.
+  const auto &ix = V.doc.pose.indices;
+  std::vector<double> n(V.verts.size(), 0.0);
+  for (size_t i = 0; i + 2 < ix.size(); i += 3) {
+    const float *a = &V.verts[ix[i] * 3], *b = &V.verts[ix[i + 1] * 3], *c = &V.verts[ix[i + 2] * 3];
+    double cb[3] = {(double)c[0] - b[0], (double)c[1] - b[1], (double)c[2] - b[2]}, ab[3] = {(double)a[0] - b[0], (double)a[1] - b[1], (double)a[2] - b[2]};
+    double f[3] = {cb[1] * ab[2] - cb[2] * ab[1], cb[2] * ab[0] - cb[0] * ab[2], cb[0] * ab[1] - cb[1] * ab[0]};
+    for (int v = 0; v < 3; v++)
+      for (int k = 0; k < 3; k++) n[ix[i + v] * 3 + k] += f[k];
+  }
+  V.norms.resize(n.size());
+  for (size_t i = 0; i < n.size(); i += 3) {
+    double l = sqrt(n[i] * n[i] + n[i + 1] * n[i + 1] + n[i + 2] * n[i + 2]);
+    for (int k = 0; k < 3; k++) V.norms[i + k] = (float)(l ? n[i + k] / l : n[i + k]);
+  }
+  V.slot = 0;
+  V.slot_scroll = 0;
+  V.loaded = true;
+  load_transform();
+  V.o.preset = 0;  // skinner.js selectModel: Perspective
+  frame_model();
+  int missing = 0;
+  for (auto &t : V.tex) missing += t.missing;
+  V.status = missing ? "Loaded with " + std::to_string(missing) + " missing texture(s); shown magenta." : "Preview ready.";
+  plat_title(("DTS Skinner - " + base_of(path)).c_str());
+  CFG.kv["model"] = path;
+  return true;
+}
+
+// ---- undo/redo: snapshots of the model and its slots, as skinner.js records actions (100 kept) ----
+struct Snap {
+  std::string path;
+  std::vector<std::string> names, files;
+  std::vector<TexXform> xf;
+  std::map<std::string, TexXform> drafts;
+  Opts o;
+  int slot = 0;
+  Filters f;
+  double cam[6] = {0, 0, 0, 0, 0, 0};  // skinner.js snapshot camera and orbit target: target xyz, theta, phi, distance
+};
+// A step restores a snapshot, or (tag edits) writes a texture's tags back: skinner.js saveTextureTags {before, after}.
+struct Step { std::string label; Snap before, after; std::string tag_file; std::vector<std::string> tags_before, tags_after; };
+static std::vector<Step> history, future;
+static Snap snap() {
+  Snap s{V.loaded ? V.doc.path : "", V.doc.names, V.doc.files, V.doc.xf, V.drafts, V.o, V.slot, V.f};
+  double c[6] = {V.target[0], V.target[1], V.target[2], V.theta, V.phi, V.dist};
+  memcpy(s.cam, c, sizeof c);
+  return s;
+}
+static bool same(const Snap &a, const Snap &b) {
+  return a.path == b.path && a.names == b.names && a.files == b.files && a.xf == b.xf && a.drafts == b.drafts && a.o == b.o && a.f == b.f &&
+         !memcmp(a.cam, b.cam, sizeof a.cam);
+}
+static Snap walk_start;
+static void record(const std::string &label, const Snap &before) {
+  Snap after = snap();
+  if (same(before, after)) return;
+  history.push_back({label, before, after});
+  if (history.size() > 100) history.erase(history.begin());
+  future.clear();
+}
+static void restore(const Snap &s) {
+  V.drafts = s.drafts;
+  V.f = s.f;
+  V.o = s.o;
+  if (s.path.empty()) { V.loaded = false; return; }
+  if (!V.loaded || s.path != V.doc.path) {
+    std::string texdir = V.doc.texdir;
+    if (!open_model(s.path, texdir)) return;
+    V.o = s.o;
+  }
+  save_transform();
+  for (int k = 0; k < 3; k++) V.target[k] = s.cam[k];  // the camera as it was (skinner.js restoreState)
+  V.theta = s.cam[3]; V.phi = s.cam[4]; V.dist = s.cam[5];
+  if (s.names.size() != V.doc.names.size()) return;
+  V.doc.names = s.names;
+  V.doc.files = s.files;
+  V.doc.xf = s.xf;
+  for (size_t i = 0; i < V.tex.size(); i++) load_slot_texture((int)i);
+  V.slot = std::max(std::min(s.slot, (int)V.doc.names.size() - 1), 0);
+}
+static bool save_tags(const std::string &file, const std::vector<std::string> &tags, std::string &err);
+static void undo(bool redo) {
+  auto &from = redo ? future : history, &to = redo ? history : future;
+  if (from.empty()) return;
+  Step st = from.back();
+  if (!st.tag_file.empty()) {  // tags live in the shared file: write the other side back
+    std::string err;
+    if (!save_tags(st.tag_file, redo ? st.tags_after : st.tags_before, err)) { V.status = err; return; }
+  } else restore(redo ? st.after : st.before);
+  from.pop_back();
+  to.push_back(st);
+  V.status = std::string(redo ? "Redid " : "Undid ") + st.label + ".";
+}
+
+static void select_model(const std::string &path, const std::string &texdir = "") {
+  Snap before = snap();
+  if (open_model(path, texdir)) record("Select model", before);
+}
+static void apply_texture(int slot, const std::string &file, TexXform xf = TexXform()) {
+  if (!V.loaded || slot < 0 || slot >= (int)V.tex.size()) return;
+  Snap before = snap();
+  set_slot(V.doc, slot, file, xf);
+  load_slot_texture(slot);
+  V.status = V.tex[slot].missing ? "Could not read " + base_of(file) : "Slot " + std::to_string(slot) + " now uses " + base_of(file) + xf_label(xf) + ".";
+  record("Apply texture", before);
+}
+static TexXform draft_of(const std::string &path) { auto it = V.drafts.find(path); return it == V.drafts.end() ? TexXform() : it->second; }
+// skinner.js transformCandidate: a quarter turn also swaps the flips; "reset" clears; otherwise toggles one flip.
+static void transform_draft(int op) {  // op: -90, 90, 1 flip x, 2 flip y, 0 reset
+  if (V.tex_sel.empty()) return;
+  Snap before = snap();
+  TexXform t = draft_of(V.tex_sel);
+  if (op == 90 || op == -90) { t.rotation = (t.rotation + op + 360) % 360; std::swap(t.flip_x, t.flip_y); }
+  else if (op == 0) t = TexXform();
+  else if (op == 1) t.flip_x = !t.flip_x;
+  else t.flip_y = !t.flip_y;
+  if (t.identity()) V.drafts.erase(V.tex_sel); else V.drafts[V.tex_sel] = t;
+  record("Transform texture copy", before);
+}
+static void set_opts(const char *label, const Opts &o) {  // one undo step for a view setting
+  Snap before = snap();
+  bool reframe = o.preset != V.o.preset;
+  V.o = o;
+  if (reframe && V.loaded) frame_model();
+  record(label, before);
+}
+static void fov_from_slider(int mx) {  // step 1, 20..110, the knob centred under the pointer
+  double t = (mx - V.r_fov.x - 6) / (double)std::max(V.r_fov.w - 12, 1);
+  V.o.fov = (int)std::min(std::max(lround(20 + t * 90), 20L), 110L);
+}
+// The model rotate buttons: a world-axis quarter turn, premultiplied (skinner.js rotX90 etc.); stops the turntable.
+static void rotate_model(int axis, int sign) {
+  if (!V.loaded) return;
+  Opts o = V.o;
+  double r[9], q[9], m[9], c = cos(sign * M_PI / 2), s = sin(sign * M_PI / 2);
+  double ax[3][9] = {{1, 0, 0, 0, c, -s, 0, s, c}, {c, 0, s, 0, 1, 0, -s, 0, c}, {c, -s, 0, s, c, 0, 0, 0, 1}};
+  memcpy(q, ax[axis], sizeof q);
+  euler_matrix(o.rot, r);
+  for (int i = 0; i < 3; i++)
+    for (int j = 0; j < 3; j++) m[i * 3 + j] = q[i * 3] * r[j] + q[i * 3 + 1] * r[3 + j] + q[i * 3 + 2] * r[6 + j];
+  matrix_euler(m, o.rot);
+  o.turn = false;
+  set_opts("Rotate model", o);
+  save_transform(1);
+}
+static void move_model(int axis, int sign) {
+  if (!V.loaded) return;
+  Opts o = V.o;
+  o.pos[axis] += sign * o.step;
+  set_opts("Move model", o);
+  save_transform(2);
+}
+static void reset_orientation() {  // skinner.js resetRot: no rotation, Perspective, reframed
+  if (!V.loaded) return;
+  Opts o = V.o;
+  o.rot[0] = o.rot[1] = o.rot[2] = 0;
+  o.turn = false;
+  Snap before = snap();
+  V.o = o;
+  V.o.preset = 0;
+  frame_model();
+  record("Reset orientation", before);
+  save_transform(1);
+}
+static void reset_position() {
+  if (!V.loaded) return;
+  Opts o = V.o;
+  o.pos[0] = o.pos[1] = o.pos[2] = 0;
+  set_opts("Reset position", o);
+  save_transform(2);
+}
+static void reset_all() {  // skinner.js resetAll: default view, no transform, original slots, no texture copy drafts
+  if (!V.loaded) return;
+  Snap before = snap();
+  V.o = Opts();
+  V.drafts.clear();
+  V.f = Filters();  // skinner.js clearTextureFilters, and the tolerances back to their defaults
+  for (size_t i = 0; i < V.doc.names.size(); i++) reset_slot(V.doc, (int)i);
+  for (size_t i = 0; i < V.tex.size(); i++) load_slot_texture((int)i);
+  save_transform();
+  frame_model();
+  V.status = "Defaults restored.";
+  record("Reset all", before);
+}
+
+// Number and colour boxes: text shown when a box takes focus, and what Enter or leaving it commits.
+static std::string number(double v) { char s[40]; snprintf(s, sizeof s, "%.10g", v); return s; }  // toPrecision(10)
+static std::string field_value(int id) {
+  char s[16];
+  if (id == F_FOV) return std::to_string(V.o.fov);
+  if (id == F_BG) { snprintf(s, sizeof s, "#%06x", V.o.bg); return s; }
+  if (id == F_STEP) return number(V.o.step);
+  if (id == F_SPEED) return number(V.o.speed);
+  if (id >= F_POSX && id < F_POSX + 3) return number(V.o.pos[id - F_POSX]);
+  return "";
+}
+static std::string *live_text(int id) {  // the string a live box edits; nullptr for a number box (it edits V.edit)
+  switch (id) {
+    case F_MODEL: return &V.model_query;
+    case F_TEX: return &V.f.query;
+    case F_WMIN: return &V.f.wmin;
+    case F_WMAX: return &V.f.wmax;
+    case F_HMIN: return &V.f.hmin;
+    case F_HMAX: return &V.f.hmax;
+    case F_STOL: return &V.f.stol;
+    case F_HTOL: return &V.f.htol;
+    case F_TAGS: return &V.tags_edit;
+    case F_FAMILY: return &V.family_name;
+  }
+  return nullptr;
+}
+static bool parse_number(const std::string &s, double *out) {
+  char *end;
+  *out = strtod(s.c_str(), &end);
+  while (*end == ' ') end++;
+  return !s.empty() && !*end && std::isfinite(*out);
+}
+static void commit_field(int id, const std::string &s) {
+  Opts o = V.o;
+  double v = 0;
+  bool ok = parse_number(s, &v);
+  if (id == F_FOV) {  // skinner.js updateFieldOfView: Number(value) || 45, rounded, 20..110
+    o.fov = (int)std::min(std::max(floor((ok && v ? v : 45) + .5), 20.0), 110.0);
+    set_opts("Field of view", o);
+  } else if (id == F_BG) {
+    std::string h = !s.empty() && s[0] == '#' ? s.substr(1) : s;
+    if (h.size() != 6 || h.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) { V.status = "Background must be #rrggbb."; return; }
+    o.bg = (unsigned)strtoul(h.c_str(), nullptr, 16);
+    set_opts("Background color", o);
+  } else if (id == F_STEP) {
+    if (!ok || v <= 0) { V.status = "Move step must be a number above 0."; return; }
+    o.step = v;
+    set_opts("Preview settings", o);
+  } else if (id == F_SPEED) {  // moveCamera: Math.max(.01, Math.min(100000, Number(value) || 5))
+    o.speed = std::max(.01, std::min(100000.0, ok && v ? v : 5));
+    set_opts("Preview settings", o);
+  } else if (id >= F_POSX && id < F_POSX + 3 && V.loaded) {
+    if (!ok) { V.status = "Position must be a number."; return; }
+    o.pos[id - F_POSX] = v;
+    set_opts("Position model", o);
+    save_transform(2);
+  }
+}
+static void reset_slot_action(int slot) {
+  Snap before = snap();
+  reset_slot(V.doc, slot);
+  load_slot_texture(slot);
+  V.status = "Slot reset.";
+  record("Reset slot", before);
+}
+
+static bool save_glb(const std::string &out) {
+  std::string note;
+  int clips = 0;
+  try {
+    std::vector<uint8_t> glb = export_glb(V.doc, note, &clips);
+    if (!write_file(out, glb)) { V.status = "Could not write " + out; return false; }
+    V.status = "Exported " + base_of(out) + " (" + std::to_string(glb.size() / 1024) + " KB, " + std::to_string(clips) + " clips)." + (note.empty() ? "" : " " + note);
+    return true;
+  } catch (const std::exception &e) {
+    V.status = std::string("Export failed: ") + e.what();
+    return false;
+  }
+}
+
+static void set_library(const std::string &dir) {
+  for (auto &kv : V.thumbs) if (kv.second.id) glDeleteTextures(1, &kv.second.id);
+  V.thumbs.clear();
+  V.thumb_queue.clear();
+  scan_library(dir);
+  V.shown_key.clear();
+  V.model_scroll = V.tex_scroll = 0;
+  V.family.clear();
+  CFG.kv["library"] = dir;
+  V.status = L.models.empty() && L.textures.empty() ? "No .dts or textures found in " + dir + " (loose files or .zip volumes)."
+                                                    : std::to_string(L.models.size()) + " models, " + std::to_string(L.textures.size()) + " textures. " + L.note;
+}
+
+// skinner.js filterSkins bounds: empty is Any; otherwise a whole number above 0, and min <= max.
+static bool parse_bound(const std::string &s, int *out) {
+  double v;
+  *out = 0;
+  if (s.empty()) return true;
+  if (!parse_number(s, &v) || v != floor(v) || v <= 0 || v > 1e9) return false;
+  *out = (int)v;
+  return true;
+}
+static bool bounds_valid(int b[4]) {
+  const std::string *s[4] = {&V.f.wmin, &V.f.wmax, &V.f.hmin, &V.f.hmax};
+  bool ok = true;
+  for (int i = 0; i < 4; i++) ok = parse_bound(*s[i], &b[i]) && ok;
+  return ok && !(b[0] && b[1] && b[0] > b[1]) && !(b[2] && b[3] && b[2] > b[3]);
+}
+static std::string similarity_status() {  // skinner.js similarityStatus
+  int b[4];
+  if (!bounds_valid(b)) return "Enter positive whole-pixel ranges with minimum <= maximum.";
+  std::string s;
+  if (V.f.size.on) s = "Size near " + V.f.size.name + " (" + std::to_string(V.f.size.w) + " x " + std::to_string(V.f.size.h) + ") +- " + V.f.stol + " px";
+  if (V.f.hue.on)
+    s += (s.empty() ? "" : " - ") + std::string("Hue near ") + V.f.hue.name + " (" + (V.f.hue.hue < 0 ? std::string("neutral") : std::to_string((int)lround(V.f.hue.hue)) + " deg") + ") +- " + V.f.htol + " deg";
+  return s;
+}
+// Every texture's size and hue, once. Decoding dominates, so up to 4 threads share the list. Safe because every zip a
+// texture path names was indexed by the scan (zip_index only reads), and each item is written by one thread.
+static void ensure_meta() {
+  if (std::all_of(L.textures.begin(), L.textures.end(), [](const TexItem &t) { return t.meta; })) return;
+  std::atomic<size_t> next{0};
+  size_t total = L.textures.size();
+  auto work = [&](bool main) {  // only the main thread draws progress
+    for (size_t i; (i = next++) < total;) {
+      texture_meta(L.textures[i]);
+      if (main) busy("Reading texture sizes and hues", std::min<size_t>(next, total), total);
+    }
+  };
+  unsigned n = std::min(std::max(std::thread::hardware_concurrency(), 1u), 4u);
+  busy_start();
+  std::vector<std::thread> pool;
+  for (unsigned k = 1; k < n; k++) pool.emplace_back(work, false);
+  work(true);
+  for (auto &t : pool) t.join();
+  busy_end();
+}
+static void refilter() {  // skinner.js filterCatalog and filterSkins
+  std::string key = L.dir + "\n" + V.model_query + "\n" + V.family + "\n" + V.f.query + "\n" + V.f.wmin + "," + V.f.wmax + "," + V.f.hmin + "," +
+                    V.f.hmax + "," + V.f.stol + "," + V.f.htol + "," + std::to_string(V.f.size.on) + V.f.size.name + std::to_string(V.f.hue.on) + V.f.hue.name +
+                    "\n" + std::to_string(L.models.size()) + "," + std::to_string(L.gen);
+  if (key == V.shown_key) return;
+  if (V.shown_key.substr(0, V.shown_key.rfind('\n')) != key.substr(0, key.rfind('\n'))) { V.model_scroll = 0; V.tex_scroll = 0; }
+  V.shown_key = key;
+  std::string q = ulower(V.model_query);
+  V.shown_models.clear();
+  for (size_t i = 0; i < L.models.size(); i++) {
+    const Entry &e = L.models[i];
+    if ((V.family.empty() || e.family == V.family) && ulower(e.name + " " + e.family).find(q) != std::string::npos) V.shown_models.push_back((int)i);
+  }
+  std::vector<std::string> terms;
+  std::string t;
+  for (char c : ulower(V.f.query) + " ") {
+    if (c == ' ' || c == ',' || c == '\t') { if (!t.empty()) terms.push_back(t); t.clear(); }
+    else t += c;
+  }
+  int b[4];
+  bool valid = bounds_valid(b), any_bound = b[0] || b[1] || b[2] || b[3];
+  double stol = NAN, htol = NAN;
+  if (!parse_number(V.f.stol, &stol)) stol = NAN;
+  if (!parse_number(V.f.htol, &htol)) htol = NAN;
+  if (valid && (any_bound || V.f.size.on || V.f.hue.on)) ensure_meta();
+  V.shown_tex.clear();
+  for (size_t i = 0; i < L.textures.size() && valid; i++) {
+    const TexItem &x = L.textures[i];
+    bool ok = true;
+    for (auto &term : terms) ok = ok && x.search.find(term) != std::string::npos;
+    if (!ok) continue;
+    bool readable = x.meta == 1 && x.w && x.h;
+    if (any_bound && (!readable || (b[0] && x.w < b[0]) || (b[1] && x.w > b[1]) || (b[2] && x.h < b[2]) || (b[3] && x.h > b[3]))) continue;
+    if (V.f.size.on && (!(stol >= 0) || !readable || abs(x.w - V.f.size.w) > stol || abs(x.h - V.f.size.h) > stol)) continue;
+    if (V.f.hue.on) {
+      if (!(htol >= 0 && htol <= 180) || !readable) continue;
+      if (V.f.hue.hue < 0 || x.hue < 0) { if ((V.f.hue.hue < 0) != (x.hue < 0)) continue; }  // neutral matches neutral only
+      else {
+        double d = fabs(x.hue - V.f.hue.hue);
+        if (std::min(d, 360 - d) > htol) continue;
+      }
+    }
+    V.shown_tex.push_back((int)i);
+  }
+}
+
+// ---- editing the shared data files (texture-tags.json, model-families.json), as app.py does ----
+static bool selftest_mode = false;
+// Reads the file fresh (edits the web app made since launch survive), changes its "t1" object, writes it through a
+// temporary file and a rename. Other games' entries are kept as they are; a file that does not parse is left alone.
+static bool edit_data_file(const char *name, const std::function<bool(J &)> &change, std::string &err, J *result = nullptr) {
+  if (selftest_mode && !getenv("SKINNER_DATA_DIR")) { err = "Self-test: set SKINNER_DATA_DIR to a scratch folder before editing tags or families."; return false; }
+  std::string dir = data_dir();
+  if (dir.empty()) { err = "No shared data folder (LOCALAPPDATA is not set)."; return false; }
+  std::string path = dir + "/" + name;
+  J root;
+  root.t = 'o';
+  struct stat st;
+  if (stat(path.c_str(), &st) == 0) {
+    std::vector<uint8_t> bytes;
+    if (!read_plain(path, bytes)) { err = std::string("Could not read ") + name + "."; return false; }
+    try { root = parse_json(std::string(bytes.begin(), bytes.end())); }
+    catch (const std::exception &e) { err = std::string(name) + " is not valid JSON (" + e.what() + "); existing data was preserved."; return false; }
+    if (root.t != 'o') { err = std::string("Invalid ") + name + "; existing data was preserved."; return false; }
+  }
+  J *game = nullptr;
+  for (auto &kv : root.o) if (kv.first == "t1") game = &kv.second;
+  if (!game) { J empty; empty.t = 'o'; game = jset(root, "t1", empty); }  // data.setdefault(game, {})
+  if (game->t != 'o') { err = std::string("Invalid ") + name + "; existing data was preserved."; return false; }
+  if (!change(*game)) return false;
+  std::string dumped;
+  jdump(root, dumped, false);
+  std::vector<uint8_t> text = text_file(dumped);  // write_json_atomic's text-mode file: \r\n on Windows
+  mkdir(dir.c_str(), 0755);
+  std::string tmp = path + ".native.tmp";
+  FILE *f = fopen(tmp.c_str(), "wb");
+  bool ok = f && fwrite(text.data(), 1, text.size(), f) == text.size() && fflush(f) == 0 && fsync(fileno(f)) == 0;
+  if (f && fclose(f) != 0) ok = false;
+  if (!ok || rename(tmp.c_str(), path.c_str()) != 0) { unlink(tmp.c_str()); err = std::string("Could not write ") + name + "."; return false; }
+  if (result) *result = root;
+  return true;
+}
+static std::string squeeze(const std::string &s) {  // ' '.join(s.split())
+  std::string out, word;
+  for (char c : s + " ") {
+    if (isspace((unsigned char)c)) { if (!word.empty()) out += (out.empty() ? "" : " ") + word; word.clear(); }
+    else word += c;
+  }
+  return out;
+}
+// texture_workshop.validate_tags: at most 32, each 1-48 printable characters, stripped, casefolded, without repeats.
+static bool validate_tags(const std::vector<std::string> &in, std::vector<std::string> &out, std::string &err) {
+  out.clear();
+  if (in.size() > 32) { err = "Use at most 32 tags per texture"; return false; }
+  for (auto &tag : in) {
+    std::string t = ulower(tag);
+    size_t a = t.find_first_not_of(" \t\r\n\f\v"), z = t.find_last_not_of(" \t\r\n\f\v");
+    t = a == std::string::npos ? "" : t.substr(a, z - a + 1);
+    bool printable = true;
+    for (unsigned char c : tag) printable = printable && c >= 32 && c != 127;
+    if (t.empty() || u8len(t) > 48 || !printable) { err = "Each tag must contain 1-48 printable characters"; return false; }
+    if (std::find(out.begin(), out.end(), t) == out.end()) out.push_back(t);
+  }
+  return true;
+}
+static void apply_tag_file(const J &root) {  // every texture of that name takes the file's tags
+  const J *t1 = root.get("t1");
+  for (auto &t : L.textures) {
+    t.tags.clear();
+    if (const J *list = t1 ? t1->get(t.name) : nullptr)
+      for (auto &x : list->a) if (x.t == 's') t.tags.push_back(x.s);
+    t.search = tag_search(t);
+  }
+  L.gen++;
+}
+static bool save_tags(const std::string &file, const std::vector<std::string> &tags, std::string &err) {
+  std::vector<std::string> clean;
+  if (!validate_tags(tags, clean, err)) return false;
+  J root;
+  bool ok = edit_data_file("texture-tags.json", [&](J &game) {
+    for (auto &kv : game.o)
+      if (kv.second.t != 'a') { err = "Invalid texture tags file; existing data was preserved"; return false; }
+    if (clean.empty()) jerase(game, file);
+    else {
+      J list;
+      list.t = 'a';
+      for (auto &t : clean) list.a.push_back(jstring(t));
+      jset(game, file, list);
+    }
+    return true;
+  }, err, &root);
+  if (ok) { apply_tag_file(root); V.tags_for.clear(); }
+  return ok;
+}
+static TexItem *selected_texture() {
+  for (auto &t : L.textures) if (t.path == V.tex_sel) return &t;
+  return nullptr;
+}
+static void save_tags_action() {  // skinner.js saveTextureTags: comma separated, trimmed, empty ones dropped
+  TexItem *t = selected_texture();
+  if (!t) return;
+  std::vector<std::string> typed;
+  std::string part;
+  for (char c : V.tags_edit + ",") {
+    if (c != ',') { part += c; continue; }
+    size_t a = part.find_first_not_of(" \t"), z = part.find_last_not_of(" \t");
+    if (a != std::string::npos) typed.push_back(part.substr(a, z - a + 1));
+    part.clear();
+  }
+  Step st;
+  st.label = "Edit texture tags";
+  st.tag_file = t->name;
+  st.tags_before = t->tags;
+  std::string err;
+  if (!save_tags(t->name, typed, err)) { V.status = err; return; }
+  st.tags_after = selected_texture() ? selected_texture()->tags : std::vector<std::string>();
+  st.before = st.after = snap();
+  history.push_back(st);
+  if (history.size() > 100) history.erase(history.begin());
+  future.clear();
+  V.status = "Tags saved locally.";
+}
+static void find_similar(bool hue) {  // skinner.js similarSize / similarHue: clear the filters, then match the selection
+  TexItem *t = selected_texture();
+  if (!t) return;
+  texture_meta(*t);
+  if (t->meta != 1) { V.status = "The selected texture is no longer readable. Reload textures."; return; }
+  Snap before = snap();
+  std::string stol = V.f.stol, htol = V.f.htol;
+  V.f = Filters();  // clearTextureFilters keeps the tolerances
+  V.f.stol = stol; V.f.htol = htol;
+  TexRef &r = hue ? V.f.hue : V.f.size;
+  r = {true, t->name, t->w, t->h, t->hue};
+  V.status = similarity_status();
+  record(hue ? "Find similar hue" : "Find similar size", before);
+}
+static void clear_filters() {
+  Snap before = snap();
+  std::string stol = V.f.stol, htol = V.f.htol;
+  V.f = Filters();
+  V.f.stol = stol; V.f.htol = htol;
+  record("Clear texture filters", before);
+}
+
+// Families (tools/model_data.py save_families, rename_family): the user's own family per model, over the import's.
+static void apply_family_file(const J &root) {
+  std::map<std::string, std::string> mine, mine_lower;
+  if (const J *t1 = root.get("t1"))
+    for (auto &kv : t1->o) if (kv.second.t == 's') { mine[kv.first] = kv.second.s; mine_lower.emplace(ulower(kv.first), kv.second.s); }
+  for (auto &m : L.models) {
+    auto a = mine.find(m.name);
+    auto b = a == mine.end() ? mine_lower.find(ulower(m.name)) : mine_lower.end();
+    m.family = a != mine.end() ? a->second : b != mine_lower.end() ? b->second : m.import_family;
+  }
+  list_families();
+}
+static std::string family_key(const J &game, const std::string &name) {  // the key the lookup above reads for this model
+  if (game.get(name)) return name;
+  for (auto &kv : game.o) if (ulower(kv.first) == ulower(name)) return kv.first;
+  return name;
+}
+static void move_to_family(std::vector<std::string> names) {
+  std::sort(names.begin(), names.end());
+  names.erase(std::unique(names.begin(), names.end()), names.end());
+  if (names.empty()) { V.status = "No models to move."; return; }
+  std::string family = squeeze(V.family_name), err;
+  if (family.size() > 80) { V.status = "Family names are at most 80 characters"; return; }
+  J root;
+  bool ok = edit_data_file("model-families.json", [&](J &game) {
+    for (auto &kv : game.o) if (kv.second.t != 's') { err = "Invalid model families file; existing data was preserved"; return false; }
+    for (auto &n : names) {
+      std::string k = family_key(game, n);
+      if (family.empty()) jerase(game, k); else jset(game, k, jstring(family));
+    }
+    return true;
+  }, err, &root);
+  if (!ok) { V.status = err; return; }
+  apply_family_file(root);
+  size_t n = names.size();
+  V.status = std::to_string(n) + " model" + (n == 1 ? "" : "s") + " " +
+             (family.empty() ? std::string("back in ") + (n == 1 ? "its" : "their") + " imported family" : "moved to " + family) + ".";
+}
+static void rename_family(bool remove, bool ask = true) {
+  std::string family = V.family, name = remove ? "" : squeeze(V.family_name), err;
+  if (family.empty()) { V.status = "Choose one of your families in the Family list first."; return; }
+  if (!remove && name.empty()) { V.status = "Type the new name in Family name."; return; }
+  if (name.size() > 80) { V.status = "Family names are at most 80 characters"; return; }
+  if (remove && ask && !plat_confirm("Delete family", ("Delete the family " + family + "? Its models go back to their imported families.").c_str())) return;
+  J root;
+  size_t count = 0;
+  bool ok = edit_data_file("model-families.json", [&](J &game) {
+    for (auto &kv : game.o) if (kv.second.t != 's') { err = "Invalid model families file; existing data was preserved"; return false; }
+    std::vector<std::string> models;
+    for (auto &kv : game.o) if (kv.second.s == family) models.push_back(kv.first);
+    if (models.empty()) { err = "'" + family + "' is not one of your families; families from an import cannot be renamed or deleted"; return false; }
+    for (auto &m : models) { if (name.empty()) jerase(game, m); else jset(game, m, jstring(name)); }
+    count = models.size();
+    return true;
+  }, err, &root);
+  if (!ok) { V.status = err; return; }
+  apply_family_file(root);
+  V.family = name;
+  V.status = family + (name.empty() ? " deleted; its models are back in their imported families" : " renamed to " + name) + " (" + std::to_string(count) +
+             " model" + (count == 1 ? "" : "s") + ").";
+}
+
+static void step_model(int step) {  // skinner.js Previous/Next: wraps over the filtered list
+  refilter();
+  if (V.shown_models.empty()) return;
+  // Step from the entry last chosen, even when it failed to open, so a broken model never traps Next.
+  const std::string &from = V.chosen.empty() && V.loaded ? V.doc.path : V.chosen;
+  int at = -1;
+  for (size_t i = 0; i < V.shown_models.size(); i++) if (L.models[V.shown_models[i]].path == from) at = (int)i;
+  int n = (int)V.shown_models.size(), next = at < 0 ? (step > 0 ? 0 : n - 1) : ((at + step) % n + n) % n;
+  V.chosen = L.models[V.shown_models[next]].path;
+  select_model(V.chosen);
+  if (next < V.model_scroll) V.model_scroll = next;  // keep the selection on screen
+  else if (next >= V.model_scroll + V.model_rows) V.model_scroll = next - V.model_rows + 1;
+}
+
+// Decodes queued thumbnails for up to `budget` seconds: the grid asks only for what it shows.
+static void load_thumbs(double budget) {
+  double end = plat_time() + budget;
+  while (!V.thumb_queue.empty() && plat_time() < end) {
+    std::string path = V.thumb_queue.front();
+    V.thumb_queue.pop_front();
+    Thumb &t = V.thumbs[path];
+    int w, h;
+    unsigned char *px = load_image(path, &w, &h);
+    if (!px) { t.state = 3; continue; }
+    int tw = w, th = h;
+    while (tw > 128 || th > 128) { tw = std::max(1, tw / 2); th = std::max(1, th / 2); }
+    std::vector<unsigned char> small((size_t)tw * th * 4);
+    for (int y = 0; y < th; y++)
+      for (int x = 0; x < tw; x++) memcpy(&small[((size_t)y * tw + x) * 4], &px[((size_t)(y * h / th) * w + x * w / tw) * 4], 4);
+    stbi_image_free(px);
+    t.id = upload(small.data(), tw, th);
+    t.w = w; t.h = h; t.state = 2;
+  }
+}
+
+// ---- camera (OrbitControls conventions: spherical offset around target, Y up) ----
+static void eye(double out[3]) {
+  out[0] = V.target[0] + V.dist * sin(V.phi) * sin(V.theta);
+  out[1] = V.target[1] + V.dist * cos(V.phi);
+  out[2] = V.target[2] + V.dist * sin(V.phi) * cos(V.theta);
+}
+static void camera_axes(double right[3], double up[3], double fwd[3]) {
+  double e[3];
+  eye(e);
+  for (int k = 0; k < 3; k++) fwd[k] = V.target[k] - e[k];
+  double fl = sqrt(fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2]);
+  for (int k = 0; k < 3; k++) fwd[k] /= fl;
+  right[0] = -fwd[2]; right[1] = 0; right[2] = fwd[0];  // fwd x (0,1,0)
+  double rl = sqrt(right[0] * right[0] + right[2] * right[2]);
+  if (rl < 1e-12) { right[0] = 1; right[2] = 0; rl = 1; }
+  for (int k = 0; k < 3; k++) right[k] /= rl;
+  up[0] = right[1] * fwd[2] - right[2] * fwd[1];
+  up[1] = right[2] * fwd[0] - right[0] * fwd[2];
+  up[2] = right[0] * fwd[1] - right[1] * fwd[0];
+}
+
+// ---- walk / fly (skinner.js startWalking, moveCamera, stopWalking): the eye moves and the orbit target goes with it,
+// so leaving the walk orbits around the point the camera looks at, orbitDistance ahead ----
+static void commit_field(int id, const std::string &s);
+static void start_walk() {
+  if (!V.loaded || V.walking) return;
+  if (V.focus >= F_FOV) commit_field(V.focus, V.edit);
+  V.focus = 0;
+  walk_start = snap();
+  V.dist = std::max(V.dist, .01);
+  V.o.turn = false;
+  V.walking = true;
+  V.keys.clear();
+  V.keys[KEY_BACKQUOTE] = true;  // the toggle key's auto-repeat must not end the walk at once
+  plat_walk(1, V.view.cx(), V.view.cy());
+}
+static void stop_walk() {
+  V.keys.clear();
+  if (!V.walking) return;
+  V.walking = false;
+  plat_walk(0, 0, 0);
+  record("Walk / fly camera", walk_start);
+}
+static void look(int dx, int dy) {  // look.y -= movementX * .002; look.x -= movementY * .002, held inside +-(pi/2 - .001)
+  double e[3];
+  eye(e);
+  double pitch = std::max(-M_PI / 2 + .001, std::min(M_PI / 2 - .001, V.phi - M_PI / 2 - dy * .002));
+  V.theta -= dx * .002;
+  V.phi = M_PI / 2 + pitch;  // the orbit offset points opposite the view: theta is the yaw, phi is pi/2 + the pitch
+  V.target[0] = e[0] - V.dist * sin(V.phi) * sin(V.theta);
+  V.target[1] = e[1] - V.dist * cos(V.phi);
+  V.target[2] = e[2] - V.dist * sin(V.phi) * cos(V.theta);
+}
+static void move_camera(double dt) {
+  auto down = [](int a, int b) { return (V.keys.count(a) || (b && V.keys.count(b))) ? 1.0 : 0.0; };
+  double f[3], r[3] = {cos(V.theta), 0, -sin(V.theta)}, u[3], unused[3];
+  if (V.o.fly) camera_axes(unused, u, f);  // fly follows the view direction
+  else { f[0] = -sin(V.theta); f[1] = 0; f[2] = -cos(V.theta); }
+  double fb = down('W', KEY_UP) - down('S', KEY_DOWN), lr = down('D', KEY_RIGHT) - down('A', KEY_LEFT), mv[3];
+  for (int k = 0; k < 3; k++) mv[k] = f[k] * fb + r[k] * lr;
+  mv[1] += down('E', 0) - down('Q', 0);
+  double len = sqrt(mv[0] * mv[0] + mv[1] * mv[1] + mv[2] * mv[2]);
+  if (!len) return;
+  double speed = std::max(.01, std::min(100000.0, V.o.speed)), mult = V.keys.count(KEY_SHIFT) ? 4 : V.keys.count(KEY_ALT) ? .2 : 1;
+  for (int k = 0; k < 3; k++) V.target[k] += mv[k] / len * speed * mult * dt;
+}
+static void walk_wheel(float notches) {  // the wheel sets the speed: x1.2 away from the user, /1.2 toward, 4 significant digits
+  char s[32];
+  snprintf(s, sizeof s, "%.4g", std::max(.01, std::min(100000.0, (V.o.speed ? V.o.speed : 5) * (notches > 0 ? 1.2 : 1 / 1.2))));
+  V.o.speed = atof(s);
+}
+static void set_fullscreen(bool on) {  // the 3D view alone, over the whole monitor; leaving or entering ends a walk
+  if (on == V.full) return;
+  stop_walk();
+  V.full = on;
+  plat_fullscreen(on);
+}
+
+static void layout(int w, int h) { V.view = V.full ? Rect{0, 0, std::max(w, 1), std::max(h, 1)} : Rect{LP, 0, std::max(w - LP - RP, 1), std::max(h, 1)}; }
+
+// r149 MeshLambertMaterial, DoubleSide, legacy lights: texel x colour x (ambient 0.6 + 0.8 max(N.L, 0)), the normal
+// flipped on back faces, multiplied before any clamp; no fog, linear output. 0 if the driver lacks GLSL.
+static unsigned lit_program(int *u_light) {
+  static const char *vs =
+      "varying vec3 n; varying vec2 uv;\n"
+      "void main() { n = gl_NormalMatrix * gl_Normal; uv = gl_MultiTexCoord0.xy; gl_FrontColor = gl_Color; gl_Position = ftransform(); }\n";
+  static const char *fs =
+      "uniform sampler2D tex; uniform vec3 light; varying vec3 n; varying vec2 uv;\n"
+      "void main() {\n"
+      "  vec3 N = normalize(n) * (gl_FrontFacing ? 1.0 : -1.0);\n"
+      "  vec4 c = texture2D(tex, uv) * gl_Color;\n"
+      "  gl_FragColor = vec4(c.rgb * (0.6 + 0.8 * max(dot(N, light), 0.0)), c.a);\n"
+      "}\n";
+  if (!gl2_load()) return 0;
+  unsigned p = glCreateProgram();
+  for (int k = 0; k < 2; k++) {
+    unsigned s = glCreateShader(k ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER);
+    const char *src = k ? fs : vs;
+    glShaderSource(s, 1, &src, nullptr);
+    glCompileShader(s);
+    int ok = 0;
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) { char log[512] = ""; glGetShaderInfoLog(s, sizeof log, nullptr, log); fprintf(stderr, "shader: %s\n", log); return 0; }
+    glAttachShader(p, s);
+  }
+  glLinkProgram(p);
+  int linked = 0;
+  glGetProgramiv(p, GL_LINK_STATUS, &linked);
+  if (!linked) return 0;
+  glUseProgram(p);
+  glUniform1i(glGetUniformLocation(p, "tex"), 0);
+  *u_light = glGetUniformLocation(p, "light");
+  glUseProgram(0);
+  return p;
+}
+
+static void draw_scene(int h) {
+  const Rect &r = V.view;
+  glViewport(r.x, 0, r.w, h);
+  glScissor(r.x, 0, r.w, h);
+  glEnable(GL_SCISSOR_TEST);
+  glClearColor((V.o.bg >> 16) / 255.f, (V.o.bg >> 8 & 255) / 255.f, (V.o.bg & 255) / 255.f, 1);  // default #182229
+  glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+  glDisable(GL_SCISSOR_TEST);
+  if (!V.loaded) return;
+  double f = 1 / tan(V.o.fov * M_PI / 360), aspect = (double)r.w / h, n = V.near_, fa = V.far_;
+  float proj[16] = {(float)(f / aspect), 0, 0, 0, 0, (float)f, 0, 0, 0, 0, (float)((fa + n) / (n - fa)), -1, 0, 0, (float)(2 * fa * n / (n - fa)), 0};
+  glMatrixMode(GL_PROJECTION);
+  glLoadMatrixf(proj);
+  double e[3], rt[3], u[3], fw[3];
+  eye(e);
+  camera_axes(rt, u, fw);
+  double vd[16] = {rt[0], u[0], -fw[0], 0, rt[1], u[1], -fw[1], 0, rt[2], u[2], -fw[2], 0,
+                   -(rt[0] * e[0] + rt[1] * e[1] + rt[2] * e[2]), -(u[0] * e[0] + u[1] * e[1] + u[2] * e[2]),
+                   fw[0] * e[0] + fw[1] * e[1] + fw[2] * e[2], 1};
+  // The model group's matrix (position x rotation), composed with the view on the CPU: GL 1.1 here has no MultMatrix.
+  double rm[9], md[16] = {0}, mv[16];
+  euler_matrix(V.o.rot, rm);
+  for (int i = 0; i < 3; i++)
+    for (int j = 0; j < 3; j++) md[j * 4 + i] = rm[i * 3 + j];
+  for (int k = 0; k < 3; k++) md[12 + k] = V.o.pos[k];
+  md[15] = 1;
+  for (int c = 0; c < 4; c++)
+    for (int row = 0; row < 4; row++) mv[c * 4 + row] = vd[row] * md[c * 4] + vd[4 + row] * md[c * 4 + 1] + vd[8 + row] * md[c * 4 + 2] + vd[12 + row] * md[c * 4 + 3];
+  float view[16], modelview[16];
+  for (int i = 0; i < 16; i++) { view[i] = (float)vd[i]; modelview[i] = (float)mv[i]; }
+  glMatrixMode(GL_MODELVIEW);
+  glLoadMatrixf(view);
+  // three.js multiplies texel x light before clamping, so a lit face reaches 1.4x; GL 1.1 clamps the light to 1 first.
+  // Texture combine (GL 1.3) with RGB_SCALE 2 on half-strength light gives three's product; untextured slots use a white
+  // texel so they go through the same stage. Without combine, lighting falls back to clamped GL 1.1 (never brighter).
+  // Preferred over both: a GLSL program lighting per pixel, as r149's MeshLambertMaterial does.
+  static int combine = -1;
+  static unsigned white = 0, program = 0;
+  static int u_light = -1;
+  bool doubled = false, per_pixel = false;
+  if (V.o.light) {
+    if (combine < 0) {
+      unsigned char px[4] = {255, 255, 255, 255};
+      white = upload(px, 1, 1);
+      program = getenv("SKINNER_NO_SHADERS") ? 0 : lit_program(&u_light);
+      while (glGetError()) {}
+      glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
+      combine = glGetError() == 0 && !getenv("SKINNER_NO_COMBINE");  // the variable tests the GL 1.1 fallback
+      glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+      printf("lighting: %s\n", program ? "per-pixel GLSL" : combine ? "texture combine x2 (per vertex)" : "clamped GL 1.1 fallback (per vertex)");
+    }
+    per_pixel = program != 0;
+    doubled = !per_pixel && combine == 1;
+  }
+  if (per_pixel) {  // the same light in eye space: the view's rotation applied to (2, 4, 3)
+    double l[3] = {2, 4, 3}, le[3];
+    for (int k = 0; k < 3; k++) le[k] = vd[k] * l[0] + vd[4 + k] * l[1] + vd[8 + k] * l[2];
+    double len = sqrt(le[0] * le[0] + le[1] * le[1] + le[2] * le[2]);
+    glUseProgram(program);
+    glUniform3f(u_light, (float)(le[0] / len), (float)(le[1] / len), (float)(le[2] / len));
+    glEnableClientState(GL_NORMAL_ARRAY);
+    glNormalPointer(GL_FLOAT, 0, V.norms.data());
+  } else if (V.o.light) {  // skinner.js: ambient 0.6 + directional 0.8 from (2, 4, 3), fixed in the world; DoubleSide lights both faces
+    float k = doubled ? .5f : 1, dir[4] = {2, 4, 3, 0}, amb[4] = {.6f * k, .6f * k, .6f * k, 1}, dif[4] = {.8f * k, .8f * k, .8f * k, 1},
+          none[4] = {0, 0, 0, 1}, two[1] = {1};
+    glLightfv(GL_LIGHT0, GL_POSITION, dir);
+    glLightfv(GL_LIGHT0, GL_DIFFUSE, dif);
+    glLightfv(GL_LIGHT0, GL_AMBIENT, none);
+    glLightModelfv(GL_LIGHT_MODEL_AMBIENT, amb);
+    glLightModelfv(GL_LIGHT_MODEL_TWO_SIDE, two);
+    glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);
+    glEnable(GL_COLOR_MATERIAL);
+    glEnable(GL_LIGHTING);
+    glEnable(GL_LIGHT0);
+    glEnable(GL_NORMALIZE);
+    glEnableClientState(GL_NORMAL_ARRAY);
+    glNormalPointer(GL_FLOAT, 0, V.norms.data());
+  }
+  glLoadMatrixf(modelview);
+  if (V.o.wire) glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+  glEnable(GL_DEPTH_TEST);
+  glDepthFunc(GL_LEQUAL);
+  glDisable(GL_CULL_FACE);  // DoubleSide
+  if (doubled) {
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
+    glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_MODULATE);    // texture x lit colour (default sources)
+    glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_ALPHA, GL_MODULATE);
+    glTexEnvi(GL_TEXTURE_ENV, GL_RGB_SCALE, 2);
+  } else glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+  glEnableClientState(GL_VERTEX_ARRAY);
+  glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+  glVertexPointer(3, GL_FLOAT, 0, V.verts.data());
+  glTexCoordPointer(2, GL_FLOAT, 0, V.uvs.data());
+  for (int pass = 0; pass < 2; pass++) {  // three.js: opaque list, then transparent list without depth writes
+    if (pass) {
+      glEnable(GL_BLEND);
+      glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+      glDepthMask(0);
+      glEnable(GL_ALPHA_TEST);
+      glAlphaFunc(GL_GREATER, .02f);
+    }
+    for (const auto &g : V.doc.pose.groups) {
+      if (g.material < 0 || g.material >= (int)V.tex.size()) continue;
+      const Tex &t = V.tex[g.material];
+      if (t.alpha != (pass == 1)) continue;
+      if (t.id) { glEnable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D, t.id); glColor4f(1, 1, 1, 1); }
+      else {
+        if (doubled || per_pixel) { glEnable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D, white); }  // the shader always samples
+        else glDisable(GL_TEXTURE_2D);
+        if (t.missing) glColor4ub(0xcc, 0, 0xcc, 255); else glColor4ub(0x99, 0x99, 0x99, 255);
+      }
+      glDrawElements(GL_TRIANGLES, g.count, GL_UNSIGNED_INT, V.doc.pose.indices.data() + g.start);
+    }
+  }
+  glDisable(GL_BLEND);
+  glDisable(GL_ALPHA_TEST);
+  glDepthMask(1);
+  glDisable(GL_TEXTURE_2D);
+  glDisable(GL_DEPTH_TEST);
+  glDisableClientState(GL_VERTEX_ARRAY);
+  glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+  glDisableClientState(GL_NORMAL_ARRAY);
+  glDisable(GL_LIGHTING);
+  glDisable(GL_COLOR_MATERIAL);
+  glDisable(GL_NORMALIZE);
+  glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);  // the panels draw filled
+  if (doubled) { glTexEnvi(GL_TEXTURE_ENV, GL_RGB_SCALE, 1); glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE); }
+  if (per_pixel) glUseProgram(0);
+}
+
+// ---- UI: immediate mode, font8x8 at 2x ----
+static void rect(int x, int y, int w, int h, unsigned rgb) {
+  glDisable(GL_TEXTURE_2D);
+  glColor4ub(rgb >> 16, rgb >> 8 & 255, rgb & 255, 255);
+  glBegin(GL_QUADS);
+  glVertex2f(x, y); glVertex2f(x + w, y); glVertex2f(x + w, y + h); glVertex2f(x, y + h);
+  glEnd();
+}
+// Characters outside ASCII: drawn once by the system (plat_glyph) at the cell size, then kept as textures.
+static std::map<uint64_t, unsigned> glyphs;
+static unsigned glyph_texture(unsigned cp, int g) {
+  uint64_t key = (uint64_t)cp << 8 | g;
+  auto it = glyphs.find(key);
+  if (it != glyphs.end()) return it->second;
+  std::vector<unsigned char> a((size_t)g * g), rgba((size_t)g * g * 4, 255);
+  unsigned id = 0;
+  if (plat_glyph(cp, g, a.data())) {
+    for (size_t i = 0; i < a.size(); i++) rgba[i * 4 + 3] = a[i];
+    id = upload(rgba.data(), g, g);
+  }
+  return glyphs[key] = id;  // 0: drawn as '?' from the 8x8 font
+}
+static void text(int x, int y, const std::string &s, unsigned rgb, int width = 1 << 20, bool keep_end = false, int g = GLYPH) {
+  size_t max = std::max(width / g, 1);
+  std::vector<unsigned> t = codepoints(s);
+  if (t.size() > max) {  // cut by characters, marking the cut with ~
+    if (keep_end) { t.erase(t.begin(), t.end() - (max - 1)); t.insert(t.begin(), '~'); }
+    else { t.resize(max - 1); t.push_back('~'); }
+  }
+  glEnable(GL_TEXTURE_2D);
+  glEnable(GL_ALPHA_TEST);
+  glAlphaFunc(GL_GREATER, .5f);
+  glColor4ub(rgb >> 16, rgb >> 8 & 255, rgb & 255, 255);
+  std::vector<unsigned> ids(t.size());  // first, outside any glBegin: a texture upload inside one fails
+  for (size_t i = 0; i < t.size(); i++) ids[i] = t[i] < 128 ? 0 : glyph_texture(t[i], g);
+  unsigned bound = ~0u;
+  for (size_t i = 0; i < t.size(); i++) {
+    unsigned c = t[i], id = ids[i];
+    float u0 = 0, v0 = 0, u1 = 1, v1 = 1, x0 = x + i * g;
+    if (!id) {
+      if (c >= 128) c = '?';
+      u0 = (c % 16) / 16.f; v0 = (c / 16) / 8.f; u1 = u0 + 1 / 16.f; v1 = v0 + 1 / 8.f;
+    }
+    unsigned want = id ? id : V.font;
+    if (want != bound) {  // a texture can only change outside glBegin/glEnd
+      if (bound != ~0u) glEnd();
+      glBindTexture(GL_TEXTURE_2D, want);
+      glBegin(GL_QUADS);
+      bound = want;
+    }
+    glTexCoord2f(u0, v0); glVertex2f(x0, y);
+    glTexCoord2f(u1, v0); glVertex2f(x0 + g, y);
+    glTexCoord2f(u1, v1); glVertex2f(x0 + g, y + g);
+    glTexCoord2f(u0, v1); glVertex2f(x0, y + g);
+  }
+  if (bound != ~0u) glEnd();
+  glDisable(GL_ALPHA_TEST);
+  glDisable(GL_TEXTURE_2D);
+}
+static bool inside(int px, int py, int x, int y, int w, int h) { return px >= x && py >= y && px < x + w && py < y + h; }
+static bool take_click(int x, int y, int w, int h) {  // a click belongs to one widget only
+  if (!inside(V.click_x, V.click_y, x, y, w, h)) return false;
+  V.click_x = V.click_y = -1;
+  return true;
+}
+static bool button(int x, int y, int w, int h, const std::string &label, bool enabled = true) {
+  bool hot = enabled && inside(V.mouse_x, V.mouse_y, x, y, w, h);
+  rect(x, y, w, h, !enabled ? 0x2a3238 : hot ? 0x3d5a6c : 0x2f4655);
+  text(x + 8, y + (h - GLYPH) / 2, label, enabled ? 0xe8eef2 : 0x6b7880, w - 12);
+  return enabled && take_click(x, y, w, h);
+}
+// Focus moves at mouse-down (from V.boxes); drawing only consumes the click. A number box shows V.edit while focused.
+static void textbox(int id, int x, int y, int w, const std::string &value, const char *placeholder, Rect *out = nullptr) {
+  int h = 28;
+  if (out) *out = {x, y, w, h};
+  V.boxes[id] = {x, y, w, h};
+  take_click(x, y, w, h);
+  bool focused = V.focus == id;
+  rect(x, y, w, h, focused ? 0x4a7088 : 0x2a3a44);
+  rect(x + 1, y + 1, w - 2, h - 2, 0x0c1216);
+  if (value.empty() && !focused) text(x + 6, y + 6, placeholder, 0x5d6b74, w - 12);
+  else text(x + 6, y + 6, value + (focused ? "_" : ""), 0xe8eef2, w - 12, true);
+}
+// A scrolling list of `count` rows; returns the clicked row or -1. The wheel scrolls it while the pointer is over it.
+static int list(int x, int y, int w, int h, int count, int &scroll, int row_h, const std::function<void(int, int, int)> &draw_row) {
+  int rows = std::max(h / row_h, 1), most = std::max(count - rows, 0);
+  if (V.wheel && inside(V.mouse_x, V.mouse_y, x, y, w, h)) { scroll -= (int)lround(V.wheel * 3); V.wheel = 0; }
+  int bar = count > rows ? 10 : 0;
+  if (bar && take_click(x + w - bar, y, bar, h)) scroll = (V.mouse_y - y) * count / h - rows / 2;
+  scroll = std::min(std::max(scroll, 0), most);
+  rect(x, y, w, h, 0x0c1216);
+  int hit = -1;
+  for (int r = 0; r < rows && scroll + r < count; r++) {
+    int ry = y + r * row_h;
+    if (take_click(x, ry, w - bar, row_h)) hit = scroll + r;
+    draw_row(scroll + r, x, ry);
+  }
+  if (bar) {
+    int th = std::max(h * rows / count, 20), ty = y + (h - th) * scroll / std::max(most, 1);
+    rect(x + w - bar, y, bar, h, 0x1a252c);
+    rect(x + w - bar + 2, ty, bar - 4, th, 0x3d5a6c);
+  }
+  return hit;
+}
+static void row_text(int x, int y, int w, const std::string &s, unsigned color, bool selected, int row_h = ROW) {
+  if (selected) rect(x, y, w, row_h, 0x24404f);
+  text(x + 6, y + (row_h - GLYPH) / 2, s, color, w - 18);
+}
+
+static void open_dialog() {
+  char path[1024] = "";
+  if (plat_open_file(path, sizeof path, "Open Tribes 1 DTS", "Tribes 1 shapes and interiors (*.dts;*.dis)\0*.dts;*.dis\0All files\0*.*\0\0")) select_model(path);
+}
+static void replace_dialog() {
+  char path[1024] = "";
+  if (plat_open_file(path, sizeof path, "Replace slot texture", "Images (*.png;*.bmp;*.tga;*.jpg;*.dds)\0*.png;*.bmp;*.tga;*.jpg;*.jpeg;*.dds\0All files\0*.*\0\0"))
+    apply_texture(V.slot, path);
+}
+static void export_dialog() {
+  char path[1024];
+  snprintf(path, sizeof path, "%s.glb", stem_of(V.doc.path).c_str());
+  if (plat_save_file(path, sizeof path, "Export GLB", "glTF binary (*.glb)\0*.glb\0\0", "glb")) save_glb(path);
+}
+static bool save_obj(const std::string &out) {  // skinner.js exportObjBtn: <model>_export.zip
+  int copied = 0;
+  std::vector<uint8_t> zip = export_obj_zip(V.doc, stem_of(V.doc.path), &copied);
+  if (!write_file(out, zip)) { V.status = "Could not write " + out; return false; }
+  V.status = "Exported " + base_of(out) + " (OBJ, MTL and " + std::to_string(copied) + " texture" + (copied == 1 ? "" : "s") + ").";
+  return true;
+}
+static void obj_dialog() {
+  char path[1024];
+  snprintf(path, sizeof path, "%s_export.zip", stem_of(V.doc.path).c_str());
+  if (plat_save_file(path, sizeof path, "Export OBJ + textures ZIP", "ZIP archive (*.zip)\0*.zip\0\0", "zip")) save_obj(path);
+}
+static void library_dialog() {
+  char path[1024];
+  snprintf(path, sizeof path, "%s", L.dir.c_str());
+  if (plat_pick_folder(path, sizeof path, "Choose your Tribes folder (or any folder of .dts, .zip and textures)")) { set_library(path); save_settings(); }
+}
+
+static void draw_left(int h) {  // library: folder, search, family, models, previous/next
+  rect(0, 0, LP, h, 0x10171c);
+  int x = 10, w = LP - 20, y = 10;
+  text(x, y, "DTS Skinner", 0x8fd3ff, w);
+  y += 26;
+  if (button(x, y, w, 30, "Choose library")) library_dialog();
+  y += 34;
+  text(x, y, L.dir.empty() ? "(no library)" : L.dir, 0x7d8a92, w, true);
+  y += 24;
+  textbox(1, x, y, w, V.model_query, "Search models", &V.r_msearch);
+  y += 34;
+  if (button(x, y, w, 28, "Family: " + (V.family.empty() ? std::string("All") : V.family))) V.family_open = !V.family_open;
+  y += 32;
+  // The user's own families: move the open model or every model shown; rename or delete the family chosen above.
+  textbox(F_FAMILY, x, y, w, V.family_name, "Family name (new or existing)");
+  y += 32;
+  int half = (w - 6) / 2;
+  bool in_library = false;
+  for (auto &m : L.models) in_library = in_library || (V.loaded && m.path == V.doc.path);
+  V.r_move_sel = {x, y, half, 28};
+  if (button(x, y, half, 28, "Move open", in_library)) {
+    for (auto &m : L.models) if (m.path == V.doc.path) { move_to_family({m.name}); break; }
+  }
+  if (button(x + half + 6, y, half, 28, "Move shown", !V.shown_models.empty())) {
+    std::vector<std::string> names;
+    for (int i : V.shown_models) names.push_back(L.models[i].name);
+    move_to_family(names);
+  }
+  y += 32;
+  if (button(x, y, half, 28, "Rename", !V.family.empty())) rename_family(false);
+  if (button(x + half + 6, y, half, 28, "Delete", !V.family.empty())) rename_family(true);
+  y += 34;
+  refilter();
+  text(x, y, std::to_string(V.shown_models.size()) + " of " + std::to_string(L.models.size()) + " models", 0x9fb0bb, w);
+  y += 22;
+  int list_h = h - y - 46;
+  V.model_rows = std::max(list_h / ROW, 1);
+  if (V.family_open) {
+    static int fam_scroll = 0;
+    int pick = list(x, y, w, list_h, (int)L.families.size() + 1, fam_scroll, ROW, [&](int i, int rx, int ry) {
+      std::string f = i ? L.families[i - 1] : "";
+      row_text(rx, ry, w, i ? f : "All families", 0xe8eef2, f == V.family);
+    });
+    if (pick >= 0) { V.family = pick ? L.families[pick - 1] : ""; V.family_open = false; }
+  } else {
+    V.r_mrow0 = {x, y, w - 10, ROW};
+    int pick = list(x, y, w, list_h, (int)V.shown_models.size(), V.model_scroll, ROW, [&](int i, int rx, int ry) {
+      const Entry &e = L.models[V.shown_models[i]];
+      row_text(rx, ry, w, e.label, 0xe8eef2, V.loaded && e.path == V.doc.path);
+    });
+    if (pick >= 0) { V.chosen = L.models[V.shown_models[pick]].path; select_model(V.chosen); }
+  }
+  y = h - 38;
+  if (button(x, y, half, 30, "< Prev", !V.shown_models.empty())) step_model(-1);
+  if (button(x + half + 6, y, half, 30, "Next >", !V.shown_models.empty())) step_model(1);
+}
+
+static void field(int id, int x, int y, int w) { textbox(id, x, y, w, V.focus == id ? V.edit : field_value(id), ""); }
+static void draw_status(int x, int y, int w, int h) {
+  for (size_t i = 0, per = (size_t)(w / GLYPH); i < V.status.size() && y < h - GLYPH; i += per, y += 18) text(x, y, V.status.substr(i, per), 0xd8e2e8, w);
+}
+static bool check_button(int x, int y, int w, const char *label, bool on, Rect *out) {
+  *out = {x, y, w, 28};
+  return button(x, y, w, 28, std::string(on ? "[x] " : "[ ] ") + label, V.loaded);
+}
+static void save_view_dialog() {  // skinner.js saveViewport: <game>_<model>_view.png
+  std::string name = stem_of(V.doc.path);
+  for (char &c : name) if (!isalnum((unsigned char)c) && c != '.' && c != '_' && c != '-') c = '_';
+  char path[1024];
+  snprintf(path, sizeof path, "t1_%s_view.png", name.c_str());
+  if (plat_save_file(path, sizeof path, "Save view PNG", "PNG image (*.png)\0*.png\0\0", "png")) V.png_request = path;
+}
+static void save_copy_dialog() {  // skinner.js saveTextureCopy: the selected texture with its draft transform, as PNG
+  TexXform t = draft_of(V.tex_sel);
+  int w, h, tw, th;
+  unsigned char *px = load_image(V.tex_sel, &w, &h);
+  if (!px) { V.status = "Could not read " + base_of(V.tex_sel); return; }
+  std::vector<unsigned char> turned = transform_rgba(px, w, h, t, &tw, &th);
+  stbi_image_free(px);
+  // texture_workshop.transformed_name: <stem>_r90_flipx_flipy.png
+  std::string suffix = (t.rotation ? "_r" + std::to_string(t.rotation) : "") + (t.flip_x ? "_flipx" : "") + (t.flip_y ? "_flipy" : "");
+  char path[1024];
+  snprintf(path, sizeof path, "%s%s.png", stem_of(V.tex_sel).c_str(), suffix.empty() ? "_copy" : suffix.c_str());
+  if (!plat_save_file(path, sizeof path, "Save texture copy", "PNG image (*.png)\0*.png\0\0", "png")) return;
+  V.status = stbi_write_png(path, tw, th, 4, turned.data(), tw * 4) ? "Saved " + base_of(path) + "." : "Could not write " + std::string(path);
+}
+
+// View and model tab: skinner.js view options, camera views, field of view, background, model rotate and position.
+static void draw_view_panel(int x, int y, int w, int h) {
+  int half = (w - 6) / 2, third = (w - 12) / 3;
+  Opts o = V.o;
+  if (check_button(x, y, half, "Light", o.light, &V.r_light)) { o.light = !o.light; set_opts("Lighting", o); }
+  if (check_button(x + half + 6, y, half, "Wire", o.wire, &V.r_wire)) { o.wire = !o.wire; set_opts("Wireframe", o); }
+  y += 32;
+  Rect turn;
+  if (check_button(x, y, half, "Turntable", o.turn, &turn)) { o.turn = !o.turn; set_opts("Preview settings", o); }
+  V.r_full = {x + half + 6, y, half, 28};
+  if (button(x + half + 6, y, half, 28, "Fullscreen")) set_fullscreen(true);
+  y += 32;
+  V.r_walk = {x, y, third, 28};
+  if (button(x, y, third, 28, "Walk", V.loaded)) start_walk();
+  if (button(x + third + 6, y, third, 28, o.fly ? "Fly" : "Level")) { o.fly = !o.fly; set_opts("Preview settings", o); }
+  field(F_SPEED, x + 2 * (third + 6), y, third);
+  y += 32;
+  if (button(x, y, w - 106, 28, PRESETS[V.o.preset], V.loaded)) V.preset_open = !V.preset_open;
+  if (button(x + w - 100, y, 100, 28, "Frame", V.loaded)) frame_model();
+  y += 32;
+  if (V.preset_open) {
+    static int scroll = 0;
+    int pick = list(x, y, w, 7 * ROW, 7, scroll, ROW, [&](int i, int rx, int ry) { row_text(rx, ry, w, PRESETS[i], 0xe8eef2, i == V.o.preset); });
+    if (pick >= 0) { o.preset = pick; set_opts("Camera view", o); V.preset_open = false; }
+    draw_status(x, y + 7 * ROW + 8, w, h);
+    return;
+  }
+  text(x, y + 6, "FOV", 0x9fb0bb);
+  field(F_FOV, x + 56, y, 60);
+  V.r_fov = {x + 126, y, w - 126, 28};  // the web app's range input, 20-110: live while dragged, one undo step
+  rect(V.r_fov.x, y + 12, V.r_fov.w, 4, 0x2a3a44);
+  int knob = V.r_fov.x + (int)lround((V.o.fov - 20) / 90.0 * (V.r_fov.w - 12));
+  rect(knob, y + 4, 12, 20, V.fov_drag ? 0x6fa8c8 : 0x4a90b8);
+  y += 32;
+  text(x, y + 6, "Bg", 0x9fb0bb);
+  field(F_BG, x + 56, y, 150);
+  V.r_pick = {x + 212, y, w - 212, 28};
+  if (button(x + 212, y, w - 212, 28, "Pick...")) {  // the web app's <input type=color>
+    unsigned rgb = V.o.bg;
+    char hex[16];
+    if (plat_pick_color(&rgb)) { snprintf(hex, sizeof hex, "#%06x", rgb); commit_field(F_BG, hex); }
+  }
+  y += 34;
+  text(x, y, "Rotate model 90", 0x9fb0bb);
+  y += 22;
+  for (int s = 1; s >= -1; s -= 2, y += 32)
+    for (int a = 0; a < 3; a++) {
+      std::string label = std::string(1, "XYZ"[a]) + (s > 0 ? "+90" : "-90");
+      if (a == 0 && s > 0) V.r_rotx = {x, y, third, 28};
+      if (button(x + a * (third + 6), y, third, 28, label, V.loaded)) rotate_model(a, s);
+    }
+  text(x, y + 6, "Position step", 0x9fb0bb);
+  field(F_STEP, x + w - 100, y, 100);
+  y += 32;
+  for (int a = 0; a < 3; a++, y += 32) {
+    text(x, y + 6, std::string(1, "XYZ"[a]), 0x9fb0bb);
+    field(F_POSX + a, x + 24, y, w - 24 - 92);
+    if (button(x + w - 86, y, 40, 28, "-", V.loaded)) move_model(a, -1);
+    if (button(x + w - 40, y, 40, 28, "+", V.loaded)) move_model(a, 1);
+  }
+  if (button(x, y, half, 28, "Reset rot", V.loaded)) reset_orientation();
+  if (button(x + half + 6, y, half, 28, "Reset pos", V.loaded)) reset_position();
+  y += 32;
+  if (button(x, y, half, 28, "Save PNG", V.loaded)) save_view_dialog();
+  if (button(x + half + 6, y, half, 28, "Reset all", V.loaded)) reset_all();
+  y += 36;
+  draw_status(x, y, w, h);
+}
+
+// Find tab: the search, size bounds, similar size and hue (skinner.js "Size & hue search"), and the selection's tags.
+static void draw_find_panel(int x, int y, int w, int h) {
+  textbox(F_TEX, x, y, w, V.f.query, "Find textures (name, tag)");
+  y += 34;
+  int lab = 104, box = (w - lab) / 2;
+  text(x + lab, y, "min px", 0x6b7880, box);
+  text(x + lab + box, y, "max px", 0x6b7880, box);
+  y += 20;
+  const char *rows[2] = {"Width", "Height"};
+  for (int r = 0; r < 2; r++, y += 32) {
+    text(x, y + 6, rows[r], 0x9fb0bb);
+    textbox(r ? F_HMIN : F_WMIN, x + lab, y, box - 4, r ? V.f.hmin : V.f.wmin, "Any");
+    textbox(r ? F_HMAX : F_WMAX, x + lab + box, y, box, r ? V.f.hmax : V.f.wmax, "Any");
+  }
+  y += 4;
+  bool sel = selected_texture() != nullptr;
+  int tol_w = 80, btn = w - tol_w - 6;  // tolerance (+- px per side, +- degrees 0-180), then its search
+  textbox(F_STOL, x, y, tol_w, V.f.stol, "16");
+  V.r_similar_size = {x + tol_w + 6, y, btn, 28};
+  if (button(x + tol_w + 6, y, btn, 28, "Similar size", sel)) find_similar(false);
+  y += 32;
+  textbox(F_HTOL, x, y, tol_w, V.f.htol, "20");
+  V.r_similar_hue = {x + tol_w + 6, y, btn, 28};
+  if (button(x + tol_w + 6, y, btn, 28, "Similar hue", sel)) find_similar(true);
+  y += 32;
+  if (button(x, y, w, 28, "Clear search filters")) clear_filters();
+  y += 34;
+  refilter();
+  text(x, y, std::to_string(V.shown_tex.size()) + " of " + std::to_string(L.textures.size()) + " textures", 0x9fb0bb, w);
+  y += 20;
+  std::string st = similarity_status();
+  for (size_t i = 0, per = (size_t)(w / GLYPH); i < st.size() && i < per * 3; i += per, y += 18) text(x, y, st.substr(i, per), 0xd8e2e8, w);
+  y += 8;
+  // The selection: size, hue and tags (skinner.js candidateDetails, textureTags).
+  TexItem *t = selected_texture();
+  text(x, y, t ? t->name : "No texture selected", 0xe8eef2, w);
+  y += 20;
+  if (t) {
+    texture_meta(*t);
+    std::string d = t->meta != 1 ? "unreadable" : std::to_string(t->w) + " x " + std::to_string(t->h) + ", hue " + (t->hue < 0 ? std::string("neutral") : std::to_string((int)lround(t->hue)) + " deg");
+    text(x, y, d, 0x9fb0bb, w);
+  }
+  y += 24;
+  if (t && V.tags_for != t->path && V.focus != F_TAGS) {  // the box shows the selection's saved tags
+    V.tags_edit.clear();
+    for (size_t i = 0; i < t->tags.size(); i++) V.tags_edit += (i ? ", " : "") + t->tags[i];
+    V.tags_for = t->path;
+  }
+  text(x, y, "Tags (comma separated)", 0x9fb0bb, w);
+  y += 20;
+  if (t) {
+    textbox(F_TAGS, x, y, w, V.tags_edit, "walls, metal, concrete");
+    y += 32;
+    V.r_save_tags = {x, y, w, 28};
+    if (button(x, y, w, 28, "Save tags")) save_tags_action();
+    y += 34;
+  }
+  draw_status(x, y, w, h);
+}
+// Info tab: geometry, and the texture inventory (skinner.js loadedTexturesList: each texture once, missing ones marked).
+static void draw_info_panel(int x, int y, int w, int h) {
+  if (!V.loaded) { text(x, y, "No model open.", 0x9fb0bb, w); draw_status(x, y + 30, w, h); return; }
+  const auto &m = V.doc.pose;
+  text(x, y, base_of(V.doc.path), 0xe8eef2, w);
+  y += 20;
+  text(x, y, std::to_string(m.vertices.size() / 3) + " vertices, " + std::to_string(m.indices.size() / 3) + " triangles", 0x9fb0bb, w);
+  y += 20;
+  text(x, y, std::to_string(V.doc.names.size()) + " slots, " + std::to_string(V.doc.shape.sequences.size()) + " sequences", 0x9fb0bb, w);
+  y += 28;
+  text(x, y, "Texture inventory", 0x8fd3ff, w);
+  y += 22;
+  std::vector<std::pair<std::string, bool>> inv;
+  for (size_t i = 0; i < V.doc.names.size(); i++) {
+    std::string id = "t1/" + V.doc.names[i];
+    bool missing = V.tex[i].missing;
+    auto it = std::find_if(inv.begin(), inv.end(), [&](auto &p) { return p.first == id; });
+    if (it == inv.end()) inv.push_back({id, missing});
+    else it->second = it->second || missing;
+  }
+  std::sort(inv.begin(), inv.end(), [](auto &a, auto &b) { return natural_less(a.first, b.first); });
+  static int scroll = 0;
+  int list_h = std::min((int)inv.size(), 12) * 22;
+  list(x, y, w, std::max(list_h, 22), (int)inv.size(), scroll, 22, [&](int i, int rx, int ry) {
+    row_text(rx, ry, w, inv[i].first + (inv[i].second ? " - MISSING" : ""), inv[i].second ? 0xefb987 : 0xe8eef2, false, 22);
+  });
+  y += std::max(list_h, 22) + 10;
+  draw_status(x, y, w, h);
+}
+
+static void draw_right(int w_total, int h) {  // model: export, history, slots; textures: search, grid, apply
+  int x0 = w_total - RP;
+  rect(x0, 0, RP, h, 0x10171c);
+  int x = x0 + 10, w = RP - 20, half = (w - 6) / 2, third = (w - 12) / 3, quarter = (w - 18) / 4, y = 10;
+  if (button(x, y, third, 30, "Open")) open_dialog();
+  if (button(x + third + 6, y, third, 30, "GLB", V.loaded)) export_dialog();
+  V.r_obj = {x + 2 * (third + 6), y, third, 30};
+  if (button(x + 2 * (third + 6), y, third, 30, "OBJ", V.loaded)) obj_dialog();
+  y += 34;
+  if (button(x, y, half, 30, "Undo", !history.empty())) undo(false);
+  if (button(x + half + 6, y, half, 30, "Redo", !future.empty())) undo(true);
+  y += 36;
+  const char *tabs[4] = {"Tex", "Find", "View", "Info"};
+  for (int i = 0; i < 4; i++) {
+    V.r_tab[i] = {x + i * (quarter + 6), y, quarter, 28};
+    if (V.tab == i) rect(x + i * (quarter + 6) - 2, y - 2, quarter + 4, 32, 0x8fd3ff);
+    if (button(x + i * (quarter + 6), y, quarter, 28, tabs[i])) { V.tab = i; V.preset_open = false; }
+  }
+  y += 36;
+  if (V.tab == 1) { draw_find_panel(x, y, w, h); return; }
+  if (V.tab == 2) { draw_view_panel(x, y, w, h); return; }
+  if (V.tab == 3) { draw_info_panel(x, y, w, h); return; }
+  if (V.loaded && !V.doc.names.empty()) {
+    const auto &m = V.doc.pose;
+    text(x, y, std::to_string(m.vertices.size() / 3) + "v " + std::to_string(m.indices.size() / 3) + "t " + std::to_string(V.doc.shape.sequences.size()) + " seq", 0x9fb0bb, w);
+    y += 22;
+    int n = (int)V.doc.names.size(), rows = std::min(n, 5);
+    int pick = list(x, y, w, rows * 24, n, V.slot_scroll, 24, [&](int i, int rx, int ry) {
+      unsigned color = V.tex[i].missing ? 0xefb987 : V.doc.files[i].empty() ? 0x7d8a92 : V.doc.names[i] != V.doc.base[i] ? 0x9fe0a0 : 0xe8eef2;
+      row_text(rx, ry, w, std::to_string(i) + " " + V.doc.names[i] + xf_label(V.doc.xf[i]), color, i == V.slot, 24);
+    });
+    if (pick >= 0) V.slot = pick;
+    y += rows * 24 + 6;
+    if (button(x, y, half, 28, "Image...")) replace_dialog();
+    if (button(x + half + 6, y, half, 28, "Reset", V.doc.names[V.slot] != V.doc.base[V.slot] || !V.doc.xf[V.slot].identity())) reset_slot_action(V.slot);
+    y += 34;
+  }
+  textbox(F_TEX, x, y, w, V.f.query, "Find textures (name, tag)", &V.r_tsearch);
+  y += 32;
+  refilter();
+  text(x, y, std::to_string(V.shown_tex.size()) + " of " + std::to_string(L.textures.size()), 0x9fb0bb, w - 80);
+  if (button(x + w - 70, y - 4, 32, 24, "-", V.thumb > 80)) V.thumb -= 10;
+  if (button(x + w - 34, y - 4, 32, 24, "+", V.thumb < 220)) V.thumb += 10;
+  y += 24;
+  // Thumbnail grid: cells of V.thumb pixels (the web app's thumbnail size), drawn at the image's aspect.
+  int grid_h = h - y - 150, cell = std::min(V.thumb, w - 10), cols = std::max((w - 10) / cell, 1);
+  int rows_total = ((int)V.shown_tex.size() + cols - 1) / cols, rows = std::max(grid_h / cell, 1);
+  rect(x, y, w, grid_h, 0x0c1216);
+  if (V.wheel && inside(V.mouse_x, V.mouse_y, x, y, w, grid_h)) { V.tex_scroll -= (int)lround(V.wheel); V.wheel = 0; }
+  if (rows_total > rows && take_click(x + w - 10, y, 10, grid_h)) V.tex_scroll = (V.mouse_y - y) * rows_total / grid_h - rows / 2;
+  V.tex_scroll = std::min(std::max(V.tex_scroll, 0), std::max(rows_total - rows, 0));
+  V.hover_tex.clear();
+  V.r_thumb0 = {x + 2, y + 2, cell - 4, cell - 4};
+  for (int r = 0; r < rows + 1; r++)
+    for (int c = 0; c < cols; c++) {
+      int i = (V.tex_scroll + r) * cols + c, cx = x + c * cell, cy = y + r * cell;
+      if (i >= (int)V.shown_tex.size() || cy >= y + grid_h) continue;
+      const TexItem &t = L.textures[V.shown_tex[i]];
+      int ch = std::min(cell, y + grid_h - cy);
+      if (t.path == V.tex_sel) rect(cx, cy, cell, ch, 0x4a90b8);
+      if (inside(V.mouse_x, V.mouse_y, cx, cy, cell, ch)) V.hover_tex = t.name;
+      if (take_click(cx, cy, cell, ch)) V.tex_sel = t.path;
+      Thumb &th = V.thumbs[t.path];
+      if (!th.state) { th.state = 1; V.thumb_queue.push_back(t.path); }
+      if (th.state == 2 && ch == cell) {
+        // The selected texture shows its copy transform (skinner.js candidatePreview): corners mapped back to the source.
+        TexXform xf = t.path == V.tex_sel ? draft_of(t.path) : TexXform();
+        int iw = xf.rotation % 180 ? th.h : th.w, ih = xf.rotation % 180 ? th.w : th.h;
+        float s = (float)(cell - 8) / std::max(iw, ih);
+        float tw = iw * s, tt = ih * s, tx = cx + (cell - tw) / 2, ty = cy + (cell - tt) / 2;
+        auto corner = [&](float u, float v, float px, float py) {
+          if (xf.flip_x) u = 1 - u;
+          if (xf.flip_y) v = 1 - v;
+          float su = u, sv = v;  // inverse of a clockwise turn, as transform_rgba samples
+          if (xf.rotation == 90) { su = v; sv = 1 - u; }
+          else if (xf.rotation == 180) { su = 1 - u; sv = 1 - v; }
+          else if (xf.rotation == 270) { su = 1 - v; sv = u; }
+          glTexCoord2f(su, sv); glVertex2f(px, py);
+        };
+        glEnable(GL_TEXTURE_2D);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glBindTexture(GL_TEXTURE_2D, th.id);
+        glColor4f(1, 1, 1, 1);
+        glBegin(GL_QUADS);
+        corner(0, 0, tx, ty); corner(1, 0, tx + tw, ty); corner(1, 1, tx + tw, ty + tt); corner(0, 1, tx, ty + tt);
+        glEnd();
+        glDisable(GL_BLEND);
+        glDisable(GL_TEXTURE_2D);
+      } else if (th.state == 3 && ch == cell) text(cx + 4, cy + cell / 2 - 8, "?", 0xefb987);
+    }
+  if (rows_total > rows) {
+    int th = std::max(grid_h * rows / rows_total, 20), ty = y + (grid_h - th) * V.tex_scroll / std::max(rows_total - rows, 1);
+    rect(x + w - 10, y, 10, grid_h, 0x1a252c);
+    rect(x + w - 8, ty, 6, th, 0x3d5a6c);
+  }
+  y += grid_h + 6;
+  TexXform draft = draft_of(V.tex_sel);
+  std::string shown = !V.hover_tex.empty() ? V.hover_tex : V.tex_sel.empty() ? "" : base_of(V.tex_sel), details;
+  if (!V.tex_sel.empty() && V.thumbs.count(V.tex_sel) && V.thumbs[V.tex_sel].state == 2 && V.hover_tex.empty()) {
+    const Thumb &th = V.thumbs[V.tex_sel];  // skinner.js candidateDetails: size after the turn, then the transform
+    bool swapped = draft.rotation % 180;
+    details = std::to_string(swapped ? th.h : th.w) + "x" + std::to_string(swapped ? th.w : th.h) + xf_label(draft);
+  }
+  text(x, y, shown, 0xd8e2e8, w);
+  text(x, y + 18, details, 0x9fb0bb, w);  // size after the turn, and the turn and flips
+  y += 18;
+  y += 22;
+  // Texture copy: turn left/right, flip horizontally/vertically, clear (skinner.js rotateTextureLeft ... resetTextureCopy).
+  bool sel = !V.tex_sel.empty();
+  int b5 = (w - 16) / 5;
+  const char *ops[5] = {"L90", "R90", "FlH", "FlV", "Clr"};
+  const int codes[5] = {-90, 90, 1, 2, 0};
+  for (int i = 0; i < 5; i++)
+    if (button(x + i * (b5 + 4), y, b5, 28, ops[i], sel && (codes[i] || !draft.identity()))) transform_draft(codes[i]);
+  y += 32;
+  int apply_w = w - 96;
+  V.r_apply = {x, y, apply_w, 30};
+  if (button(x, y, apply_w, 30, "Apply slot " + std::to_string(V.slot), V.loaded && sel)) apply_texture(V.slot, V.tex_sel, draft);
+  if (button(x + apply_w + 6, y, 90, 30, "Save", sel && !draft.identity())) save_copy_dialog();
+  y += 36;
+  draw_status(x, y, w, h);
+}
+
+static void draw_ui(int w, int h) {
+  glViewport(0, 0, w, h);
+  glMatrixMode(GL_PROJECTION);
+  glLoadIdentity();
+  glOrtho(0, w, h, 0, -1, 1);
+  glMatrixMode(GL_MODELVIEW);
+  glLoadIdentity();
+  V.boxes.clear();  // a hidden tab's boxes take no focus
+  V.r_fov = Rect();  // nor does its slider
+  if (!V.full) { draw_left(h); draw_right(w, h); }
+  // skinner.js navigationHint, over the 3D view
+  char speed[32];
+  snprintf(speed, sizeof speed, "%.2f", V.o.speed);
+  std::string hint = V.walking ? std::string(V.o.fly ? "Fly" : "Walk") + " - WASD: move - E/Q: up/down - Shift/Alt: speed - Wheel: speed (" + speed + ") - Esc: exit"
+                               : "Drag: orbit - Wheel: zoom - Right-drag: pan - Shift + `: walk/fly";
+  if (V.full) hint += " - F11/Esc: leave fullscreen";
+  if (V.loaded || V.full) {
+    int hw = std::min((int)hint.size() * 8 + 12, V.view.w);
+    rect(V.view.x, h - 20, hw, 20, 0x0c1216);
+    text(V.view.x + 6, h - 14, hint, 0xb8c6cf, hw - 6, false, 8);
+  }
+  V.click_x = V.click_y = -1;
+  V.wheel = 0;
+}
+
+static void save_view_png(const std::string &path, int w, int h, bool whole = false) {  // 3D view, or the whole window
+  int x = whole ? 0 : V.view.x, vw = whole ? w : V.view.w;
+  std::vector<unsigned char> px(vw * h * 4), flip(vw * h * 4);
+  glPixelStorei(GL_PACK_ALIGNMENT, 1);
+  glReadPixels(x, 0, vw, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+  for (int row = 0; row < h; row++) memcpy(&flip[row * vw * 4], &px[(h - 1 - row) * vw * 4], vw * 4);
+  for (int i = 0; i < vw * h; i++) flip[i * 4 + 3] = 255;
+  stbi_write_png(path.c_str(), vw, h, 4, flip.data(), vw * 4);
+}
+
+// Progress screen: a step still running after busy_after seconds (a big library scan, the first size/hue search on
+// a cold disk) draws its progress every 50 ms and keeps the window responding. Input meanwhile is dropped, except a
+// close, which is replayed when the step ends. Self-tests don't pump (their posted input must survive); they save
+// the first progress screen as busy.png.
+static bool window_open, quit_pending, redraw_pending;
+static double busy_since, busy_drawn, busy_after = .25;
+static std::string busy_png;
+static void busy_start() { busy_since = plat_time(); busy_drawn = 0; }
+static void busy(const std::string &what, size_t done, size_t total) {
+  double now = plat_time();
+  if (!window_open || now - busy_since < busy_after || now - busy_drawn < .05) return;
+  busy_drawn = now;
+  PlatEvent e;
+  if (!selftest_mode) while (plat_poll(&e, 0)) if (e.type == EV_QUIT) quit_pending = true;
+  int w, h;
+  plat_size(&w, &h);
+  glViewport(0, 0, w, h);
+  glMatrixMode(GL_PROJECTION);
+  glLoadIdentity();
+  glOrtho(0, w, h, 0, -1, 1);
+  glMatrixMode(GL_MODELVIEW);
+  glLoadIdentity();
+  glDisable(GL_DEPTH_TEST);
+  glDisable(GL_LIGHTING);
+  glClearColor(0x18 / 255.f, 0x22 / 255.f, 0x29 / 255.f, 1);
+  glClear(GL_COLOR_BUFFER_BIT);
+  int bw = std::max(std::min(w - 80, 560), 100), x = (w - bw) / 2, y = h / 2;
+  text(x, y - 34, what, 0xe8eef2, bw, true);
+  if (total) {
+    rect(x, y, bw, 18, 0x2a3a44);
+    rect(x, y, (int)(bw * (double)std::min(done, total) / total), 18, 0x4a90b8);
+    text(x, y + 30, std::to_string(done) + " / " + std::to_string(total), 0xb8c6cf, bw);
+  } else {
+    text(x, y, std::to_string(done) + " files found", 0xb8c6cf, bw);
+  }
+  if (!busy_png.empty()) { save_view_png(busy_png, w, h, true); busy_png.clear(); }
+  plat_swap();
+  redraw_pending = true;
+}
+static void busy_end() {
+  if (quit_pending) { quit_pending = false; plat_post_close(); }
+}
+
+static void apply_view_settings() {
+  commit_field(F_FOV, setting("fov", "45"));  // validated like typed values; history is cleared below
+  commit_field(F_BG, setting("background", "#182229"));
+  history.clear();
+  V.status = "Choose library: pick your Tribes folder. Or open a .dts.";
+  V.thumb = std::min(std::max(atoi(setting("thumbnail", "120").c_str()), 80), 220) / 10 * 10;
+}
+
+static int run(int argc, char **argv) {
+  std::string model, texdir, export_out, selftest, library, list_dir, settings_file;
+  bool settings_given = false, list_meta = false;
+  std::string obj_out;
+  int view_w = 704, view_h = 700;
+  std::vector<std::pair<int, std::string>> slots;
+  std::map<int, TexXform> xforms;
+  for (int i = 1; i < argc; i++) {
+    std::string a = argv[i];
+    const char *eq = a == "--slot" && i + 1 < argc ? strchr(argv[i + 1], '=') : nullptr;
+    if (a == "--export-glb" && i + 1 < argc) export_out = argv[++i];
+    else if (a == "--selftest" && i + 1 < argc) selftest = argv[++i];
+    else if (a == "--textures" && i + 1 < argc) texdir = argv[++i];
+    else if (a == "--library" && i + 1 < argc) library = argv[++i];
+    else if (a == "--list" && i + 1 < argc) list_dir = argv[++i];
+    else if (a == "--meta") list_meta = true;  // --list: each texture's size and hue too
+    else if (a == "--export-obj" && i + 1 < argc) obj_out = argv[++i];
+    else if (a == "--settings" && i + 1 < argc) { settings_file = argv[++i]; settings_given = true; }
+    else if (a == "--view" && i + 1 < argc && sscanf(argv[++i], "%dx%d", &view_w, &view_h) == 2) {}  // 3D viewport size
+    else if (eq) { slots.push_back({atoi(argv[i + 1]), eq + 1}); i++; }
+    else if (a == "--xform" && i + 1 < argc && strchr(argv[i + 1], '=')) {  // N=<0|90|180|270>[x][y]: slot N's texture copy transform
+      const char *v = strchr(argv[++i], '=') + 1;
+      char *end;
+      TexXform t;
+      t.rotation = (int)strtol(v, &end, 10);
+      for (; *end == 'x' || *end == 'y'; end++) (*end == 'x' ? t.flip_x : t.flip_y) = true;
+      if (*end || t.rotation % 90 || t.rotation < 0 || t.rotation > 270) { fprintf(stderr, "bad --xform %s\n", argv[i]); return 2; }
+      xforms[atoi(argv[i])] = t;
+    }
+    else if (!a.empty() && a[0] != '-') model = a;
+    else {
+      fprintf(stderr, "usage: skinner [model.dts] [--library DIR] [--textures DIR] [--slot N=image]... [--view WxH] [--settings FILE]\n"
+                      "       [--export-glb OUT.glb | --export-obj OUT.zip] [--xform N=90xy]... | --selftest OUTDIR | --list DIR [--meta]]\n");
+      return 2;
+    }
+  }
+  if (!list_dir.empty()) {  // headless library scan, for checking the sort, families and search inputs
+    scan_library(list_dir);
+    for (auto &m : L.models) printf("M\t%s\t%s\t%s\n", m.label.c_str(), m.family.c_str(), m.path.c_str());
+    double t0 = plat_time();
+    if (list_meta) ensure_meta();
+    for (auto &t : L.textures) {
+      if (!list_meta) { printf("T\t%s\n", t.name.c_str()); continue; }
+      if (t.meta == 1) printf("T\t%s\t%s\t%d\t%d\t%s\n", t.name.c_str(), t.path.c_str(), t.w, t.h, t.hue < 0 ? "None" : number(t.hue).c_str());
+      else printf("T\t%s\t%s\tunreadable\n", t.name.c_str(), t.path.c_str());
+    }
+    if (list_meta) fprintf(stderr, "metadata for %zu textures in %.2f s\n", L.textures.size(), plat_time() - t0);
+    if (!L.note.empty()) fprintf(stderr, "%s\n", L.note.c_str());
+    return 0;
+  }
+  if (!export_out.empty() || !obj_out.empty()) {  // headless export
+    try {
+      if (!library.empty()) scan_library(library);  // textures, and a DIS's DML/DIG, found anywhere in it
+      Doc d;
+      load_doc(d, model, texdir);
+      for (auto &[slot, file] : slots) {
+        if (slot < 0 || slot >= (int)d.names.size()) throw std::runtime_error("no slot " + std::to_string(slot));
+        set_slot(d, slot, file);
+      }
+      for (auto &[slot, t] : xforms) {
+        if (slot < 0 || slot >= (int)d.names.size()) throw std::runtime_error("no slot " + std::to_string(slot));
+        d.xf[slot] = t;
+      }
+      if (!obj_out.empty()) {
+        int copied = 0;
+        std::vector<uint8_t> zip = export_obj_zip(d, stem_of(model), &copied);
+        if (!write_file(obj_out, zip)) throw std::runtime_error("cannot write " + obj_out);
+        printf("%s: OBJ ZIP with %d texture(s), %zu bytes\n", base_of(model).c_str(), copied, zip.size());
+        if (export_out.empty()) return 0;
+      }
+      std::string note;
+      int clips = 0;
+      std::vector<uint8_t> glb = export_glb(d, note, &clips);
+      if (!write_file(export_out, glb)) throw std::runtime_error("cannot write " + export_out);
+      printf("%s: %zu verts, %zu triangles, %zu slots, %d clips, %zu bytes%s%s\n", base_of(model).c_str(), d.pose.vertices.size() / 3,
+             d.pose.indices.size() / 3, d.names.size(), clips, glb.size(), note.empty() ? "" : "; ", note.c_str());
+      return 0;
+    } catch (const std::exception &e) {
+      fprintf(stderr, "export failed: %s\n", e.what());
+      return 1;
+    }
+  }
+
+  // Settings persist only for a normal run (or a self-test given --settings), and only where LOCALAPPDATA exists.
+  if (!settings_given && selftest.empty()) {
+    const char *l = getenv("LOCALAPPDATA");
+    if (l) settings_file = std::string(l) + "/DTS-Skinner/native-settings.ini";
+  }
+  selftest_mode = !selftest.empty();
+  load_settings(settings_file);
+  apply_view_settings();
+  if (!selftest.empty()) printf("view settings: fov %d, background %s\n", V.o.fov, field_value(F_BG).c_str());
+
+  char err[256];
+  if (!selftest.empty()) plat_quiet(1);
+  if (plat_open("DTS Skinner", LP + view_w + RP, view_h, err, sizeof err)) { fprintf(stderr, "window: %s\n", err); return 2; }
+  if (gl_load(err, sizeof err)) { fprintf(stderr, "missing GL entry point: %s\n", err); return 2; }
+  if (!selftest.empty()) printf("msaa: %d samples\n", plat_msaa());
+  {
+    std::vector<unsigned char> atlas(128 * 64 * 4, 255);
+    for (int c = 0; c < 128; c++)
+      for (int py = 0; py < 8; py++)
+        for (int px = 0; px < 8; px++) atlas[((c / 16 * 8 + py) * 128 + c % 16 * 8 + px) * 4 + 3] = (font8x8_basic[c][py] >> px & 1) ? 255 : 0;
+    V.font = upload(atlas.data(), 128, 64);
+  }
+  int w, h;
+  plat_size(&w, &h);
+  layout(w, h);
+  window_open = true;  // busy() can draw from here on
+  if (!library.empty()) set_library(library);
+  else if (!setting("library", "").empty()) set_library(setting("library", ""));
+  if (!model.empty()) {
+    open_model(model, texdir);
+    if (selftest.empty()) for (auto &[slot, file] : slots) apply_texture(slot, file);
+  } else if (selftest.empty() && !setting("model", "").empty() && exists_any(setting("model", ""))) {
+    open_model(setting("model", ""), "");
+  }
+
+  int frame = 0, fails = 0, moves = 0, wheels = 0;
+  double theta0 = 0, dist0 = 0;
+  auto check = [&](bool ok, const std::string &what) { printf("%s %s\n", ok ? "PASS" : "FAIL", what.c_str()); fails += !ok; };
+  auto click = [](const Rect &r) { plat_post_mouse(-1, r.cx(), r.cy(), -1); plat_post_mouse(0, r.cx(), r.cy(), 1); plat_post_mouse(0, r.cx(), r.cy(), 0); };
+  auto type = [](const char *s) { for (unsigned cp : codepoints(s)) plat_post_char((int)cp); };  // UTF-8, as typed
+  Snap applied;
+  double walk_eye[3] = {0, 0, 0}, walk_target[3] = {0, 0, 0}, walk_theta = 0, walk_t0 = 0;
+  std::vector<uint8_t> tags_before, families_before;
+  std::string tag_texture;
+  std::string walk_from;
+  int walk_left = -1, fov_start = 0;
+  size_t steps_before = 0;
+  std::vector<std::string> walk_failed;
+  double last_frame = plat_time();
+  for (bool run = true; run;) {
+    PlatEvent e;
+    bool any = false, spinning = V.o.turn && V.loaded, animating = spinning || V.walking;
+    if (animating && selftest.empty()) {  // turntable and walking redraw continuously: cap them near 60 fps on a shared PC
+      double wait = last_frame + 1 / 60.0 - plat_time();
+      if (wait > 0) usleep((useconds_t)(wait * 1e6));
+    }
+    double now = plat_time(), dt = std::min(std::max(now - last_frame, 0.0), .1);
+    if (spinning) V.o.rot[1] += dt * .4;  // skinner.js: rotation.y += delta * .4
+    if (V.walking) { move_camera(dt); plat_walk(1, V.view.cx(), V.view.cy()); }  // the hold point follows a resize
+    last_frame = now;
+    bool redraw = redraw_pending;  // a progress screen replaced the last frame
+    redraw_pending = false;
+    while (plat_poll(&e, !any && !redraw && selftest.empty() && frame > 0 && V.thumb_queue.empty() && !animating)) {  // idle: block until input
+      any = true;
+      plat_size(&w, &h);
+      layout(w, h);
+      bool in_view = inside(e.x, e.y, V.view.x, V.view.y, V.view.w, V.view.h);
+      bool typing = V.focus != 0;
+      switch (e.type) {
+        case EV_QUIT: run = false; break;
+        case EV_BLUR: stop_walk(); break;  // window blur ends a walk (skinner.js) and drops held keys
+        case EV_MOUSEDOWN:
+          if (V.walking) break;  // the pointer is captured: clicks reach no panel
+          V.mouse_x = e.x; V.mouse_y = e.y;
+          // Focus moves at the click itself, so text typed before the next frame lands in the box clicked.
+          {
+            int nf = 0;
+            for (auto &[id, r] : V.boxes) if (inside(e.x, e.y, r.x, r.y, r.w, r.h)) nf = id;
+            if (nf != V.focus) {  // leaving a number box commits it, as a browser input's change event does
+              if (V.focus >= F_FOV) commit_field(V.focus, V.edit);
+              V.focus = nf;
+              if (nf >= F_FOV) V.edit = field_value(nf);
+            }
+          }
+          if (e.button == 0 && inside(e.x, e.y, V.r_fov.x, V.r_fov.y, V.r_fov.w, V.r_fov.h)) {
+            V.fov_drag = true;
+            V.fov_before = V.o.fov;
+            fov_from_slider(e.x);
+          } else if (!in_view) { if (e.button == 0) { V.click_x = e.x; V.click_y = e.y; } }
+          else { V.drag = e.button; V.last_x = e.x; V.last_y = e.y; }
+          break;
+        case EV_MOUSEUP:
+          V.drag = -1;
+          if (V.fov_drag) {  // the range input's change event: one "Field of view" step from the drag's start
+            V.fov_drag = false;
+            Opts o = V.o;
+            V.o.fov = V.fov_before;
+            if (o.fov != V.fov_before) set_opts("Field of view", o);
+          }
+          break;
+        case EV_MOUSEMOVE: {
+          moves++;
+          if (V.walking) { look(e.x - V.view.cx(), e.y - V.view.cy()); break; }  // a delta from the hold point
+          if (V.fov_drag) fov_from_slider(e.x);  // the range input's input event: live, not recorded
+          int dx = e.x - V.last_x, dy = e.y - V.last_y;
+          V.mouse_x = V.last_x = e.x; V.mouse_y = V.last_y = e.y;
+          if (V.drag == 0) {  // OrbitControls rotate: a full turn per viewport height
+            V.theta -= 2 * M_PI * dx / h;
+            V.phi = std::min(std::max(V.phi - 2 * M_PI * dy / h, 1e-6), M_PI - 1e-6);
+          } else if (V.drag == 1 || V.drag == 2) {  // OrbitControls screen-space pan
+            double r[3], u[3], fw[3], scale = 2 * V.dist * tan(V.o.fov * M_PI / 360) / h;
+            camera_axes(r, u, fw);
+            for (int k = 0; k < 3; k++) V.target[k] += -r[k] * dx * scale + u[k] * dy * scale;
+          }
+          break;
+        }
+        case EV_WHEEL:
+          wheels++;
+          if (V.walking) { walk_wheel(e.wheel); break; }
+          V.mouse_x = e.x; V.mouse_y = e.y;
+          if (in_view) V.dist *= pow(0.95, e.wheel);  // OrbitControls zoom: 0.95 per wheel step
+          else V.wheel += e.wheel;                    // the list under the pointer scrolls
+          break;
+        case EV_CHAR:
+          if (typing) {
+            std::string *live = live_text(V.focus), &s = live ? *live : V.edit;
+            if (e.ch == 8) { while (!s.empty() && ((unsigned char)s.back() & 0xc0) == 0x80) s.pop_back(); if (!s.empty()) s.pop_back(); }  // one code point
+            else if (e.ch == 13) { if (V.focus >= F_FOV) commit_field(V.focus, V.edit); V.focus = 0; }
+            else if (e.ch == 27) V.focus = 0;  // Esc leaves a number box unchanged
+            else if (e.ch == 22) paste_text(s);  // Ctrl+V arrives as ^V
+            else if (e.ch >= 32 && e.ch != 127) s += utf8(e.ch);
+          }
+          break;
+        case EV_KEYUP: V.keys.erase(e.key); break;
+        case EV_KEYDOWN: {
+          bool repeat = V.keys.count(e.key), shift = (e.mods & MOD_SHIFT) || V.keys.count(KEY_SHIFT);
+          V.keys[e.key] = true;
+          bool toggle = e.key == KEY_BACKQUOTE && shift && !repeat;  // Shift + `: walk / fly
+          if (V.walking) {  // every key moves or ends the walk
+            if (e.key == KEY_ESCAPE || e.key == KEY_ENTER || toggle) stop_walk();
+          } else if (e.mods & MOD_CTRL) {
+            if (e.key == 'O') open_dialog();
+            else if (e.key == 'E' && V.loaded) export_dialog();
+            else if (e.key == 'Z') undo(e.mods & MOD_SHIFT);
+            else if (e.key == 'Y') undo(true);
+          } else if (e.key == KEY_ESCAPE) { V.focus = 0; V.family_open = false; if (!typing) set_fullscreen(false); }
+          else if (e.key == KEY_F11) set_fullscreen(!V.full);
+          else if (typing) {}
+          else if (toggle) start_walk();
+          else if (e.key == 'F' && V.loaded) frame_model();
+          else if (e.key == KEY_UP) step_model(-1);
+          else if (e.key == KEY_DOWN) step_model(1);
+          break;
+        }
+        case EV_DROP: {
+          std::string p = plat_dropped();
+          if (is_model(p)) select_model(p);
+          else if (V.loaded) apply_texture(V.slot, p);
+          break;
+        }
+      }
+    }
+    plat_size(&w, &h);
+    layout(w, h);
+    load_thumbs(selftest.empty() ? 0.012 : 0.2);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    draw_scene(h);
+    if (!V.png_request.empty()) {  // straight after the 3D draw, before the panels
+      save_view_png(V.png_request, w, h);
+      V.status = "View PNG saved: " + base_of(V.png_request);
+      V.png_request.clear();
+    }
+    if (!selftest.empty() && !model.empty()) {  // model mode: each step reads back the 3D view just drawn
+      if (frame == 1) {
+        check(V.loaded, "model loaded: " + V.status);
+        save_view_png(selftest + "/before.png", w, h);
+        for (auto &[slot, file] : slots) {
+          apply_texture(slot, file);
+          check(slot < (int)V.tex.size() && V.tex[slot].id && V.doc.names[slot] == base_of(file), "slot replaced live: " + V.status);
+        }
+      } else if (frame == 2) {
+        save_view_png(selftest + "/after.png", w, h);
+        theta0 = V.theta; dist0 = V.dist;
+        int cx = V.view.cx(), cy = h / 2;
+        plat_post_mouse(-1, cx, cy, -1);      // hover
+        plat_post_mouse(0, cx, cy, 1);        // left down
+        plat_post_mouse(-1, cx + 70, cy, 0);  // drag
+        plat_post_mouse(-1, cx + 140, cy, 0);
+        plat_post_mouse(0, cx + 140, cy, 0);  // left up
+        plat_post_wheel(3, cx, cy);
+      } else if (frame == 4) {
+        check(fabs(V.theta - (theta0 - 2 * M_PI * 140 / h)) < 1e-9, "left-drag orbit through the window's message queue");
+        check(fabs(V.dist - dist0 * pow(0.95, 3)) < 1e-9 * dist0, "wheel zoom through the window's message queue");
+        save_view_png(selftest + "/orbit.png", w, h);
+        bool exported = save_glb(selftest + "/export.glb");
+        check(exported, "GLB export: " + V.status);
+        click(V.r_tab[2]);
+      } else if (frame == 6) {  // Batch 2: the View tab, driven by clicks where it matters
+        check(V.tab == 2, "click opens the View tab");
+        click(V.r_light);
+      } else if (frame == 8) {
+        check(V.o.light, "click on Light turns lighting on");
+        save_view_png(selftest + "/lit.png", w, h);
+        click(V.r_wire);
+      } else if (frame == 10) {
+        check(V.o.wire && V.o.light, "click on Wire turns wireframe on");
+        save_view_png(selftest + "/wire.png", w, h);
+        click(V.r_rotx);
+      } else if (frame == 12) {
+        double m[9];
+        euler_matrix(V.o.rot, m);  // where (0, 1, 0) goes: the matrix's middle column
+        check(fabs(m[1]) < 1e-12 && fabs(m[4]) < 1e-12 && fabs(m[7] - 1) < 1e-12, "click on X+90 turns +Y to +Z");
+        for (int i = 0; i < 3; i++) rotate_model(0, 1);
+        check(fabs(V.o.rot[0]) < 1e-9 && fabs(V.o.rot[1]) < 1e-9 && fabs(V.o.rot[2]) < 1e-9, "four X+90 presses return the start orientation");
+        bool views = true;
+        for (int i : {1, 2, 3, 4, 5, 6, 0}) {  // Perspective last: choosing the view already chosen does not reframe
+          Opts o = V.o;
+          o.preset = i;
+          set_opts("Camera view", o);
+          double ex[3];
+          eye(ex);
+          const double *d = PRESET_DIRS[i];
+          double l = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+          for (int k = 0; k < 3; k++) views = views && fabs((ex[k] - V.target[k]) / V.dist - d[k] / l) < 1e-9;
+        }
+        check(views, "each camera view looks from its direction");
+        Opts o = V.o;
+        o.preset = 0;
+        set_opts("Camera view", o);
+        commit_field(F_FOV, "500");
+        int high = V.o.fov;
+        commit_field(F_FOV, "abc");
+        int bad = V.o.fov;
+        commit_field(F_FOV, "60.4");
+        check(high == 110 && bad == 45 && V.o.fov == 60, "FOV box: 500 -> 110, abc -> 45, 60.4 -> 60");
+        commit_field(F_BG, "#zz0000");
+        unsigned kept = V.o.bg;
+        commit_field(F_BG, "#204060");
+        check(kept == 0x182229 && V.o.bg == 0x204060, "background box rejects #zz0000, takes #204060");
+        undo(false);
+        check(V.o.bg == 0x182229, "undo restores the background");
+        undo(true);
+        move_model(0, 1);
+        check(V.o.pos[0] == 1, "X + moves the model one step");
+        save_glb(selftest + "/export2.glb");
+        std::vector<uint8_t> a, b;
+        check(read_plain(selftest + "/export.glb", a) && read_plain(selftest + "/export2.glb", b) && a == b, "rotating and moving the model leaves the GLB unchanged");
+        V.png_request = selftest + "/saved-view.png";
+        o = V.o;
+        o.wire = o.light = false;
+        o.turn = true;
+        o.rot[1] = M_PI / 2 - 1e-5;
+        set_opts("Preview settings", o);
+      } else if (frame == 16) {
+        std::vector<uint8_t> png;
+        check(read_plain(selftest + "/saved-view.png", png) && png.size() > 1000, "Save view PNG writes the 3D view");
+        check(V.o.rot[1] > M_PI / 2, "turntable turns past a quarter turn: " + std::to_string(V.o.rot[1]));
+        reset_all();
+        check(V.o == Opts() && V.doc.names == V.doc.base && V.drafts.empty(), "Reset all restores the defaults");
+      } else if (frame == 18) {
+        save_view_png(selftest + "/reset.png", w, h);
+        click(V.boxes[F_FOV]);  // typing in a number box: it opens on "45"; two backspaces, 70, Enter
+        for (int c : std::initializer_list<int>{8, 8, '7', '0', 13}) plat_post_char(c);
+      } else if (frame == 20) {
+        check(V.o.fov == 70 && V.focus == 0, "typed 70 + Enter in the FOV box: " + std::to_string(V.o.fov));
+        click(V.boxes[F_BG]);  // the background box commits when a click elsewhere takes the focus
+        for (int i = 0; i < 7; i++) plat_post_char(8);
+        type("#102030");
+        click(V.view);
+      } else if (frame == 22) {
+        check(V.o.bg == 0x102030 && V.focus == 0, "typed #102030 in the background box commits when focus leaves");
+        reset_all();
+        Opts o = V.o;
+        o.light = true;
+        o.preset = 5;  // lit and unlit captures from Top and Bottom: the light comes from above and stays in the world
+        set_opts("Lighting", o);
+      } else if (frame >= 24 && frame <= 34 && frame % 2 == 0) {
+        const char *names[6] = {"lit-top", "unlit-top", "lit-bottom", "unlit-bottom", "lit-top-turned", "unlit-top-turned"};
+        int k = (frame - 24) / 2;
+        save_view_png(selftest + "/" + names[k] + ".png", w, h);
+        Opts o = V.o;
+        o.light = !o.light;
+        if (k == 1) o.preset = 6;
+        set_opts("Lighting", o);
+        if (k == 3) { o.preset = 5; set_opts("Camera view", o); rotate_model(0, 1); rotate_model(0, 1); }
+        if (k == 5) {
+          reset_orientation();
+          commit_field(F_FOV, "60");  // kept in --settings for the restart check
+          commit_field(F_BG, "#204060");
+          click(V.r_tab[3]);
+        }
+      } else if (frame == 36) {  // Batch 3: Info tab, OBJ export, walk/fly, fullscreen
+        check(V.tab == 3, "click opens the Info tab");
+        bool wrote = save_obj(selftest + "/export.zip");
+        const Zip &z = zip_index(selftest + "/export.zip");
+        std::string names;
+        for (auto &en : z.entries) names += (names.empty() ? "" : ",") + en.name;
+        std::vector<uint8_t> objtext;
+        std::string model = stem_of(V.doc.path);
+        check(wrote && z.ok && z.entries.size() >= 3 && z.entries[0].name == model + ".obj" && z.entries[1].name == model + ".mtl" &&
+                  z.entries[2].name == "README.txt" && read_zip_entry(selftest + "/export.zip", model + ".obj", objtext) && objtext.size() > 1000,
+              "OBJ export writes a ZIP our reader opens: " + names);
+        click(V.r_tab[2]);
+      } else if (frame == 38) {
+        check(V.tab == 2, "click opens the View tab");
+        click(V.r_walk);
+      } else if (frame == 40) {
+        check(V.walking, "click on Walk starts walking");
+        eye(walk_eye);
+        for (int k = 0; k < 3; k++) walk_target[k] = V.target[k];
+        walk_theta = V.theta;
+        plat_post_mouse(-1, V.view.cx() + 100, V.view.cy() - 50, -1);  // look: a delta from the hold point
+      } else if (frame == 42) {
+        double e2[3];
+        eye(e2);
+        double moved = fabs(e2[0] - walk_eye[0]) + fabs(e2[1] - walk_eye[1]) + fabs(e2[2] - walk_eye[2]);
+        check(fabs(V.theta - (walk_theta - .2)) < 1e-9 && moved < 1e-9 * V.radius, "mouse look turns the view and leaves the eye where it was");
+        eye(walk_eye);
+        plat_post_key('W', 1);
+        walk_t0 = plat_time();
+      } else if (frame == 52) {
+        plat_post_key('W', 0);
+      } else if (frame == 54) {
+        double e2[3];
+        eye(e2);
+        double d[3] = {e2[0] - walk_eye[0], e2[1] - walk_eye[1], e2[2] - walk_eye[2]}, len = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        double fw[3] = {-sin(V.theta), 0, -cos(V.theta)};
+        check(len > 0 && fabs(d[1]) < 1e-9 && (d[0] * fw[0] + d[2] * fw[2]) / len > .999999 && len <= 5 * (plat_time() - walk_t0) + 1e-9,
+              "W walks level along the view's heading at up to 5 units/s: " + std::to_string(len));
+        eye(walk_eye);
+        plat_post_key('E', 1);
+      } else if (frame == 58) {
+        plat_post_key('E', 0);
+        plat_post_wheel(1, V.view.cx(), V.view.cy());
+      } else if (frame == 60) {
+        double e2[3];
+        eye(e2);
+        check(e2[1] > walk_eye[1] && fabs(e2[0] - walk_eye[0]) < 1e-9, "E rises straight up");
+        check(fabs(V.o.speed - 6) < 1e-12, "wheel while walking: speed 5 -> 6");
+        plat_post_key(KEY_ESCAPE, 1);
+        plat_post_key(KEY_ESCAPE, 0);
+      } else if (frame == 62) {
+        check(!V.walking && !history.empty() && history.back().label == "Walk / fly camera", "Esc ends the walk as one undo step");
+        undo(false);
+        double e2[3];
+        eye(e2);
+        check(fabs(V.target[0] - walk_target[0]) + fabs(V.target[1] - walk_target[1]) + fabs(V.target[2] - walk_target[2]) < 1e-12 &&
+                  fabs(V.theta - walk_theta) < 1e-12 && V.o.speed == 5,
+              "undo puts the camera and speed back");
+        plat_post_key(KEY_SHIFT, 1);
+        plat_post_key(KEY_BACKQUOTE, 1);
+        plat_post_key(KEY_BACKQUOTE, 1);  // auto-repeat: must not end the walk it started
+      } else if (frame == 64) {
+        check(V.walking, "Shift + ` starts walking (its auto-repeat does not stop it)");
+        plat_post_key(KEY_BACKQUOTE, 0);
+        plat_post_key(KEY_SHIFT, 0);
+        plat_post_key(KEY_SHIFT, 1);
+        plat_post_key(KEY_BACKQUOTE, 1);
+      } else if (frame == 66) {
+        check(!V.walking, "Shift + ` again stops it");
+        plat_post_key(KEY_BACKQUOTE, 0);
+        plat_post_key(KEY_SHIFT, 0);
+        click(V.r_full);
+      } else if (frame == 70) {  // the click landed mid-draw two frames ago; the last frame drew no panels
+        check(V.full && V.view.x == 0 && V.view.w == w && V.boxes.empty(), "Fullscreen: the 3D view fills the window, no panels");
+        plat_post_key(KEY_F11, 1);
+        plat_post_key(KEY_F11, 0);
+      } else if (frame == 72) {
+        check(!V.full && V.view.x == LP, "F11 leaves fullscreen");
+        click(V.r_tab[2]);
+      } else if (frame == 74) {  // Batch 4: the FOV slider, dragged: live while held, one undo step on release
+        fov_start = V.o.fov;
+        steps_before = history.size();
+        Rect r = V.r_fov;
+        plat_post_mouse(-1, r.x + 6, r.cy(), -1);
+        plat_post_mouse(0, r.x + 6, r.cy(), 1);                    // the left end: 20
+        plat_post_mouse(-1, r.x + 6 + (r.w - 12) / 2, r.cy(), 0);  // dragged to the middle: 65
+      } else if (frame == 76) {
+        check(V.fov_drag && V.o.fov == 65 && history.size() == steps_before, "FOV slider: live while dragged (65), nothing recorded yet: " + std::to_string(V.o.fov));
+        Rect r = V.r_fov;
+        plat_post_mouse(-1, r.x + r.w + 40, r.cy(), 0);  // past the right end: 110
+        plat_post_mouse(0, r.x + r.w + 40, r.cy(), 0);
+      } else if (frame == 78) {
+        check(!V.fov_drag && V.o.fov == 110 && history.size() == steps_before + 1, "FOV slider: released at 110, one undo step");
+        undo(false);
+        check(V.o.fov == fov_start, "undo puts the FOV back to " + std::to_string(fov_start));
+        printf("pick button: %d,%d\n", V.r_pick.cx(), V.r_pick.cy());  // for the colour dialog test
+        plat_post_close();
+      }
+    } else if (!selftest.empty()) {  // library mode: search, pick a model, find and apply a texture, undo, redo
+      if (frame == 1) {
+        check(!L.models.empty() && !L.textures.empty(), "library scanned: " + L.dir + ": " + V.status);
+        for (unsigned cp : {0xc9u, 0x65e5u, 0x1d538u}) {  // É, 日, 𝔸: the system draws them (pixels lit) or text shows '?'
+          std::vector<unsigned char> a(GLYPH * GLYPH);
+          int ok = plat_glyph(cp, GLYPH, a.data()), lit = 0;
+          for (unsigned char v : a) lit += v != 0;
+          printf("glyph U+%04X: ok %d, %d pixels lit\n", cp, ok, lit);
+          if (cp == 0xc9) check(ok && lit > 10, "the system draws non-ASCII text (É)");
+        }
+        click(V.r_msearch);
+      } else if (frame == 2) {
+        check(V.focus == 1, "click focuses the model search");
+        if (getenv("SKINNER_TEST_PASTE")) { type("fl"); plat_post_char(22); }  // the harness put "y\r\ner" on the clipboard
+        else type("flyer");
+      } else if (frame == 4) {
+        bool all = !V.shown_models.empty();
+        for (int i : V.shown_models) all = all && lower(L.models[i].name + " " + L.models[i].family).find("flyer") != std::string::npos;
+        check(V.model_query == "flyer" && all, "typed search filters models: " + std::to_string(V.shown_models.size()) + " shown");
+        click(V.r_mrow0);
+      } else if (frame == 6) {
+        check(V.loaded && !V.shown_models.empty() && V.doc.path == L.models[V.shown_models[0]].path, "click on a row opens that model: " + V.status);
+        save_view_png(selftest + "/library-model.png", w, h);
+        click(V.r_tsearch);
+        type("base.flag");
+      } else if (frame == 8) {
+        check(V.f.query == "base.flag" && !V.shown_tex.empty(), "typed search filters textures: " + std::to_string(V.shown_tex.size()) + " shown");
+        click(V.r_thumb0);
+      } else if (frame == 10) {
+        check(!V.tex_sel.empty(), "click on a thumbnail selects it: " + base_of(V.tex_sel));
+        V.slot = std::min(1, (int)V.doc.names.size() - 1);
+        click(V.r_apply);
+      } else if (frame == 12) {
+        check(V.doc.names[V.slot] == base_of(V.tex_sel) && V.tex[V.slot].id, "Apply puts it on the slot: " + V.status);
+        applied = snap();
+        undo(false);
+        check(V.doc.names[V.slot] == V.doc.base[V.slot], "undo restores the slot: " + V.status);
+        undo(true);
+        check(same(snap(), applied), "redo re-applies it: " + V.status);
+        undo(false);
+        undo(false);
+        check(!V.loaded, "undo again goes back to before the model was chosen");
+        undo(true);
+        undo(true);
+        check(same(snap(), applied), "redo twice returns to the edited model");
+        transform_draft(90);
+        transform_draft(1);
+        TexXform want;
+        want.rotation = 90;
+        want.flip_x = true;
+        check(draft_of(V.tex_sel) == want, "texture copy: R90 then FlH gives r90 H");
+        apply_texture(V.slot, V.tex_sel, draft_of(V.tex_sel));
+        check(V.doc.xf[V.slot] == want && V.tex[V.slot].id, "Apply carries the copy's transform to the slot");
+        save_glb(selftest + "/xform.glb");
+        undo(false);
+        check(V.doc.xf[V.slot].identity() && V.doc.names[V.slot] == base_of(V.tex_sel), "undo takes the transform off the slot");
+        undo(false);
+        check(draft_of(V.tex_sel).rotation == 90 && !draft_of(V.tex_sel).flip_x, "undo again takes the flip off the copy");
+        undo(true);
+        undo(true);
+        check(V.doc.xf[V.slot] == want, "redo twice puts it back");
+        V.model_query.clear();  // all models; the wheel over the list scrolls it
+        plat_post_mouse(-1, V.r_mrow0.cx(), V.r_mrow0.cy() + 3 * ROW, -1);
+        plat_post_wheel(-3, V.r_mrow0.cx(), V.r_mrow0.cy() + 3 * ROW);
+      } else if (frame == 14) {
+        check(V.model_scroll == 9, "wheel over the model list scrolls it 3 rows a notch: " + std::to_string(V.model_scroll));
+        // Batch 3: size and hue search, tags and families, on scratch copies of the shared files (SKINNER_DATA_DIR)
+        read_plain(data_dir() + "/texture-tags.json", tags_before);
+        read_plain(data_dir() + "/model-families.json", families_before);
+        printf("data folder: %s (tags %zu bytes, families %zu bytes)\n", data_dir().c_str(), tags_before.size(), families_before.size());
+        click(V.r_tab[1]);
+      } else if (frame == 16) {
+        check(V.tab == 1 && selected_texture(), "click opens the Find tab, a texture selected");
+        click(V.r_similar_size);
+      } else if (frame == 18) {
+        TexItem *t = selected_texture();
+        bool near = !V.shown_tex.empty(), has = false;
+        for (int i : V.shown_tex) {
+          const TexItem &x = L.textures[i];
+          near = near && abs(x.w - t->w) <= 16 && abs(x.h - t->h) <= 16;
+          has = has || &x == t;
+        }
+        check(V.f.size.on && V.f.size.name == t->name && near && has,
+              "Similar size: " + std::to_string(V.shown_tex.size()) + " textures within 16 px of " + std::to_string(t->w) + "x" + std::to_string(t->h));
+        printf("status: %s\n", similarity_status().c_str());
+        click(V.r_similar_hue);
+      } else if (frame == 20) {
+        TexItem *t = selected_texture();
+        bool near = !V.shown_tex.empty();
+        for (int i : V.shown_tex) {
+          const TexItem &x = L.textures[i];
+          double d = fabs(x.hue - t->hue);
+          near = near && (t->hue < 0 ? x.hue < 0 : x.hue >= 0 && std::min(d, 360 - d) <= 20);
+        }
+        check(V.f.hue.on && !V.f.size.on && near, "Similar hue replaces the size search: " + std::to_string(V.shown_tex.size()) + " textures; " + similarity_status());
+        undo(false);
+        check(V.f.size.on && !V.f.hue.on, "undo brings the size search back");
+        clear_filters();
+        check(V.f == Filters(), "Clear search filters");
+        click(V.boxes[F_WMIN]);
+        type("64");
+        click(V.boxes[F_WMAX]);
+        type("32");
+      } else if (frame == 22) {
+        refilter();
+        check(V.f.wmin == "64" && V.f.wmax == "32" && V.shown_tex.empty() && similarity_status().rfind("Enter positive", 0) == 0, "width 64..32 is refused: " + similarity_status());
+        click(V.boxes[F_WMAX]);
+        for (int c : std::initializer_list<int>{8, 8, '1', '2', '8'}) plat_post_char(c);
+      } else if (frame == 24) {
+        refilter();
+        bool in = !V.shown_tex.empty();
+        for (int i : V.shown_tex) in = in && L.textures[i].w >= 64 && L.textures[i].w <= 128;
+        check(in && similarity_status().empty(), "width 64..128: " + std::to_string(V.shown_tex.size()) + " textures, all in range");
+        clear_filters();
+        tag_texture = selected_texture()->name;
+        printf("tag texture: %s\n", tag_texture.c_str());
+        click(V.boxes[F_TAGS]);
+        for (size_t i = 0; i < V.tags_edit.size() + 2; i++) plat_post_char(8);
+        type("Zztest, MÉTAL ,zztest, 日本, 𝔸X");  // non-ASCII: lowercased, kept, a surrogate pair
+        click(V.r_save_tags);
+      } else if (frame == 26) {
+        TexItem *t = selected_texture();
+        check(t->tags == std::vector<std::string>{"zztest", "métal", "日本", "𝔸x"} && V.status == "Tags saved locally.", "Save tags: trimmed, lowercased (Unicode too), no repeats: " + V.status);
+        bool drawn = true;  // the typed text has been on screen: each non-ASCII character got a texture, none fell back to '?'
+        for (unsigned cp : {0x65e5u, 0x672cu, 0x1d538u}) drawn = drawn && glyphs.count((uint64_t)cp << 8 | GLYPH) && glyphs[(uint64_t)cp << 8 | GLYPH];
+        check(drawn, "typed non-ASCII characters (日, 本, 𝔸) are drawn as system glyphs");
+        std::vector<uint8_t> b;
+        read_plain(data_dir() + "/texture-tags.json", b);
+        write_file(selftest + "/tags-after-save.json", b);
+        V.f.query = "MÉTAL";  // the search lowercases non-ASCII as toLocaleLowerCase does
+        refilter();
+        bool named = !V.shown_tex.empty();
+        for (int i : V.shown_tex) named = named && L.textures[i].name == tag_texture;
+        check(named, "the new tag finds the texture: " + std::to_string(V.shown_tex.size()) + " shown");
+        V.f.query.clear();
+        undo(false);
+        b.clear();
+        read_plain(data_dir() + "/texture-tags.json", b);
+        check(selected_texture()->tags.empty() || !tags_before.empty(), "undo takes the tags off");
+        check(tags_before.empty() || b == tags_before, "after undo texture-tags.json is byte for byte what it was");
+        undo(true);
+        check(selected_texture()->tags == std::vector<std::string>{"zztest", "métal", "日本", "𝔸x"}, "redo writes them back");
+        undo(false);
+        V.family_name = "Zz Native Test";
+        click(V.r_move_sel);
+      } else if (frame == 28) {
+        const Entry *e = nullptr;
+        for (auto &m : L.models) if (m.path == V.doc.path) e = &m;
+        check(e && e->family == "Zz Native Test" && std::find(L.families.begin(), L.families.end(), "Zz Native Test") != L.families.end(),
+              "Move open: " + V.status);
+        printf("family model: %s\n", e ? e->name.c_str() : "");
+        std::vector<uint8_t> b;
+        read_plain(data_dir() + "/model-families.json", b);
+        write_file(selftest + "/families-after-move.json", b);
+        V.family = "Zz Native Test";
+        V.family_name = "Zz Renamed";
+        rename_family(false);
+        check(e && e->family == "Zz Renamed" && V.family == "Zz Renamed", "Rename: " + V.status);
+        b.clear();
+        read_plain(data_dir() + "/model-families.json", b);
+        write_file(selftest + "/families-after-rename.json", b);
+        rename_family(true, false);
+        b.clear();
+        read_plain(data_dir() + "/model-families.json", b);
+        write_file(selftest + "/families-after-delete.json", b);  // checked against rename_family by the test script
+        check(e && e->family == e->import_family && V.family.empty(), "Delete: " + V.status);
+        V.family = "Imported family that is not mine";
+        rename_family(false);
+        check(V.status.find("is not one of your families") != std::string::npos, "an import's family cannot be renamed: " + V.status);
+        V.family.clear();
+        V.tab = 0;
+        walk_from = V.doc.path;
+        walk_left = (int)V.shown_models.size();
+      } else if (walk_left > 0) {  // Next through every model, one a frame, wrapping back to the start
+        step_model(1);
+        if (V.status.rfind("Could not open", 0) == 0) walk_failed.push_back(V.status);
+        if (--walk_left == 0) {
+          check(V.loaded && V.doc.path == walk_from, "Next visits all " + std::to_string(V.shown_models.size()) + " models and wraps back to " + base_of(walk_from));
+          printf("models that do not open: %zu\n", walk_failed.size());
+          for (auto &s : walk_failed) printf("  %s\n", s.c_str());
+          // The progress screen, forced: rescan with no delay and save the first screen it draws.
+          busy_after = 0;
+          busy_png = selftest + "/busy.png";
+          size_t models_before = L.models.size();
+          set_library(L.dir);
+          busy_after = .25;
+          struct stat st;
+          check(busy_png.empty() && stat((selftest + "/busy.png").c_str(), &st) == 0 && L.models.size() == models_before,
+                "a rescan draws the progress screen (busy.png) and finds the same " + std::to_string(models_before) + " models");
+          plat_post_close();
+        }
+      }
+    }
+    draw_ui(w, h);
+    if (!selftest.empty() && frame == (model.empty() ? 12 : 2)) save_view_png(selftest + "/window.png", w, h, true);
+    if (!selftest.empty() && !model.empty() && frame == 10) save_view_png(selftest + "/view-window.png", w, h, true);
+    if (!selftest.empty() && model.empty() && frame == 25) save_view_png(selftest + "/tags-window.png", w, h, true);  // typed non-ASCII tags
+    plat_swap();    frame++;
+  }
+  stop_walk();  // release the cursor before the window goes
+  set_fullscreen(false);
+  if (!selftest.empty()) printf("frames %d mouse moves %d wheel %d; %s\n", frame, moves, wheels, fails ? "FAILED" : "all checks passed");
+  CFG.kv["thumbnail"] = std::to_string(V.thumb);
+  CFG.kv["fov"] = field_value(F_FOV);
+  CFG.kv["background"] = field_value(F_BG);
+  save_settings();
+  plat_close();
+  return fails ? 1 : 0;
+}
+
+int main(int argc, char **argv) { plat_exit(run(argc, argv)); }

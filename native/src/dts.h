@@ -1,0 +1,78 @@
+// Tribes 1 DTS (DarkStar TS::Shape) reading, posing and animation baking.
+// Ports of dts_module/dts.py + dts_mesh.py, tools/export_model.py (preview pose) and
+// tools/animate_t1.py (baked clips), keeping their conventions so exports match.
+#pragma once
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace dts {
+
+struct Quat { double x, y, z, w; };  // raw Quat16 components (V6 floats scaled by 32767)
+struct Transform { Quat q; double t[3]; double s[3]; };
+struct Node { int name, parent, num_sub, first_sub, transform; };
+struct Sequence { int name, cyclic; double duration; int priority, first_trigger, num_triggers, num_ifl, first_ifl; };
+struct SubSequence { int sequence, num_keys, first_key; };
+struct Keyframe { double position; uint32_t key; int mat_index; int material_slot; };
+struct Object { int name, flags, mesh, node; double offset[3]; int num_sub, first_sub; };
+struct Detail { int root; double size; };
+struct Frame { int first_vert; double scale[3], origin[3]; };
+struct Face { int v[3], t[3], material; };
+struct Mesh {
+  bool ok = false;
+  int verts_per_frame = 0;
+  std::vector<uint8_t> packed;  // 4 bytes per vertex: x, y, z, normal index
+  std::vector<float> uvs;       // 2 per texture vertex
+  std::vector<Face> faces;
+  std::vector<Frame> frames;
+  int num_verts() const { return (int)packed.size() / 4; }
+};
+struct Material { uint32_t flags; std::string map_file; };
+
+struct Shape {
+  int version = 0;
+  std::vector<Node> nodes;
+  std::vector<Sequence> sequences;
+  std::vector<SubSequence> subs;
+  std::vector<Keyframe> keys;
+  std::vector<Transform> transforms;
+  std::vector<std::string> names;
+  std::vector<Object> objects;
+  std::vector<Detail> details;
+  std::vector<Mesh> meshes;
+  std::vector<Material> materials;
+  int always_node = -1;
+  std::string name(int i) const { return i >= 0 && i < (int)names.size() ? names[i] : std::string(); }
+};
+
+// Throws std::runtime_error on malformed input.
+Shape parse(const std::vector<uint8_t> &data);
+
+struct Group { int start, count, material; };
+struct Clip {
+  std::string name;
+  std::vector<float> times;                 // seconds, float32-quantised
+  std::vector<std::vector<double>> frames;  // flat xyz per frame, in the model's vertex order
+  double duration;
+  bool loop;
+};
+struct Model {
+  std::vector<double> vertices;   // flat xyz, Y-up
+  std::vector<double> uvs;        // flat uv, upper-left texture origin (DTS: float32 values; DIS: computed, as Python)
+  std::vector<uint32_t> indices;  // triangles in DTS (clockwise) order
+  std::vector<Group> groups;
+  std::vector<std::string> material_textures;  // slot names ("x.png" or "[Slot n: No Texture Specified]")
+  std::vector<uint32_t> material_flags;
+  std::vector<Clip> clips;
+  std::vector<std::string> unsupported;        // sequences skipped as malformed, with reasons
+};
+
+Model preview(const Shape &shape);                       // tools/export_model.py
+Model animated(const Shape &shape, const Model &preview); // tools/animate_t1.py (returns preview when no sequences)
+// tools/export_interior.py: a DIS interior's best-detail DIG with its DML's textures. read_named fetches the DML/DIG
+// the DIS names; texture_size gives a slot texture's size (false: 256 x 256). Throws std::runtime_error.
+Model interior(const std::vector<uint8_t> &dis, const std::function<bool(const std::string &, std::vector<uint8_t> &)> &read_named,
+               const std::function<bool(const std::string &, int *, int *)> &texture_size);
+
+}  // namespace dts
