@@ -40,7 +40,7 @@ void plat_message(const char *title, const char *text);
 int plat_confirm(const char *title, const char *text);  // OK/Cancel; 1 for OK
 int plat_pick_color(unsigned *rgb);                    // the system colour dialog; rgb 0xRRGGBB in/out, 1 if chosen
 int plat_clipboard(char *out, int len);                // clipboard text as UTF-8; 0 if none
-int plat_glyph(unsigned cp, int size, unsigned char *alpha);  // a character the 8x8 font lacks, as a size^2 mask
+int plat_glyph(unsigned cp, int size, unsigned char *alpha);  // a character the VGA font lacks, as a size^2 mask
 void plat_lower(const char *in, char *out, int len);   // Unicode lowercase of UTF-8 text
 // Walk/fly: hide and hold the cursor at client (x, y) so every move is a delta from there; 0 releases it.
 // In quiet (self-test) mode it touches neither the real cursor nor the screen.

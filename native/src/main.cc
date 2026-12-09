@@ -1180,7 +1180,8 @@ static std::vector<uint8_t> export_obj_zip(const Doc &d, const std::string &mode
 // ---- view state ----
 struct Tex { unsigned id = 0; bool alpha = false, missing = false; };
 struct Thumb { unsigned id = 0; int w = 0, h = 0, state = 0; };  // state: 1 queued, 2 ready, 3 unreadable
-static const int LP = 300, RP = 340, S = 2, GLYPH = 8 * S, ROW = 26;
+// The VGA font at 1x: 8 px cells, glyphs 13 px tall; LINE is the pitch of stacked (wrapped) text lines.
+static const int LP = 300, RP = 340, GLYPH = 8, GLYPH_H = 13, ROW = 20, LINE = 16;
 struct Rect { int x = 0, y = 0, w = 0, h = 0; int cx() const { return x + w / 2; } int cy() const { return y + h / 2; } };
 
 // skinner.js view settings that undo records (its historyFields), and the model group's rotation and position.
@@ -1234,6 +1235,9 @@ struct View {
   int focus = 0;  // text box with keyboard focus (an F_ id), 0 none
   std::string model_query, family, tex_sel, hover_tex;
   bool family_open = false;
+  const char *tip = nullptr, *tip_last = nullptr;  // the hovered button's tooltip, drawn last after half a second
+  double tip_since = 0;
+  std::set<std::string> cut_labels;     // fixed labels that did not fit (the self-test fails on any)
   std::string chosen;  // library entry last picked from the list or by Previous/Next
   int model_scroll = 0, model_rows = 1, slot_scroll = 0, tex_scroll = 0, thumb = 120;
   std::vector<int> shown_models, shown_tex;
@@ -1879,12 +1883,19 @@ static std::string family_key(const J &game, const std::string &name) {  // the 
   for (auto &kv : game.o) if (ulower(kv.first) == ulower(name)) return kv.first;
   return name;
 }
+static int test_confirm = -1;  // self-test: the answer a confirm box gets (0 Cancel, 1 OK); -1 asks the user
 static void move_to_family(std::vector<std::string> names) {
   std::sort(names.begin(), names.end());
   names.erase(std::unique(names.begin(), names.end()), names.end());
   if (names.empty()) { V.status = "No models to move."; return; }
   std::string family = squeeze(V.family_name), err;
   if (family.size() > 80) { V.status = "Family names are at most 80 characters"; return; }
+  size_t n = names.size();
+  if (n > 1) {  // a whole list is a big change with no undo: say what it does first
+    std::string q = family.empty() ? "Put " + std::to_string(n) + " models back in their imported families? This clears your family for each of them."
+                                   : "Move " + std::to_string(n) + " models to the family " + family + "?";
+    if (test_confirm >= 0 ? !test_confirm : !plat_confirm("Move models", q.c_str())) { V.status = "Nothing moved."; return; }
+  }
   J root;
   bool ok = edit_data_file("model-families.json", [&](J &game) {
     for (auto &kv : game.o) if (kv.second.t != 's') { err = "Invalid model families file; existing data was preserved"; return false; }
@@ -1896,7 +1907,6 @@ static void move_to_family(std::vector<std::string> names) {
   }, err, &root);
   if (!ok) { V.status = err; return; }
   apply_family_file(root);
-  size_t n = names.size();
   V.status = std::to_string(n) + " model" + (n == 1 ? "" : "s") + " " +
              (family.empty() ? std::string("back in ") + (n == 1 ? "its" : "their") + " imported family" : "moved to " + family) + ".";
 }
@@ -2205,7 +2215,7 @@ static void draw_scene(int h) {
   if (per_pixel) glUseProgram(0);
 }
 
-// ---- UI: immediate mode, font8x8 at 2x ----
+// ---- UI: immediate mode, the VGA font at 1x ----
 static void rect(int x, int y, int w, int h, unsigned rgb) {
   glDisable(GL_TEXTURE_2D);
   glColor4ub(rgb >> 16, rgb >> 8 & 255, rgb & 255, 255);
@@ -2225,30 +2235,41 @@ static unsigned glyph_texture(unsigned cp, int g) {
     for (size_t i = 0; i < a.size(); i++) rgba[i * 4 + 3] = a[i];
     id = upload(rgba.data(), g, g);
   }
-  return glyphs[key] = id;  // 0: drawn as '?' from the 8x8 font
+  return glyphs[key] = id;  // 0: drawn as '?' from the VGA font
 }
+static int cells_of(unsigned c) {  // East Asian wide characters and emoji take two cells
+  return c >= 0x1100 && (c <= 0x115f || (c >= 0x2e80 && c <= 0xa4cf && c != 0x303f) || (c >= 0xac00 && c <= 0xd7a3) || (c >= 0xf900 && c <= 0xfaff) ||
+                         (c >= 0xfe30 && c <= 0xfe4f) || (c >= 0xff00 && c <= 0xff60) || (c >= 0xffe0 && c <= 0xffe6) || (c >= 0x1f300 && c <= 0x1faff) ||
+                         c >= 0x20000) ? 2 : 1;
+}
+static size_t cells_of(const std::vector<unsigned> &t) { size_t n = 0; for (unsigned c : t) n += cells_of(c); return n; }
+// g is the cell width: the VGA glyph is g wide and 13/8 g tall, capitals centred on a g x g square at (x, y).
 static void text(int x, int y, const std::string &s, unsigned rgb, int width = 1 << 20, bool keep_end = false, int g = GLYPH) {
   size_t max = std::max(width / g, 1);
   std::vector<unsigned> t = codepoints(s);
-  if (t.size() > max) {  // cut by characters, marking the cut with ~
-    if (keep_end) { t.erase(t.begin(), t.end() - (max - 1)); t.insert(t.begin(), '~'); }
-    else { t.resize(max - 1); t.push_back('~'); }
+  if (cells_of(t) > max) {  // cut by characters, marking the cut with ~
+    while (!t.empty() && cells_of(t) > max - 1) { if (keep_end) t.erase(t.begin()); else t.pop_back(); }
+    if (keep_end) t.insert(t.begin(), '~'); else t.push_back('~');
   }
   glEnable(GL_TEXTURE_2D);
   glEnable(GL_ALPHA_TEST);
   glAlphaFunc(GL_GREATER, .5f);
   glColor4ub(rgb >> 16, rgb >> 8 & 255, rgb & 255, 255);
+  int gh = g * GLYPH_H / 8;  // other characters: drawn by the system in a gh x gh square
   std::vector<unsigned> ids(t.size());  // first, outside any glBegin: a texture upload inside one fails
-  for (size_t i = 0; i < t.size(); i++) ids[i] = t[i] < 128 ? 0 : glyph_texture(t[i], g);
+  for (size_t i = 0; i < t.size(); i++) ids[i] = t[i] < 128 ? 0 : glyph_texture(t[i], gh);
   unsigned bound = ~0u;
+  float cx = x;
   for (size_t i = 0; i < t.size(); i++) {
     unsigned c = t[i], id = ids[i];
-    float u0 = 0, v0 = 0, u1 = 1, v1 = 1, x0 = x + i * g, y0 = y, y1 = y + g;
-    if (!id) {  // the 8x13 VGA glyph at the cell's scale: g wide, 13/8 g tall, capitals centred on the g x g cell
+    int n = id ? cells_of(c) : 1;
+    float u0 = 0, v0 = 0, u1 = 1, v1 = 1, x0 = cx + (n * g - gh) / 2.f, y0 = y - g / 4, y1 = y0 + gh, x1 = x0 + gh;
+    cx += n * g;
+    if (!id) {
       if (c >= 127 || c < 32) c = '?';
       u0 = (c % 16) / 16.f; v0 = (c / 16) / 8.f; u1 = u0 + 1 / 16.f; v1 = v0 + 13 / 128.f;
-      y0 = y - g / 4; y1 = y0 + g * 13 / 8;
-    }
+      x0 = cx - g; x1 = cx;
+    } else if (n == 1) { x0 = cx - g; x1 = x0 + gh; }  // a narrow glyph sits at the left of its square
     unsigned want = id ? id : V.font;
     if (want != bound) {  // a texture can only change outside glBegin/glEnd
       if (bound != ~0u) glEnd();
@@ -2257,13 +2278,39 @@ static void text(int x, int y, const std::string &s, unsigned rgb, int width = 1
       bound = want;
     }
     glTexCoord2f(u0, v0); glVertex2f(x0, y0);
-    glTexCoord2f(u1, v0); glVertex2f(x0 + g, y0);
-    glTexCoord2f(u1, v1); glVertex2f(x0 + g, y1);
+    glTexCoord2f(u1, v0); glVertex2f(x1, y0);
+    glTexCoord2f(u1, v1); glVertex2f(x1, y1);
     glTexCoord2f(u0, v1); glVertex2f(x0, y1);
   }
   if (bound != ~0u) glEnd();
   glDisable(GL_ALPHA_TEST);
   glDisable(GL_TEXTURE_2D);
+}
+// Lines of at most `max` cells, broken at spaces where it can; a word longer than a line is cut across lines.
+static std::vector<std::string> wrap(const std::string &s, size_t max) {
+  std::vector<unsigned> t = codepoints(s);
+  std::vector<std::string> out;
+  max = std::max(max, (size_t)1);
+  for (size_t i = 0; i < t.size();) {
+    size_t end = i, used = 0, space = 0;  // space: one past the last space that still fits
+    while (end < t.size() && used + cells_of(t[end]) <= max) { if (t[end] == ' ') space = end; used += cells_of(t[end++]); }
+    if (end == i) end = i + 1;                                   // a wide character in a one-cell line
+    if (end < t.size() && t[end] != ' ' && space > i) end = space;  // break at the last space
+    std::string line;
+    for (size_t k = i; k < end; k++) line += utf8(t[k]);
+    out.push_back(line);
+    for (i = end; i < t.size() && t[i] == ' '; i++) {}
+  }
+  return out;
+}
+// Wrapped text from y down, at most `lines` lines and not past `bottom`; returns the y below it.
+static int text_wrapped(int x, int y, int w, const std::string &s, unsigned rgb, int bottom, size_t lines = 1000) {
+  for (const std::string &l : wrap(s, w / GLYPH)) {
+    if (!lines-- || y + LINE > bottom) break;
+    text(x, y, l, rgb, w);
+    y += LINE;
+  }
+  return y;
 }
 static bool inside(int px, int py, int x, int y, int w, int h) { return px >= x && py >= y && px < x + w && py < y + h; }
 static bool take_click(int x, int y, int w, int h) {  // a click belongs to one widget only
@@ -2271,10 +2318,21 @@ static bool take_click(int x, int y, int w, int h) {  // a click belongs to one 
   V.click_x = V.click_y = -1;
   return true;
 }
-static bool button(int x, int y, int w, int h, const std::string &label, bool enabled = true) {
-  bool hot = enabled && inside(V.mouse_x, V.mouse_y, x, y, w, h);
+// tip: shown while the pointer is over the button. caret: a drop-down's arrow, 1 closed, 2 open.
+static bool button(int x, int y, int w, int h, const std::string &label, bool enabled = true, const char *tip = nullptr, int caret = 0) {
+  bool over = inside(V.mouse_x, V.mouse_y, x, y, w, h), hot = enabled && over;
+  if (over && tip) V.tip = tip;
   rect(x, y, w, h, !enabled ? 0x2a3238 : hot ? 0x3d5a6c : 0x2f4655);
-  text(x + 8, y + (h - GLYPH) / 2, label, enabled ? 0xe8eef2 : 0x6b7880, w - 12);
+  int tw = w - 10 - (caret ? 20 : 0);
+  if (cells_of(codepoints(label)) > (size_t)std::max(tw / GLYPH, 1)) V.cut_labels.insert(label);
+  text(x + 8, y + (h - GLYPH) / 2, label, enabled ? 0xe8eef2 : 0x6b7880, tw);
+  if (caret) {
+    int cx = x + w - 16, cy = y + h / 2, d = caret == 2 ? -1 : 1;
+    glColor4ub(0xe8, 0xee, 0xf2, 255);
+    glBegin(GL_TRIANGLES);
+    glVertex2f(cx - 6, cy - 3 * d); glVertex2f(cx + 6, cy - 3 * d); glVertex2f(cx, cy + 4 * d);
+    glEnd();
+  }
   return enabled && take_click(x, y, w, h);
 }
 // Focus moves at mouse-down (from V.boxes); drawing only consumes the click. A number box shows V.edit while focused.
@@ -2286,8 +2344,9 @@ static void textbox(int id, int x, int y, int w, const std::string &value, const
   bool focused = V.focus == id;
   rect(x, y, w, h, focused ? 0x4a7088 : 0x2a3a44);
   rect(x + 1, y + 1, w - 2, h - 2, 0x0c1216);
-  if (value.empty() && !focused) text(x + 6, y + 6, placeholder, 0x5d6b74, w - 12);
-  else text(x + 6, y + 6, value + (focused ? "_" : ""), 0xe8eef2, w - 12, true);
+  if (cells_of(codepoints(placeholder)) > (size_t)((w - 12) / GLYPH)) V.cut_labels.insert(placeholder);
+  if (value.empty() && !focused) text(x + 6, y + (h - GLYPH) / 2, placeholder, 0x5d6b74, w - 12);
+  else text(x + 6, y + (h - GLYPH) / 2, value + (focused ? "_" : ""), 0xe8eef2, w - 12, true);
 }
 // A scrolling list of `count` rows; returns the clicked row or -1. The wheel scrolls it while the pointer is over it.
 static int list(int x, int y, int w, int h, int count, int &scroll, int row_h, const std::function<void(int, int, int)> &draw_row) {
@@ -2350,48 +2409,63 @@ static void library_dialog() {
 static void draw_left(int h) {  // library: folder, search, family, models, previous/next
   rect(0, 0, LP, h, 0x10171c);
   int x = 10, w = LP - 20, y = 10;
-  text(x, y, "DTS Skinner", 0x8fd3ff, w);
-  y += 26;
-  if (button(x, y, w, 30, "Choose library")) library_dialog();
+  text(x, y, "DTS Skinner", 0x8fd3ff, w, false, 2 * GLYPH);
+  y += 28;
+  if (button(x, y, w, 30, "Choose library", true, "Pick your Tribes folder, or any folder of .dts, .dis, .vol, .zip and textures.")) library_dialog();
   y += 34;
   text(x, y, L.dir.empty() ? "(no library)" : L.dir, 0x7d8a92, w, true);
-  y += 24;
-  textbox(1, x, y, w, V.model_query, "Search models", &V.r_msearch);
+  y += 20;
+  textbox(1, x, y, w, V.model_query, "Search models (name or family)", &V.r_msearch);
   y += 34;
-  if (button(x, y, w, 28, "Family: " + (V.family.empty() ? std::string("All") : V.family))) V.family_open = !V.family_open;
-  y += 32;
-  // The user's own families: move the open model or every model shown; rename or delete the family chosen above.
+  int half = (w - 6) / 2;
+  if (button(x, y, w, 28, "Family: " + (V.family.empty() ? std::string("All") : V.family), true, "Show only one family's models.", V.family_open ? 2 : 1))
+    V.family_open = !V.family_open;
+  y += 30;
+  if (V.family_open) {  // the list drops down from its button, over the controls below; a click anywhere else closes it
+    int list_h = h - y - 10;
+    rect(x - 1, y - 1, w + 2, list_h + 2, 0x4a7088);
+    static int fam_scroll = 0;
+    int pick = list(x, y, w, list_h, (int)L.families.size() + 1, fam_scroll, ROW, [&](int i, int rx, int ry) {
+      std::string f = i ? L.families[i - 1] : "";
+      if (inside(V.mouse_x, V.mouse_y, rx, ry, w - 10, ROW)) rect(rx, ry, w - 10, ROW, 0x2f4655);
+      row_text(rx, ry, w, i ? f : "All families", 0xe8eef2, f == V.family);
+    });
+    if (pick >= 0) { V.family = pick ? L.families[pick - 1] : ""; V.family_open = false; }
+    else if (V.click_x >= 0) V.family_open = false;  // left for the widget under it, if any
+    return;
+  }
+  y += 4;
+  // Your own families: type a name, then move the open model or every listed model into it; Rename and Delete act on
+  // the family chosen above. An empty name puts models back in the family their import gave them.
+  text(x, y, "Your families", 0x8fd3ff, w);
+  y += 18;
   textbox(F_FAMILY, x, y, w, V.family_name, "Family name (new or existing)");
   y += 32;
-  int half = (w - 6) / 2;
   bool in_library = false;
   for (auto &m : L.models) in_library = in_library || (V.loaded && m.path == V.doc.path);
   V.r_move_sel = {x, y, half, 28};
-  if (button(x, y, half, 28, "Move open", in_library)) {
+  if (button(x, y, half, 28, "Move open model", in_library,
+             "Put the open model in the family named above. With the name empty, it goes back to its imported family.")) {
     for (auto &m : L.models) if (m.path == V.doc.path) { move_to_family({m.name}); break; }
   }
-  if (button(x + half + 6, y, half, 28, "Move shown", !V.shown_models.empty())) {
+  if (button(x + half + 6, y, half, 28, "Move all listed", !V.shown_models.empty(),
+             "Put every model in the list below in the family named above (asks first). With the name empty, they go back to their imported families.")) {
     std::vector<std::string> names;
     for (int i : V.shown_models) names.push_back(L.models[i].name);
     move_to_family(names);
   }
   y += 32;
-  if (button(x, y, half, 28, "Rename", !V.family.empty())) rename_family(false);
-  if (button(x + half + 6, y, half, 28, "Delete", !V.family.empty())) rename_family(true);
+  if (button(x, y, half, 28, "Rename family", !V.family.empty(), "Rename the family chosen in Family to the name typed above (your own families only)."))
+    rename_family(false);
+  if (button(x + half + 6, y, half, 28, "Delete family", !V.family.empty(), "Delete the family chosen in Family (asks first); its models go back to their imported families."))
+    rename_family(true);
   y += 34;
   refilter();
   text(x, y, std::to_string(V.shown_models.size()) + " of " + std::to_string(L.models.size()) + " models", 0x9fb0bb, w);
-  y += 22;
+  y += 18;
   int list_h = h - y - 46;
   V.model_rows = std::max(list_h / ROW, 1);
-  if (V.family_open) {
-    static int fam_scroll = 0;
-    int pick = list(x, y, w, list_h, (int)L.families.size() + 1, fam_scroll, ROW, [&](int i, int rx, int ry) {
-      std::string f = i ? L.families[i - 1] : "";
-      row_text(rx, ry, w, i ? f : "All families", 0xe8eef2, f == V.family);
-    });
-    if (pick >= 0) { V.family = pick ? L.families[pick - 1] : ""; V.family_open = false; }
-  } else {
+  {
     V.r_mrow0 = {x, y, w - 10, ROW};
     int pick = list(x, y, w, list_h, (int)V.shown_models.size(), V.model_scroll, ROW, [&](int i, int rx, int ry) {
       const Entry &e = L.models[V.shown_models[i]];
@@ -2406,7 +2480,7 @@ static void draw_left(int h) {  // library: folder, search, family, models, prev
 
 static void field(int id, int x, int y, int w) { textbox(id, x, y, w, V.focus == id ? V.edit : field_value(id), ""); }
 static void draw_status(int x, int y, int w, int h) {
-  for (size_t i = 0, per = (size_t)(w / GLYPH); i < V.status.size() && y < h - GLYPH; i += per, y += 18) text(x, y, V.status.substr(i, per), 0xd8e2e8, w);
+  text_wrapped(x, y, w, V.status, 0xd8e2e8, h - 4);
 }
 static bool check_button(int x, int y, int w, const char *label, bool on, Rect *out) {
   *out = {x, y, w, 28};
@@ -2451,7 +2525,7 @@ static void draw_view_panel(int x, int y, int w, int h) {
   if (button(x + third + 6, y, third, 28, o.fly ? "Fly" : "Level")) { o.fly = !o.fly; set_opts("Preview settings", o); }
   field(F_SPEED, x + 2 * (third + 6), y, third);
   y += 32;
-  if (button(x, y, w - 106, 28, PRESETS[V.o.preset], V.loaded)) V.preset_open = !V.preset_open;
+  if (button(x, y, w - 106, 28, PRESETS[V.o.preset], V.loaded, "Camera view", V.preset_open ? 2 : 1)) V.preset_open = !V.preset_open;
   if (button(x + w - 100, y, 100, 28, "Frame", V.loaded)) frame_model();
   y += 32;
   if (V.preset_open) {
@@ -2461,14 +2535,14 @@ static void draw_view_panel(int x, int y, int w, int h) {
     draw_status(x, y + 7 * ROW + 8, w, h);
     return;
   }
-  text(x, y + 6, "FOV", 0x9fb0bb);
+  text(x, y + 10, "FOV", 0x9fb0bb);
   field(F_FOV, x + 56, y, 60);
   V.r_fov = {x + 126, y, w - 126, 28};  // the web app's range input, 20-110: live while dragged, one undo step
   rect(V.r_fov.x, y + 12, V.r_fov.w, 4, 0x2a3a44);
   int knob = V.r_fov.x + (int)lround((V.o.fov - 20) / 90.0 * (V.r_fov.w - 12));
   rect(knob, y + 4, 12, 20, V.fov_drag ? 0x6fa8c8 : 0x4a90b8);
   y += 32;
-  text(x, y + 6, "Bg", 0x9fb0bb);
+  text(x, y + 10, "Bg", 0x9fb0bb);
   field(F_BG, x + 56, y, 150);
   V.r_pick = {x + 212, y, w - 212, 28};
   if (button(x + 212, y, w - 212, 28, "Pick...")) {  // the web app's <input type=color>
@@ -2485,11 +2559,11 @@ static void draw_view_panel(int x, int y, int w, int h) {
       if (a == 0 && s > 0) V.r_rotx = {x, y, third, 28};
       if (button(x + a * (third + 6), y, third, 28, label, V.loaded)) rotate_model(a, s);
     }
-  text(x, y + 6, "Position step", 0x9fb0bb);
+  text(x, y + 10, "Position step", 0x9fb0bb);
   field(F_STEP, x + w - 100, y, 100);
   y += 32;
   for (int a = 0; a < 3; a++, y += 32) {
-    text(x, y + 6, std::string(1, "XYZ"[a]), 0x9fb0bb);
+    text(x, y + 10, std::string(1, "XYZ"[a]), 0x9fb0bb);
     field(F_POSX + a, x + 24, y, w - 24 - 92);
     if (button(x + w - 86, y, 40, 28, "-", V.loaded)) move_model(a, -1);
     if (button(x + w - 40, y, 40, 28, "+", V.loaded)) move_model(a, 1);
@@ -2513,7 +2587,7 @@ static void draw_find_panel(int x, int y, int w, int h) {
   y += 20;
   const char *rows[2] = {"Width", "Height"};
   for (int r = 0; r < 2; r++, y += 32) {
-    text(x, y + 6, rows[r], 0x9fb0bb);
+    text(x, y + 10, rows[r], 0x9fb0bb);
     textbox(r ? F_HMIN : F_WMIN, x + lab, y, box - 4, r ? V.f.hmin : V.f.wmin, "Any");
     textbox(r ? F_HMAX : F_WMAX, x + lab + box, y, box, r ? V.f.hmax : V.f.wmax, "Any");
   }
@@ -2534,7 +2608,7 @@ static void draw_find_panel(int x, int y, int w, int h) {
   text(x, y, std::to_string(V.shown_tex.size()) + " of " + std::to_string(L.textures.size()) + " textures", 0x9fb0bb, w);
   y += 20;
   std::string st = similarity_status();
-  for (size_t i = 0, per = (size_t)(w / GLYPH); i < st.size() && i < per * 3; i += per, y += 18) text(x, y, st.substr(i, per), 0xd8e2e8, w);
+  y = text_wrapped(x, y, w, st, 0xd8e2e8, h, 3);
   y += 8;
   // The selection: size, hue and tags (skinner.js candidateDetails, textureTags).
   TexItem *t = selected_texture();
@@ -2596,19 +2670,22 @@ static void draw_right(int w_total, int h) {  // model: export, history, slots; 
   int x0 = w_total - RP;
   rect(x0, 0, RP, h, 0x10171c);
   int x = x0 + 10, w = RP - 20, half = (w - 6) / 2, third = (w - 12) / 3, quarter = (w - 18) / 4, y = 10;
-  if (button(x, y, third, 30, "Open")) open_dialog();
-  if (button(x + third + 6, y, third, 30, "GLB", V.loaded)) export_dialog();
+  if (button(x, y, third, 30, "Open", true, "Open a .dts or .dis file.")) open_dialog();
+  if (button(x + third + 6, y, third, 30, "GLB", V.loaded, "Export the model, with its textures, as glTF binary (.glb).")) export_dialog();
   V.r_obj = {x + 2 * (third + 6), y, third, 30};
-  if (button(x + 2 * (third + 6), y, third, 30, "OBJ", V.loaded)) obj_dialog();
+  if (button(x + 2 * (third + 6), y, third, 30, "OBJ", V.loaded, "Export the model as OBJ + MTL + textures, in a ZIP.")) obj_dialog();
   y += 34;
   if (button(x, y, half, 30, "Undo", !history.empty())) undo(false);
   if (button(x + half + 6, y, half, 30, "Redo", !future.empty())) undo(true);
   y += 36;
-  const char *tabs[4] = {"Tex", "Find", "View", "Info"};
+  const char *tabs[4] = {"Textures", "Find", "View", "Info"};
+  const char *tips[4] = {"The open model's texture slots, and the library's textures to put in them.",
+                         "Find textures by size or hue, and tag them.", "Lighting, camera, walk/fly, background, model rotation and position.",
+                         "The open model's geometry and the textures it uses."};
   for (int i = 0; i < 4; i++) {
     V.r_tab[i] = {x + i * (quarter + 6), y, quarter, 28};
     if (V.tab == i) rect(x + i * (quarter + 6) - 2, y - 2, quarter + 4, 32, 0x8fd3ff);
-    if (button(x + i * (quarter + 6), y, quarter, 28, tabs[i])) { V.tab = i; V.preset_open = false; }
+    if (button(x + i * (quarter + 6), y, quarter, 28, tabs[i], true, tips[i])) { V.tab = i; V.preset_open = false; }
   }
   y += 36;
   if (V.tab == 1) { draw_find_panel(x, y, w, h); return; }
@@ -2625,8 +2702,9 @@ static void draw_right(int w_total, int h) {  // model: export, history, slots; 
     });
     if (pick >= 0) V.slot = pick;
     y += rows * 24 + 6;
-    if (button(x, y, half, 28, "Image...")) replace_dialog();
-    if (button(x + half + 6, y, half, 28, "Reset", V.doc.names[V.slot] != V.doc.base[V.slot] || !V.doc.xf[V.slot].identity())) reset_slot_action(V.slot);
+    if (button(x, y, half, 28, "Image...", true, "Put an image file in the chosen slot.")) replace_dialog();
+    if (button(x + half + 6, y, half, 28, "Reset slot", V.doc.names[V.slot] != V.doc.base[V.slot] || !V.doc.xf[V.slot].identity(),
+               "Give the chosen slot its original texture back.")) reset_slot_action(V.slot);
     y += 34;
   }
   textbox(F_TEX, x, y, w, V.f.query, "Find textures (name, tag)", &V.r_tsearch);
@@ -2637,7 +2715,7 @@ static void draw_right(int w_total, int h) {  // model: export, history, slots; 
   if (button(x + w - 34, y - 4, 32, 24, "+", V.thumb < 220)) V.thumb += 10;
   y += 24;
   // Thumbnail grid: cells of V.thumb pixels (the web app's thumbnail size), drawn at the image's aspect.
-  int grid_h = h - y - 150, cell = std::min(V.thumb, w - 10), cols = std::max((w - 10) / cell, 1);
+  int grid_h = h - y - 166, cell = std::min(V.thumb, w - 10), cols = std::max((w - 10) / cell, 1);
   int rows_total = ((int)V.shown_tex.size() + cols - 1) / cols, rows = std::max(grid_h / cell, 1);
   rect(x, y, w, grid_h, 0x0c1216);
   if (V.wheel && inside(V.mouse_x, V.mouse_y, x, y, w, grid_h)) { V.tex_scroll -= (int)lround(V.wheel); V.wheel = 0; }
@@ -2703,15 +2781,18 @@ static void draw_right(int w_total, int h) {  // model: export, history, slots; 
   // Texture copy: turn left/right, flip horizontally/vertically, clear (skinner.js rotateTextureLeft ... resetTextureCopy).
   bool sel = !V.tex_sel.empty();
   int b5 = (w - 16) / 5;
-  const char *ops[5] = {"L90", "R90", "FlH", "FlV", "Clr"};
+  const char *ops[5] = {"Left", "Right", "Flip H", "Flip V", "Clear"};
+  const char *op_tips[5] = {"Turn the selected texture 90 degrees left", "Turn the selected texture 90 degrees right",
+                            "Flip the selected texture horizontally", "Flip the selected texture vertically", "Undo the turns and flips"};
   const int codes[5] = {-90, 90, 1, 2, 0};
   for (int i = 0; i < 5; i++)
-    if (button(x + i * (b5 + 4), y, b5, 28, ops[i], sel && (codes[i] || !draft.identity()))) transform_draft(codes[i]);
+    if (button(x + i * (b5 + 4), y, b5, 28, ops[i], sel && (codes[i] || !draft.identity()), op_tips[i])) transform_draft(codes[i]);
   y += 32;
-  int apply_w = w - 96;
+  int apply_w = w - 106;
   V.r_apply = {x, y, apply_w, 30};
-  if (button(x, y, apply_w, 30, "Apply slot " + std::to_string(V.slot), V.loaded && sel)) apply_texture(V.slot, V.tex_sel, draft);
-  if (button(x + apply_w + 6, y, 90, 30, "Save", sel && !draft.identity())) save_copy_dialog();
+  if (button(x, y, apply_w, 30, "Apply to slot " + std::to_string(V.slot), V.loaded && sel, "Put the selected texture, turned and flipped as shown, in the chosen slot."))
+    apply_texture(V.slot, V.tex_sel, draft);
+  if (button(x + apply_w + 6, y, 100, 30, "Save copy", sel && !draft.identity(), "Save the turned or flipped texture as a PNG.")) save_copy_dialog();
   y += 36;
   draw_status(x, y, w, h);
 }
@@ -2725,6 +2806,7 @@ static void draw_ui(int w, int h) {
   glLoadIdentity();
   V.boxes.clear();  // a hidden tab's boxes take no focus
   V.r_fov = Rect();  // nor does its slider
+  V.tip = nullptr;
   if (!V.full) { draw_left(h); draw_right(w, h); }
   // skinner.js navigationHint, over the 3D view
   char speed[32];
@@ -2736,6 +2818,17 @@ static void draw_ui(int w, int h) {
     int hw = std::min((int)hint.size() * 8 + 12, V.view.w);
     rect(V.view.x, h - 20, hw, 20, 0x0c1216);
     text(V.view.x + 6, h - 14, hint, 0xb8c6cf, hw - 6, false, 8);
+  }
+  if (V.tip != V.tip_last) { V.tip_last = V.tip; V.tip_since = plat_time(); }
+  if (V.tip && !V.walking && plat_time() - V.tip_since >= .5) {  // below and beside the pointer, kept inside the window
+    std::vector<std::string> lines = wrap(V.tip, 36);
+    int tw = 0;
+    for (auto &l : lines) tw = std::max(tw, (int)cells_of(codepoints(l)) * GLYPH);
+    int bw = tw + 12, bh = (int)lines.size() * LINE + 8;
+    int tx = std::min(V.mouse_x + 12, w - bw - 2), ty = V.mouse_y + 20 + bh > h ? V.mouse_y - bh - 4 : V.mouse_y + 20;
+    rect(tx, ty, bw, bh, 0x4a7088);
+    rect(tx + 1, ty + 1, bw - 2, bh - 2, 0x0c1216);
+    for (size_t i = 0; i < lines.size(); i++) text(tx + 6, ty + 6 + (int)i * LINE, lines[i], 0xe8eef2);
   }
   V.click_x = V.click_y = -1;
   V.wheel = 0;
@@ -2937,7 +3030,8 @@ static int run(int argc, char **argv) {
   double last_frame = plat_time();
   for (bool run = true; run;) {
     PlatEvent e;
-    bool any = false, spinning = V.o.turn && V.loaded, animating = spinning || V.walking;
+    bool any = false, spinning = V.o.turn && V.loaded, tip_due = V.tip && plat_time() - V.tip_since < .6;  // keep drawing until the tip shows
+    bool animating = spinning || V.walking || tip_due;
     if (animating && selftest.empty()) {  // turntable and walking redraw continuously: cap them near 60 fps on a shared PC
       double wait = last_frame + 1 / 60.0 - plat_time();
       if (wait > 0) usleep((useconds_t)(wait * 1e6));
@@ -3031,7 +3125,7 @@ static int run(int argc, char **argv) {
             else if (e.key == 'E' && V.loaded) export_dialog();
             else if (e.key == 'Z') undo(e.mods & MOD_SHIFT);
             else if (e.key == 'Y') undo(true);
-          } else if (e.key == KEY_ESCAPE) { V.focus = 0; V.family_open = false; if (!typing) set_fullscreen(false); }
+          } else if (e.key == KEY_ESCAPE) { V.focus = 0; V.family_open = V.preset_open = false; if (!typing) set_fullscreen(false); }
           else if (e.key == KEY_F11) set_fullscreen(!V.full);
           else if (typing) {}
           else if (toggle) start_walk();
@@ -3280,8 +3374,8 @@ static int run(int argc, char **argv) {
       if (frame == 1) {
         check(!L.models.empty() && !L.textures.empty(), "library scanned: " + L.dir + ": " + V.status);
         for (unsigned cp : {0xc9u, 0x65e5u, 0x1d538u}) {  // É, 日, 𝔸: the system draws them (pixels lit) or text shows '?'
-          std::vector<unsigned char> a(GLYPH * GLYPH);
-          int ok = plat_glyph(cp, GLYPH, a.data()), lit = 0;
+          std::vector<unsigned char> a(GLYPH_H * GLYPH_H);
+          int ok = plat_glyph(cp, GLYPH_H, a.data()), lit = 0;
           for (unsigned char v : a) lit += v != 0;
           printf("glyph U+%04X: ok %d, %d pixels lit\n", cp, ok, lit);
           if (cp == 0xc9) check(ok && lit > 10, "the system draws non-ASCII text (É)");
@@ -3400,7 +3494,7 @@ static int run(int argc, char **argv) {
         TexItem *t = selected_texture();
         check(t->tags == std::vector<std::string>{"zztest", "métal", "日本", "𝔸x"} && V.status == "Tags saved locally.", "Save tags: trimmed, lowercased (Unicode too), no repeats: " + V.status);
         bool drawn = true;  // the typed text has been on screen: each non-ASCII character got a texture, none fell back to '?'
-        for (unsigned cp : {0x65e5u, 0x672cu, 0x1d538u}) drawn = drawn && glyphs.count((uint64_t)cp << 8 | GLYPH) && glyphs[(uint64_t)cp << 8 | GLYPH];
+        for (unsigned cp : {0x65e5u, 0x672cu, 0x1d538u}) drawn = drawn && glyphs.count((uint64_t)cp << 8 | GLYPH_H) && glyphs[(uint64_t)cp << 8 | GLYPH_H];
         check(drawn, "typed non-ASCII characters (日, 本, 𝔸) are drawn as system glyphs");
         std::vector<uint8_t> b;
         read_plain(data_dir() + "/texture-tags.json", b);
@@ -3445,6 +3539,16 @@ static int run(int argc, char **argv) {
         V.family = "Imported family that is not mine";
         rename_family(false);
         check(V.status.find("is not one of your families") != std::string::npos, "an import's family cannot be renamed: " + V.status);
+        {  // the bulk move that cleared a real families file: with an empty name it asks first, and Cancel writes nothing
+          std::vector<uint8_t> f0, f1;
+          read_plain(data_dir() + "/model-families.json", f0);
+          V.family_name.clear();
+          test_confirm = 0;
+          move_to_family({L.models[0].name, L.models[1].name});
+          test_confirm = -1;
+          read_plain(data_dir() + "/model-families.json", f1);
+          check(f0 == f1 && V.status == "Nothing moved.", "a bulk move asks first; Cancel leaves model-families.json as it was: " + V.status);
+        }
         V.family.clear();
         V.tab = 0;
         walk_from = V.doc.path;
@@ -3473,10 +3577,21 @@ static int run(int argc, char **argv) {
     if (!selftest.empty() && frame == (model.empty() ? 12 : 2)) save_view_png(selftest + "/window.png", w, h, true);
     if (!selftest.empty() && !model.empty() && frame == 10) save_view_png(selftest + "/view-window.png", w, h, true);
     if (!selftest.empty() && model.empty() && frame == 25) save_view_png(selftest + "/tags-window.png", w, h, true);  // typed non-ASCII tags
+    if (!selftest.empty() && model.empty() && frame == 13) {  // the family drop-down, open (drawn again over this frame)
+      V.family_open = true;
+      draw_ui(w, h);
+      save_view_png(selftest + "/family-open.png", w, h, true);
+      V.family_open = false;
+    }
     plat_swap();    frame++;
   }
   stop_walk();  // release the cursor before the window goes
   set_fullscreen(false);
+  if (!selftest.empty()) {  // every tab this run drew: no fixed label was cut (a family name may be)
+    std::string cut;
+    for (auto &l : V.cut_labels) if (l.rfind("Family: ", 0) != 0) cut += " [" + l + "]";
+    check(cut.empty(), "every fixed label fits its button or box" + cut);
+  }
   if (!selftest.empty()) printf("frames %d mouse moves %d wheel %d; %s\n", frame, moves, wheels, fails ? "FAILED" : "all checks passed");
   CFG.kv["thumbnail"] = std::to_string(V.thumb);
   CFG.kv["fov"] = field_value(F_FOV);

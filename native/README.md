@@ -14,9 +14,9 @@ What it does today, for Tribes 1 `.dts` shapes and `.dis` interiors:
   The team pairs the receipts merged (identical geometry: `be_rig` and `ds_rig` as `rig`, six in all) are listed once
   under the neutral name, opening the BE file; the DS textures stay in the texture browser. Search by name or family, filter by family, and step with
   Previous/Next or the Up/Down keys.
-- **Families:** type a family name, then Move open (the open model) or Move shown (every model listed); an empty name
-  puts them back in their imported family. Rename or Delete the family chosen in the Family filter (your own families
-  only; Delete asks first). Written to `model-families.json` as the web app writes it (`tools/model_data.py`).
+- **Families:** type a family name, then Move open model or Move all listed (every model in the list; asks first);
+  an empty name puts them back in their imported family. Rename family or Delete family act on the family chosen in
+  the Family drop-down (your own families only; Delete asks first). Buttons explain themselves in a tooltip. Written to `model-families.json` as the web app writes it (`tools/model_data.py`).
 - **Viewer:** shows a model the way the Skinner viewer does: the same preview pose (`tools/export_model.py`), or an
   interior's largest detail level (`tools/export_interior.py`, its `.dml`/`.dig` read beside it or from the library), unlit by
   default, 4x MSAA where the driver offers it, nearest/repeat textures, alpha-blended slots drawn after opaque ones, magenta for missing textures, grey for
@@ -122,7 +122,7 @@ bitmap in world volumes and nearly all model textures (Entities 772/772, interio
 None is kept in this folder. Everything else comes from Cosmopolitan (ISC):
 
 - cosmocc's libc and libc++, including its zlib, and the UI font: the VGA console font in libcosmo
-  (`libc/vga/vga-font-default.c`, 8x13, drawn at 2x).
+  (`libc/vga/vga-font-default.c`, 8x13, drawn at 1x; the title at 2x).
 - Cosmopolitan's stb (`third_party/stb`: stb_image, stb_image_write, public domain/MIT, with Cosmopolitan's changes),
   compiled from `COSMO_SRC`. Its inflate also reads deflated `.zip` entries.
 - `scripts/download-cosmocc.sh`, from Cosmopolitan.

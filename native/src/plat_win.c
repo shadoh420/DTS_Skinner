@@ -495,7 +495,7 @@ int plat_clipboard(char *out, int len) {
   return out[0] != 0;
 }
 
-// One character the 8x8 font lacks, drawn by Windows (GDI font linking covers most scripts) into a size x size
+// One character the VGA font lacks, drawn by Windows (GDI font linking covers most scripts) into a size x size
 // alpha mask, top row first. 0 when GDI is unavailable.
 int plat_glyph(unsigned cp, int size, unsigned char *alpha) {
   static int64_t (WINAPI *mkdc)(int64_t), (WINAPI *dib)(int64_t, const void *, uint32_t, void **, int64_t, uint32_t),
