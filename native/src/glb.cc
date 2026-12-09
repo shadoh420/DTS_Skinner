@@ -6,10 +6,8 @@
 #include <cstring>
 #include <map>
 #include <stdexcept>
-#define STB_IMAGE_IMPLEMENTATION
-#define STB_IMAGE_WRITE_IMPLEMENTATION
-#include "../third_party/stb/stb_image.h"
-#include "../third_party/stb/stb_image_write.h"
+#include "third_party/stb/stb_image.h"  // Cosmopolitan's own stb, as in main.cc
+#include "third_party/stb/stb_image_write.h"
 
 std::string json_string(const std::string &s) {
   std::string o = "\"";

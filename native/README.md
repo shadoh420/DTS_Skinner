@@ -71,12 +71,18 @@ What it does today, for Tribes 1 `.dts` shapes and `.dis` interiors:
 
 From a POSIX shell (Git Bash on Windows):
 
-    sh native/build.sh                         # downloads cosmocc 3.9.2 into native/.cosmocc on first use
-    COSMOCC=/path/to/cosmocc sh native/build.sh # or use an existing cosmocc 3.9.2
+    COSMOCC=/path/to/cosmopolitan/.cosmocc/3.9.2 sh native/build.sh
+    COSMOCC=/path/to/cosmocc COSMO_SRC=/path/to/cosmopolitan sh native/build.sh
 
-Output: `native/o/skinner.exe`. The build compiles only `native/src` and `native/third_party`, and embeds
-`static/t1-families.json`, the interior names from `static/t1-buildings/*.json` and `tools/t1_shared_palettes.bin`; it then raises the PE stack reserve to 8 MiB (`scripts/pe-stack.sh`), because cosmocc's
-64 KiB default makes OpenGL driver threads overflow.
+The build needs a Cosmopolitan source tree (`COSMO_SRC`, by default two folders above `COSMOCC`, as in a Cosmopolitan
+checkout's `.cosmocc/3.9.2`): image reading and writing use Cosmopolitan's own stb (`third_party/stb/stb_image.c`,
+`stb_image_write.c`, and `dsp/core/dct.c` for its JPEG writer), which cosmocc does not ship. Without `COSMOCC`, cosmocc
+3.9.2 is downloaded into `native/.cosmocc`.
+
+Output: `native/o/skinner.exe`. The build compiles `native/src` and those three Cosmopolitan files, and embeds
+`static/t1-families.json`, the interior names from `static/t1-buildings/*.json` and `tools/t1_shared_palettes.bin`;
+it then raises the PE stack reserve to 8 MiB (`scripts/pe-stack.sh`), because Cosmopolitan's 64 KiB default makes
+OpenGL driver threads overflow.
 
 ## Use
 
@@ -113,7 +119,10 @@ bitmap in world volumes and nearly all model textures (Entities 772/772, interio
 
 ## Third-party code
 
-- `third_party/stb`: stb_image 2.34 and stb_image_write 1.19 (nothings/stb 6b5799b), MIT or public domain. stb_image's
-  inflate also reads deflated `.zip` entries.
-- `third_party/font8x8`: font8x8_basic.h (dhepper/font8x8 8e279d2), public domain.
-- `scripts/download-cosmocc.sh`: from Cosmopolitan (ISC). The executable links cosmocc's libc and libc++.
+None is kept in this folder. Everything else comes from Cosmopolitan (ISC):
+
+- cosmocc's libc and libc++, including its zlib, and the UI font: the VGA console font in libcosmo
+  (`libc/vga/vga-font-default.c`, 8x13, drawn at 2x).
+- Cosmopolitan's stb (`third_party/stb`: stb_image, stb_image_write, public domain/MIT, with Cosmopolitan's changes),
+  compiled from `COSMO_SRC`. Its inflate also reads deflated `.zip` entries.
+- `scripts/download-cosmocc.sh`, from Cosmopolitan.

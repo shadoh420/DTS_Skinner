@@ -31,12 +31,10 @@
 #include "gl.h"
 #include "glb.h"
 #include "plat.h"
-#include "../third_party/stb/stb_image.h"
-#include "../third_party/stb/stb_image_write.h"
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wnarrowing"  // C table: char rows written as 0x00-0xFF
-#include "../third_party/font8x8/font8x8_basic.h"
-#pragma GCC diagnostic pop
+#include "third_party/stb/stb_image.h"  // Cosmopolitan's own stb (build.sh compiles it from the Cosmopolitan tree)
+#include "third_party/stb/stb_image_write.h"
+// Cosmopolitan's VGA console font (libc/vga/vga-font-default.c, in libcosmo): ASCII 32-126, 8x13, MSB = left.
+extern "C" const uint8_t _vga_font_default_direct[95][13];
 
 // The shipped T1 families (static/t1-families.json, the web app's default families), embedded at build time.
 __asm__(".section .rodata\nskinner_t1_families:\n.incbin \"../static/t1-families.json\"\n.byte 0\n.previous");
@@ -317,6 +315,9 @@ unsigned char *decode_image(const std::vector<uint8_t> &bytes, int *w, int *h, c
   if (bytes.size() >= 2 && bytes[0] == 'B' && bytes[1] == 'M')
     if (unsigned char *px = decode_bmp8(bytes, w, h, path)) return px;
   int c;
+  // Cosmopolitan's stb allocates with xmalloc, which ends the program when memory runs out: a corrupt header claiming
+  // a huge image is refused here, as the PBMP and DDS readers refuse sides over 16384.
+  if (!stbi_info_from_memory(bytes.data(), (int)bytes.size(), w, h, &c) || *w <= 0 || *h <= 0 || *w > 16384 || *h > 16384) return nullptr;
   return stbi_load_from_memory(bytes.data(), (int)bytes.size(), w, h, &c, 4);
 }
 
@@ -2242,10 +2243,11 @@ static void text(int x, int y, const std::string &s, unsigned rgb, int width = 1
   unsigned bound = ~0u;
   for (size_t i = 0; i < t.size(); i++) {
     unsigned c = t[i], id = ids[i];
-    float u0 = 0, v0 = 0, u1 = 1, v1 = 1, x0 = x + i * g;
-    if (!id) {
-      if (c >= 128) c = '?';
-      u0 = (c % 16) / 16.f; v0 = (c / 16) / 8.f; u1 = u0 + 1 / 16.f; v1 = v0 + 1 / 8.f;
+    float u0 = 0, v0 = 0, u1 = 1, v1 = 1, x0 = x + i * g, y0 = y, y1 = y + g;
+    if (!id) {  // the 8x13 VGA glyph at the cell's scale: g wide, 13/8 g tall, capitals centred on the g x g cell
+      if (c >= 127 || c < 32) c = '?';
+      u0 = (c % 16) / 16.f; v0 = (c / 16) / 8.f; u1 = u0 + 1 / 16.f; v1 = v0 + 13 / 128.f;
+      y0 = y - g / 4; y1 = y0 + g * 13 / 8;
     }
     unsigned want = id ? id : V.font;
     if (want != bound) {  // a texture can only change outside glBegin/glEnd
@@ -2254,10 +2256,10 @@ static void text(int x, int y, const std::string &s, unsigned rgb, int width = 1
       glBegin(GL_QUADS);
       bound = want;
     }
-    glTexCoord2f(u0, v0); glVertex2f(x0, y);
-    glTexCoord2f(u1, v0); glVertex2f(x0 + g, y);
-    glTexCoord2f(u1, v1); glVertex2f(x0 + g, y + g);
-    glTexCoord2f(u0, v1); glVertex2f(x0, y + g);
+    glTexCoord2f(u0, v0); glVertex2f(x0, y0);
+    glTexCoord2f(u1, v0); glVertex2f(x0 + g, y0);
+    glTexCoord2f(u1, v1); glVertex2f(x0 + g, y1);
+    glTexCoord2f(u0, v1); glVertex2f(x0, y1);
   }
   if (bound != ~0u) glEnd();
   glDisable(GL_ALPHA_TEST);
@@ -2899,11 +2901,12 @@ static int run(int argc, char **argv) {
   if (gl_load(err, sizeof err)) { fprintf(stderr, "missing GL entry point: %s\n", err); return 2; }
   if (!selftest.empty()) printf("msaa: %d samples\n", plat_msaa());
   {
-    std::vector<unsigned char> atlas(128 * 64 * 4, 255);
-    for (int c = 0; c < 128; c++)
-      for (int py = 0; py < 8; py++)
-        for (int px = 0; px < 8; px++) atlas[((c / 16 * 8 + py) * 128 + c % 16 * 8 + px) * 4 + 3] = (font8x8_basic[c][py] >> px & 1) ? 255 : 0;
-    V.font = upload(atlas.data(), 128, 64);
+    std::vector<unsigned char> atlas(128 * 128 * 4, 255);  // 16 x 8 cells of 8 x 16 (13 rows used), indexed by code
+    for (int c = 32; c < 127; c++)
+      for (int py = 0; py < 13; py++)
+        for (int px = 0; px < 8; px++)
+          atlas[((c / 16 * 16 + py) * 128 + c % 16 * 8 + px) * 4 + 3] = (_vga_font_default_direct[c - 32][py] << px & 0x80) ? 255 : 0;
+    V.font = upload(atlas.data(), 128, 128);
   }
   int w, h;
   plat_size(&w, &h);
