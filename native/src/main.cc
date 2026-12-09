@@ -8,6 +8,7 @@
 // Tribes install keeps them. Zip entries are named "archive.zip|entry". A slot's texture is looked up beside the
 // model, then anywhere in the library.
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -255,6 +256,15 @@ static const Pal *find_palette(uint32_t id, const std::string &path) {
   auto it = shared_palettes().find(id);
   return it == shared_palettes().end() ? nullptr : &it->second;
 }
+// A map's textures take its mission's palette set instead (import_t1_map.bitmap_png): a PBMP's PiDX, else the set's
+// first palette in file order; an 8-bit bitmap's bfReserved2 in the set, else the shared ids. Set only on the thread
+// that loads a map, so the texture list's metadata threads keep the library rule.
+struct MisPal {
+  std::map<uint32_t, Pal> by_id;
+  uint32_t first = 0;  // the first record's id (a later record of that id holds its colours, as the dict keeps)
+  const Pal *find(uint32_t id) const { auto it = by_id.find(id); return it == by_id.end() ? nullptr : &it->second; }
+};
+static thread_local const MisPal *mission_pal = nullptr;
 // import_t1_map.bitmap_png for a DarkStar PBMP (8-bit, PiDX names the palette) and an 8-bit Windows bitmap (its
 // bfReserved2 names a game palette, else its own palette stands). keep_alpha: a PBMP flagged colour-keyed (1) has
 // index 0 clear, flagged translucent (4) takes the palette's alpha, as import_mission keeps for shapes; interiors
@@ -273,8 +283,14 @@ static unsigned char *decode_pbmp(const std::vector<uint8_t> &d, int *w, int *h,
   int32_t W = (int32_t)le32(hp + 4), H = (int32_t)le32(hp + 8), depth = (int32_t)le32(hp + 12);
   uint32_t flags = head->second.second >= 20 ? le32(hp + 16) : 0;
   if (pidx != chunks.end() && pidx->second.second != 4) return nullptr;
-  const Pal *pal = pidx != chunks.end() ? find_palette(le32(&d[pidx->second.first]), path) : nullptr;
-  if (!pal) pal = find_palette(1136, path);  // bitmap_png: an unknown or absent PiDX takes the first palette; here the shape one
+  const Pal *pal;
+  if (mission_pal) {
+    pal = pidx != chunks.end() ? mission_pal->find(le32(&d[pidx->second.first])) : nullptr;
+    if (!pal) pal = mission_pal->find(mission_pal->first);  // none in an install without palettes: no texture
+  } else {
+    pal = pidx != chunks.end() ? find_palette(le32(&d[pidx->second.first]), path) : nullptr;
+    if (!pal) pal = find_palette(1136, path);  // bitmap_png: an unknown or absent PiDX takes the first palette; here the shape one
+  }
   size_t stride = ((size_t)W + 3) & ~(size_t)3;
   if (depth != 8 || !pal || W <= 0 || H <= 0 || W > 16384 || H > 16384 || data->second.second < stride * H) return nullptr;
   unsigned char *out = (unsigned char *)malloc((size_t)W * H * 4);
@@ -297,7 +313,9 @@ static unsigned char *decode_bmp8(const std::vector<uint8_t> &d, int *w, int *h,
   int32_t W = (int32_t)le32(&d[18]), H = (int32_t)le32(&d[22]);
   uint16_t bpp = d[28] | d[29] << 8;
   if (bpp != 8 || le32(&d[30]) != 0 || W <= 0 || W > 16384 || H == 0 || abs(H) > 16384) return nullptr;
-  const Pal *pal = find_palette(d[8] | d[9] << 8, path);
+  uint32_t id = d[8] | d[9] << 8;
+  const Pal *pal = !mission_pal ? find_palette(id, path) : mission_pal->find(id);
+  if (mission_pal && !pal) { auto it = shared_palettes().find(id); pal = it == shared_palettes().end() ? nullptr : &it->second; }
   size_t stride = ((size_t)W + 3) & ~(size_t)3, rows = (size_t)abs(H);
   if (!pal || off + stride * rows > d.size()) return nullptr;  // no game palette: stb_image reads its own
   unsigned char *out = (unsigned char *)malloc((size_t)W * rows * 4);
@@ -406,11 +424,16 @@ static const Zip &zip_index(const std::string &path) {  // central directory onl
   return z;
 }
 
+static bool read_zip_at(const std::string &archive, int index, std::vector<uint8_t> &out);
 static bool read_zip_entry(const std::string &archive, const std::string &name, std::vector<uint8_t> &out) {
   const Zip &z = zip_index(archive);
   auto it = z.by_lower.find(lower(name));
-  if (it == z.by_lower.end()) return false;
-  const ZipEntry &e = z.entries[it->second];
+  return it != z.by_lower.end() && read_zip_at(archive, it->second, out);
+}
+static bool read_zip_at(const std::string &archive, int index, std::vector<uint8_t> &out) {  // entry `index` of zip_index
+  const Zip &z = zip_index(archive);
+  if (index < 0 || index >= (int)z.entries.size()) return false;
+  const ZipEntry &e = z.entries[index];
   if (e.method >= PVOL_STORED) {  // VBLK: an 8-byte header, then the member
     if (e.method != PVOL_STORED) return false;
     std::vector<uint8_t> in(8 + (size_t)e.csize);
@@ -1287,6 +1310,473 @@ static void load_slot_texture(int slot) {
   stbi_image_free(px);
 }
 
+// ---- Tribes 1 maps, step 1: a mission's objects in place, read straight from the install. Ports the parts of
+// tools/import_t1_map.py (import_mission) that find and place objects, and t1-maps/viewer.js's camera. ponytail: no
+// terrain, lightmaps, sun, sky, item spin, lights or power animations yet; objects draw unlit. ----
+struct MisNode {
+  std::string cls, name;
+  std::map<std::string, std::string> fields;  // lowercase key -> value; a later line of the key wins, as the dict
+  std::vector<MisNode> kids;
+  std::string get(const char *k, const char *fallback = "") const { auto it = fields.find(k); return it == fields.end() ? fallback : it->second; }
+};
+static bool word_char(char c) { return isalnum((unsigned char)c) || c == '_'; }
+static bool space_char(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v'; }
+// parse_mission: nested `instant Class "name" { key = "value"; };` objects up to the export end marker.
+static MisNode parse_mission(const std::string &all) {
+  std::string text = all.substr(0, all.find("//--- export object end ---//"));
+  MisNode root;
+  root.cls = "root";
+  std::vector<MisNode *> stack{&root};  // ancestors only: a new child never moves them
+  size_t ls = 0;
+  while (ls <= text.size()) {
+    size_t le = text.find_first_of("\r\n", ls);
+    if (le == std::string::npos) le = text.size();
+    size_t a = ls, b = le;
+    while (a < b && space_char(text[a])) a++;
+    while (b > a && space_char(text[b - 1])) b--;
+    std::string s = text.substr(a, b - a), cls, name;
+    ls = le + 1;
+    size_t i = 0;
+    auto lit = [&](const char *w) { size_t n = strlen(w); if (s.compare(i, n, w)) return false; i += n; return true; };
+    auto ws = [&] { size_t at = i; while (i < s.size() && space_char(s[i])) i++; return i > at; };
+    auto word = [&](std::string &out) { size_t at = i; while (i < s.size() && word_char(s[i])) i++; out = s.substr(at, i - at); return i > at; };
+    auto quoted = [&](std::string &out) {
+      if (i >= s.size() || s[i] != '"') return false;
+      size_t e = s.find('"', i + 1);
+      if (e == std::string::npos) return false;
+      out = s.substr(i + 1, e - i - 1);
+      i = e + 1;
+      return true;
+    };
+    bool empty = (i = 0, lit("instant") && ws() && word(cls) && ws() && quoted(name) && (ws(), true) && lit(";") && i == s.size());
+    bool opened = false;
+    if (!empty) {
+      name.clear();
+      i = 0;
+      if (lit("instant") && ws() && word(cls)) {
+        size_t at = i;
+        if (!(ws() && quoted(name))) { i = at; name.clear(); }
+        ws();
+        opened = lit("{") && i == s.size();
+      }
+    }
+    if (empty) { MisNode n; n.cls = lower(cls); n.name = name; stack.back()->kids.push_back(n); }
+    else if (opened) {
+      MisNode n;
+      n.cls = lower(cls);
+      n.name = name;
+      stack.back()->kids.push_back(n);
+      stack.push_back(&stack.back()->kids.back());
+    } else if (s == "};") {
+      if (stack.size() == 1) throw std::runtime_error("unbalanced mission file");
+      stack.pop_back();
+    } else {  // ([\w\[\]]+)\s*=\s*"(.*)";
+      i = 0;
+      while (i < s.size() && (word_char(s[i]) || s[i] == '[' || s[i] == ']')) i++;
+      std::string key = s.substr(0, i);
+      ws();
+      if (!key.empty() && lit("=")) {
+        ws();
+        if (i < s.size() && s[i] == '"' && s.size() >= i + 3 && s.compare(s.size() - 2, 2, "\";") == 0)
+          stack.back()->fields[lower(key)] = s.substr(i + 1, s.size() - 2 - (i + 1));
+      }
+    }
+  }
+  if (stack.size() != 1) throw std::runtime_error("unbalanced mission file");
+  return root;
+}
+struct MisItem { const MisNode *node; std::vector<std::string> groups; };  // walk(): the node, its ancestors' names
+static void mis_walk(const MisNode &n, std::vector<std::string> &groups, std::vector<MisItem> &out) {
+  out.push_back({&n, groups});
+  groups.push_back(lower(n.name));
+  for (auto &k : n.kids) mis_walk(k, groups, out);
+  groups.pop_back();
+}
+static bool mis_floats(const std::string &text, double *out, int count) {  // floats(): exactly `count` finite numbers
+  int n = 0;
+  for (size_t i = 0; i < text.size();) {
+    while (i < text.size() && space_char(text[i])) i++;
+    if (i >= text.size()) break;
+    size_t e = i;
+    while (e < text.size() && !space_char(text[e])) e++;
+    std::string tok = text.substr(i, e - i);
+    char *end;
+    double v = strtod(tok.c_str(), &end);
+    if (*end || !std::isfinite(v) || n == count) return false;
+    out[n++] = v;
+    i = e;
+  }
+  return n == count;
+}
+// placement(): three.js column-major matrix for a mission position and DarkStar Euler rotation; file (x, y, z-up)
+// maps to viewer (x, z, -y), the basis the models use. rotation_rows: row k is where the object's k axis points.
+static void mis_placement(const double p[3], const double r[3], double m[16]) {
+  double sx = sin(r[0]), sy = sin(r[1]), sz = sin(r[2]), cx = cos(r[0]), cy = cos(r[1]), cz = cos(r[2]);
+  double rows[3][3] = {{cy * cz - sy * sz * sx, cy * sz + sy * cz * sx, -cx * sy}, {-cx * sz, cx * cz, sx}, {sy * cz + cy * sz * sx, sy * sz - cy * cz * sx, cx * cy}};
+  auto viewer = [](const double *v, double *o, double s) { o[0] = s * v[0]; o[1] = s * v[2]; o[2] = s * -v[1]; };
+  viewer(rows[0], m, 1);
+  viewer(rows[2], m + 4, 1);
+  viewer(rows[1], m + 8, -1);
+  viewer(p, m + 12, 1);
+  m[3] = m[7] = m[11] = 0;
+  m[15] = 1;
+}
+static std::string path_stem(const std::string &s) {  // pathlib's Path(s).stem (Windows separators)
+  std::string n = base_of(s);
+  size_t i = n.rfind('.');
+  return i != std::string::npos && i > 0 && i + 1 < n.size() ? n.substr(0, i) : n;
+}
+static std::string norm_path(std::string p) {  // for comparing folders: forward slashes, lowercase, no trailing slash
+  for (char &c : p) c = c == '\\' ? '/' : (char)tolower((unsigned char)c);
+  while (p.size() > 1 && p.back() == '/') p.pop_back();
+  return p;
+}
+static std::string parent_of(const std::string &p) { std::string d = prefix_of(p); return d.empty() ? "" : d.substr(0, d.size() - 1); }
+
+// Install + mission_resources: loose files by case-insensitive name, the mission's mounted volumes (later win), then
+// every volume directly in the base folder (first wins), then loose files in the mission's folders.
+struct MapFiles {
+  std::string base;
+  std::vector<std::string> folders;
+  std::map<std::string, std::map<std::string, std::string>> listed;  // folder -> lowercase name -> path
+  std::map<std::string, std::pair<std::string, int>> mounted, all;   // lowercase member name -> volume, entry
+  std::vector<std::string> all_order;                                // `all` keys in the order first seen
+  const std::map<std::string, std::string> &files(const std::string &folder) {
+    auto it = listed.find(folder);
+    if (it != listed.end()) return it->second;
+    auto &m = listed[folder];
+    std::vector<std::string> found;
+    scan_dir(folder, 12, found);  // depth 12: this folder's files only
+    for (auto &p : found) m[lower(base_of(p))] = p;
+    return m;
+  }
+  std::string find(const std::string &name) {  // a newer install ships .zip where the mission says .vol
+    std::string n = lower(base_of(name)), suffix = n.rfind('.') == std::string::npos ? "" : n.substr(n.rfind('.')), other;
+    if (suffix == ".vol") other = n.substr(0, n.size() - 4) + ".zip";
+    if (suffix == ".zip") other = n.substr(0, n.size() - 4) + ".vol";
+    for (auto &f : folders) {
+      const auto &m = files(f);
+      for (const std::string &c : {n, other}) {
+        auto it = c.empty() ? m.end() : m.find(c);
+        if (it != m.end()) return it->second;
+      }
+    }
+    return "";
+  }
+  static std::vector<std::pair<std::string, int>> members(const std::string &volume) {  // open_volume: a later member wins
+    std::map<std::string, int> last;
+    std::vector<std::string> order;
+    const Zip &z = zip_index(volume);
+    for (size_t i = 0; i < z.entries.size(); i++) {
+      std::string k = lower(base_of(z.entries[i].name));
+      if (!last.count(k)) order.push_back(k);
+      last[k] = (int)i;
+    }
+    std::vector<std::pair<std::string, int>> out;
+    for (auto &k : order) out.push_back({k, last[k]});
+    return out;
+  }
+  void mount(const std::string &volume) { for (auto &[k, i] : members(volume)) mounted[k] = {volume, i}; }
+  void index_base() {  // Install.everything
+    std::vector<std::pair<std::string, std::string>> vols;
+    for (auto &[k, p] : files(base)) if (ends_with_ci(k, ".vol") || ends_with_ci(k, ".zip")) vols.push_back({k, p});
+    for (auto &[k, p] : vols)  // already by lowercase name, as sorted(folder.iterdir()) on Windows
+      if (zip_index(p).ok)
+        for (auto &[name, i] : members(p))
+          if (all.emplace(name, std::make_pair(p, i)).second) all_order.push_back(name);
+  }
+  bool read(const std::string &name, std::vector<uint8_t> &out) {
+    std::string n = lower(base_of(name));
+    auto it = mounted.find(n);
+    if (it != mounted.end()) return read_zip_at(it->second.first, it->second.second, out);
+    it = all.find(n);
+    if (it != all.end()) return read_zip_at(it->second.first, it->second.second, out);
+    std::string p = find(n);
+    return !p.empty() && read_plain(p, out);
+  }
+};
+// Install.datablocks' scan: `XxxData name { ... shapeFile = "file"; ... };` at a line start; a later one wins.
+// `lit` collects blocks with an ItemData light (lightType 1 or 2): a mod's such block, without a shape, replaces the
+// base entry whole in the importer's {**base, **mod}, so it hides the base shape.
+static void scan_datablocks(const std::string &text, std::map<std::string, std::string> &shapes, std::set<std::string> *lit = nullptr) {
+  size_t ls = 0;
+  while (ls < text.size()) {
+    size_t i = ls, next_line = text.find('\n', ls);
+    auto skip_line = [&] { ls = next_line == std::string::npos ? text.size() : next_line + 1; };
+    while (i < text.size() && (text[i] == ' ' || text[i] == '\t')) i++;
+    size_t w0 = i;
+    while (i < text.size() && word_char(text[i])) i++;
+    std::string kind = text.substr(w0, i - w0);
+    if (kind.size() <= 4 || kind.compare(kind.size() - 4, 4, "Data") || i >= text.size() || (text[i] != ' ' && text[i] != '\t')) { skip_line(); continue; }
+    while (i < text.size() && (text[i] == ' ' || text[i] == '\t')) i++;
+    size_t n0 = i;
+    while (i < text.size() && word_char(text[i])) i++;
+    std::string name = text.substr(n0, i - n0);
+    while (i < text.size() && space_char(text[i])) i++;
+    size_t close = i < text.size() && text[i] == '{' ? text.find("};", i + 1) : std::string::npos;
+    if (name.empty() || close == std::string::npos) { skip_line(); continue; }
+    std::string body = text.substr(i + 1, close - i - 1);
+    for (size_t at = body.find("shapeFile"); at != std::string::npos; at = body.find("shapeFile", at + 1)) {
+      size_t j = at + 9;
+      while (j < body.size() && space_char(body[j])) j++;
+      if (j >= body.size() || body[j] != '=') continue;
+      j++;
+      while (j < body.size() && space_char(body[j])) j++;
+      if (j >= body.size() || body[j] != '"') continue;
+      size_t q = body.find('"', j + 1);
+      if (q == std::string::npos || q == j + 1) continue;
+      shapes[lower(name)] = path_stem(body.substr(j + 1, q - j - 1));
+      break;
+    }
+    for (size_t at = lit ? body.find("lightType") : std::string::npos; at != std::string::npos; at = body.find("lightType", at + 1)) {
+      size_t j = at + 9;
+      while (j < body.size() && space_char(body[j])) j++;
+      if (j >= body.size() || body[j] != '=') continue;
+      j++;
+      while (j < body.size() && space_char(body[j])) j++;
+      size_t d = j;
+      while (j < body.size() && isdigit((unsigned char)body[j])) j++;
+      if (j == d) continue;
+      std::string kind = body.substr(d, j - d);
+      if (kind == "1" || kind == "2") lit->insert(lower(name));
+      break;
+    }
+    next_line = text.find('\n', close + 2);  // a match ends mid-line; the next can only start on a later line
+    skip_line();
+  }
+}
+
+struct MapTex { unsigned id = 0; int mode = 0; bool missing = false, blank = false; };  // mode: 0 opaque, 1 keyed, 2 blended
+struct MapPart {
+  std::string shape;  // lowercase stem
+  bool interior = false, ok = false;
+  dts::Model model;
+  std::vector<float> v, uv;
+  std::vector<uint32_t> idx;        // merged: one run per material, as the viewer draws
+  std::vector<dts::Group> runs;
+  std::vector<MapTex> tex;
+};
+struct MapObject { std::string name, cls, shape, datablock; bool interior = false; int entity = 0, part = -1; double m[16]; };
+struct MapScene {
+  bool on = false;
+  std::string path, name;
+  MapFiles files;
+  MisPal pal;
+  std::vector<std::string> volumes, warnings;
+  std::vector<MapObject> objects;
+  std::vector<std::array<double, 16>> views;
+  bool view_fallback = false;  // no observer drop points: a view above the objects (the importer uses the terrain top)
+  std::vector<MapPart> parts;
+  size_t triangles = 0;
+  double ground = 0, lo[2] = {0, 0}, hi[2] = {0, 0};  // the lowest object (viewer y) and the objects' x/z bounds
+  int view = 0;
+  double speed = 40, fov = 90;  // the map page's start speed and field of view
+} M;
+
+// import_mission's texture(): NAME.png, else NAME.bmp, from the mission's files, in the mission's palette.
+static unsigned char *map_texture(MapScene &s, const std::string &name, bool alpha, int *w, int *h) {
+  const MisPal *was = mission_pal;
+  mission_pal = &s.pal;
+  unsigned char *px = nullptr;
+  for (const char *ext : {".png", ".bmp"}) {
+    std::vector<uint8_t> b;
+    if (s.files.read(path_stem(name) + ext, b) && (px = decode_image(b, w, h, "", alpha))) break;
+  }
+  mission_pal = was;
+  return px;
+}
+// The mission's objects, views and parts' geometry (no GL). Throws when the mission itself cannot be read.
+static void load_mission(MapScene &s, const std::string &path, const std::string &base_dir) {
+  std::vector<uint8_t> bytes;
+  if (!read_plain(path, bytes)) throw std::runtime_error("cannot read " + path);
+  MisNode root = parse_mission(std::string(bytes.begin(), bytes.end()));
+  std::vector<MisItem> items;
+  std::vector<std::string> groups;
+  mis_walk(root, groups, items);
+  s = MapScene();
+  s.path = path;
+  s.name = stem_of(path);
+  // Install: a folder holding base/ means base/. Without one given, the nearest folder above the mission that holds
+  // base/ (stock missions in base/missions, a mod's in Mod/missions), else missions/.. .
+  struct stat st;
+  auto has_base = [&](const std::string &d) { return !d.empty() && stat((d + "/base").c_str(), &st) == 0 && S_ISDIR(st.st_mode); };
+  std::string base = base_dir;
+  for (std::string d = parent_of(path); base.empty() && !d.empty() && d != parent_of(d); d = parent_of(d))
+    if (has_base(d)) base = d;
+  if (base.empty()) base = parent_of(parent_of(path));
+  if (has_base(base)) base += "/base";
+  std::string mdir = parent_of(path);
+  s.files.base = base;
+  s.files.folders = {mdir, parent_of(mdir), base + "/missions", base};
+  s.files.index_base();
+  auto first = [&](const char *cls) -> const MisNode * { for (auto &it : items) if (it.node->cls == cls) return it.node; return nullptr; };
+  for (auto &it : items)
+    if (it.node->cls == "simvolume" && !it.node->get("filename").empty()) {
+      std::string v = s.files.find(it.node->get("filename"));
+      if (v.empty()) { s.warnings.push_back("Volume not found: " + it.node->get("filename")); continue; }
+      s.files.mount(v);
+      s.volumes.push_back(base_of(v));
+    }
+  if (const MisNode *p = first("simpalette")) {  // read_palettes; an install with PNG textures ships none
+    std::vector<uint8_t> b;
+    if (!p->get("filename").empty() && s.files.read(p->get("filename"), b) && read_pl98(b, s.pal.by_id) && b.size() >= 52 + 1028)
+      s.pal.first = le32(&b[52 + 1024]);
+    else s.pal.by_id.clear();
+  }
+  const MisNode *terrain = first("simterrain");
+  std::string ted = terrain ? terrain->get("tedfilename") : "";
+  if (ted.empty()) s.warnings.push_back("Mission has no terrain");
+  else if (!s.files.mounted.count(lower(base_of(ted)))) {  // missions mount their terrain volume by convention
+    std::string v = s.files.find(path_stem(ted) + ".ted");
+    if (!v.empty()) { s.files.mount(v); s.volumes.push_back(base_of(v)); }
+  }
+  // Datablock -> shape: every script in the base volumes, then loose under base, then a mod's beside its missions.
+  std::map<std::string, std::string> shapes, mod_shapes;
+  for (auto &n : s.files.all_order)
+    if (ends_with_ci(n, ".cs")) {
+      std::vector<uint8_t> b;
+      auto &e = s.files.all[n];
+      if (read_zip_at(e.first, e.second, b)) scan_datablocks(std::string(b.begin(), b.end()), shapes);
+    }
+  std::vector<std::string> loose, scripts;
+  scan_dir(base, 0, loose);
+  for (auto &f : loose) if (ends_with_ci(f, ".cs")) scripts.push_back(f);
+  auto parts_of = [](const std::string &p) {  // pathlib sorts by lowercase components
+    std::vector<std::string> v;
+    std::string n = norm_path(p);
+    for (size_t a = 0, b; a <= n.size(); a = b + 1) { b = n.find('/', a); if (b == std::string::npos) b = n.size(); v.push_back(n.substr(a, b - a)); }
+    return v;
+  };
+  std::sort(scripts.begin(), scripts.end(), [&](const std::string &a, const std::string &b) { return parts_of(a) < parts_of(b); });
+  for (auto &f : scripts) { std::vector<uint8_t> b; if (read_plain(f, b)) scan_datablocks(std::string(b.begin(), b.end()), shapes); }
+  std::string nb = norm_path(base), nm = norm_path(mdir);
+  if (nm != nb && nm.compare(0, nb.size() + 1, nb + "/") != 0) {
+    std::vector<std::string> mod;
+    if (lower(base_of(mdir)) == "missions") {
+      std::vector<std::string> all;
+      scan_dir(parent_of(mdir) + "/scripts", 12, all);  // depth 12: this folder only
+      for (auto &f : all) if (ends_with_ci(f, ".cs")) mod.push_back(f);
+      std::sort(mod.begin(), mod.end(), [&](const std::string &a, const std::string &b) { return parts_of(a) < parts_of(b); });
+    }
+    std::vector<std::string> here;
+    for (auto &[k, p] : s.files.files(mdir)) if (ends_with_ci(k, ".cs")) here.push_back(p);
+    std::sort(here.begin(), here.end(), [&](const std::string &a, const std::string &b) { return parts_of(a) < parts_of(b); });
+    mod.insert(mod.end(), here.begin(), here.end());
+    std::set<std::string> mod_lit;
+    for (auto &f : mod) { std::vector<uint8_t> b; if (read_plain(f, b)) scan_datablocks(std::string(b.begin(), b.end()), mod_shapes, &mod_lit); }
+    for (auto &k : mod_lit) if (!mod_shapes.count(k)) shapes.erase(k);
+    for (auto &[k, v] : mod_shapes) shapes[k] = v;
+  }
+  // Objects and views, as import_mission's loop (RPG zones and town bots: not yet).
+  for (size_t entity = 0; entity < items.size(); entity++) {
+    const MisNode &n = *items[entity].node;
+    if (!n.fields.count("position") || n.cls == "simterrain") continue;
+    double p[3], r[3] = {0, 0, 0}, m[16];
+    if (!mis_floats(n.get("position"), p, 3) || !mis_floats(n.get("rotation", "0 0 0"), r, 3)) {
+      s.warnings.push_back("Skipped " + n.cls + " " + n.name + ": bad position or rotation");  // the importer stops here
+      continue;
+    }
+    mis_placement(p, r, m);
+    if (n.cls == "simlight") continue;
+    if (n.cls == "marker") {
+      const auto &g = items[entity].groups;
+      if (std::find(g.begin(), g.end(), "observerdroppoints") != g.end()) { std::array<double, 16> a; std::copy(m, m + 16, a.begin()); s.views.push_back(a); }
+      continue;
+    }
+    if (n.cls == "droppoint") {  // Starsiege vehicle drop points: about a HERC's cockpit height
+      double up[3] = {p[0], p[1], p[2] + 8};
+      mis_placement(up, r, m);
+      std::array<double, 16> a;
+      std::copy(m, m + 16, a.begin());
+      s.views.push_back(a);
+      continue;
+    }
+    MapObject o;
+    if (n.cls == "interiorshape") {  // re.sub(r'(\.\d+)?\.dis$', '', filename, flags=re.I)
+      std::string f = n.get("filename");
+      if (ends_with_ci(f, ".dis")) {
+        f.resize(f.size() - 4);
+        size_t dot = f.rfind('.');
+        if (dot != std::string::npos && dot + 1 < f.size() && f.find_first_not_of("0123456789", dot + 1) == std::string::npos) f.resize(dot);
+      }
+      o.shape = f;
+      o.interior = true;
+    } else {
+      auto it = shapes.find(lower(n.get("datablock")));
+      o.shape = it != shapes.end() && !it->second.empty() ? it->second : path_stem(n.get("shapefile"));
+    }
+    if (o.shape.empty()) continue;
+    o.name = !n.get("name").empty() ? n.get("name") : !n.name.empty() ? n.name : o.shape;
+    o.cls = n.cls;
+    o.datablock = n.get("datablock");
+    o.entity = (int)entity;
+    std::copy(m, m + 16, o.m);
+    s.objects.push_back(o);
+  }
+  // Each distinct shape once: a DIS with its DML/DIG from the mission's files, or a DTS (export_model's pose).
+  std::map<std::string, int> part_of;
+  std::set<std::string> missing;
+  for (auto &o : s.objects) {
+    busy("Loading " + s.name + " shapes", &o - s.objects.data(), s.objects.size());
+    std::string key = std::string(o.interior ? "i:" : "s:") + lower(o.shape);
+    auto it = part_of.find(key);
+    if (it == part_of.end()) {
+      MapPart part;
+      part.shape = lower(o.shape);
+      part.interior = o.interior;
+      std::vector<uint8_t> b;
+      try {
+        if (!s.files.read(o.shape + (o.interior ? ".dis" : ".dts"), b)) throw std::runtime_error("not found");
+        if (o.interior) {
+          auto read_named = [&](const std::string &name, std::vector<uint8_t> &out) { return s.files.read(name, out); };
+          auto texture_size = [&](const std::string &png, int *w, int *h) {
+            unsigned char *px = map_texture(s, png, false, w, h);
+            free(px);
+            return px != nullptr;
+          };
+          part.model = dts::interior(b, read_named, texture_size);
+        } else part.model = dts::preview(dts::parse(b));
+        part.ok = !part.model.vertices.empty();
+      } catch (const std::exception &) {}
+      if (!part.ok) missing.insert(std::string(o.interior ? "interior " : "shape ") + part.shape);
+      it = part_of.emplace(key, (int)s.parts.size()).first;
+      s.parts.push_back(std::move(part));
+    }
+    o.part = s.parts[it->second].ok ? it->second : -1;
+    if (o.part >= 0) s.triangles += s.parts[o.part].model.indices.size() / 3;
+  }
+  for (auto &m : missing) s.warnings.push_back("No model for " + m);
+  if (!s.objects.empty()) {
+    s.ground = INFINITY;
+    s.lo[0] = s.lo[1] = INFINITY;
+    s.hi[0] = s.hi[1] = -INFINITY;
+    for (auto &o : s.objects) {
+      s.ground = std::min(s.ground, o.m[13]);
+      s.lo[0] = std::min(s.lo[0], o.m[12]); s.hi[0] = std::max(s.hi[0], o.m[12]);
+      s.lo[1] = std::min(s.lo[1], o.m[14]); s.hi[1] = std::max(s.hi[1], o.m[14]);
+    }
+  }
+  if (s.views.empty()) {  // training and some custom missions: look down on the placed objects
+    s.view_fallback = true;
+    double x = 0, y = 0, top = 0;
+    if (const MisNode *c = first("missioncenterpos")) {
+      x = atof(c->get("x", "0").c_str()) + atof(c->get("w", "0").c_str()) / 2;
+      y = atof(c->get("y", "0").c_str()) + atof(c->get("h", "0").c_str()) / 2;
+    }
+    if (!s.objects.empty()) {
+      x = y = 0;
+      top = -INFINITY;
+      for (auto &o : s.objects) { x += o.m[12]; y -= o.m[14]; top = std::max(top, o.m[13]); }
+      x /= s.objects.size(); y /= s.objects.size();
+    }
+    double p[3] = {x, y - 150, top + 60}, r[3] = {-.5, 0, 0}, m[16];  // ponytail: the importer's top is the terrain's highest point
+    mis_placement(p, r, m);
+    std::array<double, 16> a;
+    std::copy(m, m + 16, a.begin());
+    s.views.push_back(a);
+  }
+}
+
 static void frame_model() {  // skinner.js frameModel: the chosen view's direction, aimed at the model's position
   double fov = V.o.fov * M_PI / 180, aspect = (double)V.view.w / std::max(V.view.h, 1);
   double half = std::min(fov / 2, atan(tan(fov / 2) * aspect));
@@ -1454,7 +1944,11 @@ static void undo(bool redo) {
   V.status = std::string(redo ? "Redid " : "Undid ") + st.label + ".";
 }
 
-static void select_model(const std::string &path, const std::string &texdir = "") {
+static bool open_map(const std::string &path);
+static void free_map();
+static void select_model(const std::string &path, const std::string &texdir = "") {  // a .mis opens as a map
+  if (ends_with_ci(path, ".mis")) { open_map(path); return; }
+  if (M.on) free_map();
   Snap before = snap();
   if (open_model(path, texdir)) record("Select model", before);
 }
@@ -1994,7 +2488,7 @@ static void camera_axes(double right[3], double up[3], double fwd[3]) {
 // so leaving the walk orbits around the point the camera looks at, orbitDistance ahead ----
 static void commit_field(int id, const std::string &s);
 static void start_walk() {
-  if (!V.loaded || V.walking) return;
+  if (!V.loaded || V.walking || M.on) return;  // a map flies with the keys and drags to look, uncaptured, as its page
   if (V.focus >= F_FOV) commit_field(V.focus, V.edit);
   V.focus = 0;
   walk_start = snap();
@@ -2085,6 +2579,199 @@ static unsigned lit_program(int *u_light) {
   return p;
 }
 
+// ---- maps: GL side. Each part's vertices as loaded (not centred), one index run per material, its textures. ----
+static void free_map() {
+  for (auto &p : M.parts) for (auto &t : p.tex) if (t.id) glDeleteTextures(1, &t.id);
+  M = MapScene();
+}
+static void upload_map(MapScene &s) {
+  for (auto &p : s.parts) {
+    busy("Loading " + s.name + " textures", &p - s.parts.data(), s.parts.size());
+    if (!p.ok) continue;
+    const dts::Model &m = p.model;
+    p.v.assign(m.vertices.begin(), m.vertices.end());
+    p.uv.assign(m.uvs.begin(), m.uvs.end());
+    std::vector<std::vector<uint32_t>> by(m.material_textures.size());  // viewer.js loadModel: merge to one draw per material
+    for (auto &g : m.groups)
+      if (g.material >= 0 && g.material < (int)by.size()) by[g.material].insert(by[g.material].end(), m.indices.begin() + g.start, m.indices.begin() + g.start + g.count);
+    for (size_t k = 0; k < by.size(); k++) {
+      if (by[k].empty()) continue;
+      p.runs.push_back({(int)p.idx.size(), (int)by[k].size(), (int)k});
+      p.idx.insert(p.idx.end(), by[k].begin(), by[k].end());
+    }
+    p.tex.assign(m.material_textures.size(), MapTex());
+    for (size_t k = 0; k < p.tex.size(); k++) {
+      const std::string &name = m.material_textures[k];
+      MapTex &t = p.tex[k];
+      if (name.empty() || name[0] == '[') { t.blank = true; continue; }
+      int w, h;
+      unsigned char *px = map_texture(s, name, !p.interior, &w, &h);  // shapes keep their colour key; buildings stay as baked
+      if (!px) { t.missing = true; continue; }
+      bool alpha = false;
+      for (int i = 0; i < w * h && !alpha; i++) alpha = px[i * 4 + 3] < 255;
+      t.id = upload(px, w, h);
+      free(px);
+      // viewer.js: a shape's TS flags draw transparent (0x1000) colour-keyed with depth and translucent (0x2000)
+      // blended without; a model without flags (the interiors) is blended when its texture has alpha.
+      uint32_t flags = k < m.material_flags.size() ? m.material_flags[k] : 0;
+      t.mode = !m.material_flags.empty() ? (flags & 0x2000 ? 2 : flags & 0x1000 ? 1 : 0) : alpha ? 2 : 0;
+    }
+  }
+}
+static void map_view(int i) {  // viewer.js showViewpoint: the camera at the view, its yaw and pitch (Euler YXZ), no roll
+  if (M.views.empty()) return;
+  M.view = (i % (int)M.views.size() + (int)M.views.size()) % (int)M.views.size();
+  const auto &m = M.views[M.view];
+  double pitch = asin(std::max(-1.0, std::min(1.0, -m[9]))), yaw = atan2(m[8], m[10]);
+  V.theta = yaw;
+  V.phi = M_PI / 2 + std::max(-M_PI / 2 + .001, std::min(M_PI / 2 - .001, pitch));
+  V.dist = 1;  // the orbit target sits just ahead of the eye: dragging turns the view in place
+  V.target[0] = m[12] - V.dist * sin(V.phi) * sin(V.theta);
+  V.target[1] = m[13] - V.dist * cos(V.phi);
+  V.target[2] = m[14] - V.dist * sin(V.phi) * cos(V.theta);
+}
+static void map_look(int dx, int dy) {  // viewer.js: 0.0025 rad per pixel, pitch held inside +-1.55
+  double e[3];
+  eye(e);
+  double pitch = std::max(-1.55, std::min(1.55, V.phi - M_PI / 2 - dy * .0025));
+  V.theta -= dx * .0025;
+  V.phi = M_PI / 2 + pitch;
+  V.target[0] = e[0] - V.dist * sin(V.phi) * sin(V.theta);
+  V.target[1] = e[1] - V.dist * cos(V.phi);
+  V.target[2] = e[2] - V.dist * sin(V.phi) * cos(V.theta);
+}
+static bool map_moving() { for (int k : {(int)'W', (int)'A', (int)'S', (int)'D', (int)' ', (int)KEY_SHIFT}) if (V.keys.count(k)) return true; return false; }
+static void map_move(double dt) {  // viewer.js: W/S along the view, A/D across it, Space up, Shift down, at `speed` per second
+  double r[3], u[3], f[3], mv[3];
+  camera_axes(r, u, f);
+  auto held = [](int k) { return V.keys.count(k) ? 1.0 : 0.0; };
+  for (int k = 0; k < 3; k++) mv[k] = f[k] * (held('W') - held('S')) + r[k] * (held('D') - held('A'));
+  mv[1] += held(' ') - held(KEY_SHIFT);
+  double len = sqrt(mv[0] * mv[0] + mv[1] * mv[1] + mv[2] * mv[2]);
+  if (len) for (int k = 0; k < 3; k++) V.target[k] += mv[k] / len * M.speed * dt;
+}
+static void stop_walk();
+static bool open_map(const std::string &path) {
+  stop_walk();
+  free_map();
+  busy_start();
+  double t0 = plat_time();
+  try {
+    load_mission(M, path, "");  // the install is the mission's own (missions/..), never the model library
+  } catch (const std::exception &e) {
+    busy_end();
+    free_map();
+    V.status = "Could not open " + base_of(path) + ": " + e.what();
+    return false;
+  }
+  upload_map(M);
+  busy_end();
+  M.on = true;
+  V.focus = 0;
+  map_view(0);
+  int shown = 0;
+  for (auto &o : M.objects) shown += o.part >= 0;
+  char took[32];
+  snprintf(took, sizeof took, " (opened in %.1f s)", plat_time() - t0);
+  V.status = M.name + ": " + std::to_string(shown) + " of " + std::to_string(M.objects.size()) + " objects drawn" + took + ".";
+  plat_title(("DTS Skinner - " + base_of(path)).c_str());
+  return true;
+}
+static void close_map() {
+  stop_walk();
+  free_map();
+  if (V.loaded) { frame_model(); plat_title(("DTS Skinner - " + base_of(V.doc.path)).c_str()); }
+  else plat_title("DTS Skinner");
+  V.status = "Map closed.";
+}
+static void draw_map(int h) {
+  const Rect &r = V.view;
+  // viewer.js: settings.fov (90) is horizontal; near .2, far 9000 (the haze distance once fog is drawn)
+  double aspect = (double)r.w / h, sx = 1 / tan(M.fov * M_PI / 360), n = .2, fa = 9000;
+  float proj[16] = {(float)sx, 0, 0, 0, 0, (float)(sx * aspect), 0, 0, 0, 0, (float)((fa + n) / (n - fa)), -1, 0, 0, (float)(2 * fa * n / (n - fa)), 0};
+  glMatrixMode(GL_PROJECTION);
+  glLoadMatrixf(proj);
+  double e[3], rt[3], u[3], fw[3];
+  eye(e);
+  camera_axes(rt, u, fw);
+  double vd[16] = {rt[0], u[0], -fw[0], 0, rt[1], u[1], -fw[1], 0, rt[2], u[2], -fw[2], 0,
+                   -(rt[0] * e[0] + rt[1] * e[1] + rt[2] * e[2]), -(u[0] * e[0] + u[1] * e[1] + u[2] * e[2]),
+                   fw[0] * e[0] + fw[1] * e[1] + fw[2] * e[2], 1};
+  auto load = [&](const double *md) {  // view x model on the CPU (GL 1.1 here has no MultMatrix)
+    float mv[16];
+    for (int c = 0; c < 4; c++)
+      for (int row = 0; row < 4; row++) mv[c * 4 + row] = (float)(vd[row] * md[c * 4] + vd[4 + row] * md[c * 4 + 1] + vd[8 + row] * md[c * 4 + 2] + vd[12 + row] * md[c * 4 + 3]);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadMatrixf(mv);
+  };
+  glEnable(GL_DEPTH_TEST);
+  glDepthFunc(GL_LEQUAL);
+  glDisable(GL_CULL_FACE);  // DoubleSide
+  // A grid at the lowest object, over the objects' extent: the ground until the terrain is read.
+  if (!M.objects.empty()) {
+    double id[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    load(id);
+    double step = 64, x0 = floor((M.lo[0] - 512) / step) * step, x1 = ceil((M.hi[0] + 512) / step) * step;
+    double z0 = floor((M.lo[1] - 512) / step) * step, z1 = ceil((M.hi[1] + 512) / step) * step;
+    glColor4ub(0x2a, 0x4a, 0x3a, 255);
+    glBegin(GL_LINES);
+    for (double x = x0; x <= x1; x += step) { glVertex3f((float)x, (float)M.ground, (float)z0); glVertex3f((float)x, (float)M.ground, (float)z1); }
+    for (double z = z0; z <= z1; z += step) { glVertex3f((float)x0, (float)M.ground, (float)z); glVertex3f((float)x1, (float)M.ground, (float)z); }
+    glEnd();
+  }
+  glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+  glEnableClientState(GL_VERTEX_ARRAY);
+  glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+  for (int pass = 0; pass < 2; pass++) {  // opaque and colour-keyed, then blended without depth writes
+    if (pass) {
+      glEnable(GL_BLEND);
+      glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+      glDepthMask(0);
+    }
+    for (auto &o : M.objects) {
+      if (o.part < 0) {
+        if (pass) continue;
+        load(o.m);  // viewer.js: a 4 x 4 x 4 magenta box standing on the object's origin
+        glDisable(GL_TEXTURE_2D);
+        glDisableClientState(GL_VERTEX_ARRAY);
+        glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+        glColor4ub(0xcc, 0, 0xcc, 255);
+        static const float c[8][3] = {{-2, 0, -2}, {2, 0, -2}, {2, 4, -2}, {-2, 4, -2}, {-2, 0, 2}, {2, 0, 2}, {2, 4, 2}, {-2, 4, 2}};
+        static const int q[6][4] = {{0, 1, 2, 3}, {4, 5, 6, 7}, {0, 1, 5, 4}, {3, 2, 6, 7}, {0, 3, 7, 4}, {1, 2, 6, 5}};
+        glBegin(GL_QUADS);
+        for (auto &face : q) for (int k : face) glVertex3f(c[k][0], c[k][1], c[k][2]);
+        glEnd();
+        glEnableClientState(GL_VERTEX_ARRAY);
+        glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+        continue;
+      }
+      MapPart &p = M.parts[o.part];
+      bool any = false;
+      for (auto &run : p.runs) any = any || (p.tex[run.material].mode == 2) == (pass == 1);
+      if (!any) continue;
+      load(o.m);
+      glVertexPointer(3, GL_FLOAT, 0, p.v.data());
+      glTexCoordPointer(2, GL_FLOAT, 0, p.uv.data());
+      for (auto &run : p.runs) {
+        const MapTex &t = p.tex[run.material];
+        if ((t.mode == 2) != (pass == 1)) continue;
+        if (t.id) { glEnable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D, t.id); glColor4f(1, 1, 1, 1); }
+        else { glDisable(GL_TEXTURE_2D); if (t.missing) glColor4ub(0xcc, 0, 0xcc, 255); else glColor4ub(0x99, 0x99, 0x99, 255); }
+        if (t.mode == 1) { glEnable(GL_ALPHA_TEST); glAlphaFunc(GL_GREATER, .5f); }
+        else if (t.mode == 2) { glEnable(GL_ALPHA_TEST); glAlphaFunc(GL_GREATER, 0); }
+        glDrawElements(GL_TRIANGLES, run.count, GL_UNSIGNED_INT, p.idx.data() + run.start);
+        glDisable(GL_ALPHA_TEST);
+      }
+    }
+  }
+  glDisable(GL_BLEND);
+  glDepthMask(1);
+  glDisable(GL_TEXTURE_2D);
+  glDisable(GL_DEPTH_TEST);
+  glDisableClientState(GL_VERTEX_ARRAY);
+  glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+}
+
 static void draw_scene(int h) {
   const Rect &r = V.view;
   glViewport(r.x, 0, r.w, h);
@@ -2093,6 +2780,7 @@ static void draw_scene(int h) {
   glClearColor((V.o.bg >> 16) / 255.f, (V.o.bg >> 8 & 255) / 255.f, (V.o.bg & 255) / 255.f, 1);  // default #182229
   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
   glDisable(GL_SCISSOR_TEST);
+  if (M.on) { draw_map(h); return; }
   if (!V.loaded) return;
   double f = 1 / tan(V.o.fov * M_PI / 360), aspect = (double)r.w / h, n = V.near_, fa = V.far_;
   float proj[16] = {(float)(f / aspect), 0, 0, 0, 0, (float)f, 0, 0, 0, 0, (float)((fa + n) / (n - fa)), -1, 0, 0, (float)(2 * fa * n / (n - fa)), 0};
@@ -2376,7 +3064,8 @@ static void row_text(int x, int y, int w, const std::string &s, unsigned color, 
 
 static void open_dialog() {
   char path[1024] = "";
-  if (plat_open_file(path, sizeof path, "Open Tribes 1 DTS", "Tribes 1 shapes and interiors (*.dts;*.dis)\0*.dts;*.dis\0All files\0*.*\0\0")) select_model(path);
+  if (plat_open_file(path, sizeof path, "Open a Tribes 1 model or mission",
+                     "Tribes 1 shapes, interiors and missions (*.dts;*.dis;*.mis)\0*.dts;*.dis;*.mis\0All files\0*.*\0\0")) select_model(path);
 }
 static void replace_dialog() {
   char path[1024] = "";
@@ -2442,7 +3131,7 @@ static void draw_left(int h) {  // library: folder, search, family, models, prev
   textbox(F_FAMILY, x, y, w, V.family_name, "Family name (new or existing)");
   y += 32;
   bool in_library = false;
-  for (auto &m : L.models) in_library = in_library || (V.loaded && m.path == V.doc.path);
+  for (auto &m : L.models) in_library = in_library || (V.loaded && !M.on && m.path == V.doc.path);
   V.r_move_sel = {x, y, half, 28};
   if (button(x, y, half, 28, "Move open model", in_library,
              "Put the open model in the family named above. With the name empty, it goes back to its imported family.")) {
@@ -2666,18 +3355,51 @@ static void draw_info_panel(int x, int y, int w, int h) {
   draw_status(x, y, w, h);
 }
 
+// A map open: what it holds, its views, the speed, and what could not be drawn. Model-only controls are hidden.
+static void draw_map_panel(int x, int y, int w, int h) {
+  int half = (w - 6) / 2, shown = 0;
+  for (auto &o : M.objects) shown += o.part >= 0;
+  text(x, y, M.name, 0x8fd3ff, w);
+  y += 20;
+  text(x, y, std::to_string(shown) + " of " + std::to_string(M.objects.size()) + " objects drawn", 0x9fb0bb, w);
+  y += 18;
+  text(x, y, std::to_string(M.parts.size()) + " shapes, " + std::to_string(M.triangles) + " triangles", 0x9fb0bb, w);
+  y += 24;
+  std::string where = "View " + std::to_string(M.view + 1) + " of " + std::to_string(M.views.size()) + (M.view_fallback ? " (above the objects)" : "");
+  text(x, y, where, 0xe8eef2, w);
+  y += 20;
+  if (button(x, y, half, 28, "< View", M.views.size() > 1, "The previous observer view (keys 1-9 pick one).")) map_view(M.view - 1);
+  if (button(x + half + 6, y, half, 28, "View >", M.views.size() > 1, "The next observer view (keys 1-9 pick one).")) map_view(M.view + 1);
+  y += 34;
+  char sp[64];
+  snprintf(sp, sizeof sp, "Speed %.4g (wheel over the view)", M.speed);
+  text(x, y, sp, 0x9fb0bb, w);
+  y += 22;
+  if (button(x, y, w, 28, "Close map", true, "Leave the map; the model open before comes back.")) { close_map(); return; }
+  y += 36;
+  y = text_wrapped(x, y, w, "Drag in the view to look. W/S/A/D move, Space up, Shift down. Not drawn yet: terrain, lighting, sky.", 0x7d8a92, h - 40) + 8;
+  if (!M.warnings.empty()) {
+    text(x, y, std::to_string(M.warnings.size()) + " warning" + (M.warnings.size() == 1 ? "" : "s"), 0xefb987, w);
+    y += 20;
+    for (auto &wn : M.warnings) y = text_wrapped(x, y, w, wn, 0xd8e2e8, h - 40);
+    y += 8;
+  }
+  draw_status(x, y, w, h);
+}
+
 static void draw_right(int w_total, int h) {  // model: export, history, slots; textures: search, grid, apply
   int x0 = w_total - RP;
   rect(x0, 0, RP, h, 0x10171c);
   int x = x0 + 10, w = RP - 20, half = (w - 6) / 2, third = (w - 12) / 3, quarter = (w - 18) / 4, y = 10;
-  if (button(x, y, third, 30, "Open", true, "Open a .dts or .dis file.")) open_dialog();
-  if (button(x + third + 6, y, third, 30, "GLB", V.loaded, "Export the model, with its textures, as glTF binary (.glb).")) export_dialog();
+  if (button(x, y, third, 30, "Open", true, "Open a .dts or .dis model, or a .mis mission as a map.")) open_dialog();
+  if (button(x + third + 6, y, third, 30, "GLB", V.loaded && !M.on, "Export the model, with its textures, as glTF binary (.glb).")) export_dialog();
   V.r_obj = {x + 2 * (third + 6), y, third, 30};
-  if (button(x + 2 * (third + 6), y, third, 30, "OBJ", V.loaded, "Export the model as OBJ + MTL + textures, in a ZIP.")) obj_dialog();
+  if (button(x + 2 * (third + 6), y, third, 30, "OBJ", V.loaded && !M.on, "Export the model as OBJ + MTL + textures, in a ZIP.")) obj_dialog();
   y += 34;
-  if (button(x, y, half, 30, "Undo", !history.empty())) undo(false);
-  if (button(x + half + 6, y, half, 30, "Redo", !future.empty())) undo(true);
+  if (button(x, y, half, 30, "Undo", !history.empty() && !M.on)) undo(false);
+  if (button(x + half + 6, y, half, 30, "Redo", !future.empty() && !M.on)) undo(true);
   y += 36;
+  if (M.on) { draw_map_panel(x, y, w, h); return; }
   const char *tabs[4] = {"Textures", "Find", "View", "Info"};
   const char *tips[4] = {"The open model's texture slots, and the library's textures to put in them.",
                          "Find textures by size or hue, and tag them.", "Lighting, camera, walk/fly, background, model rotation and position.",
@@ -2812,9 +3534,10 @@ static void draw_ui(int w, int h) {
   char speed[32];
   snprintf(speed, sizeof speed, "%.2f", V.o.speed);
   std::string hint = V.walking ? std::string(V.o.fly ? "Fly" : "Walk") + " - WASD: move - E/Q: up/down - Shift/Alt: speed - Wheel: speed (" + speed + ") - Esc: exit"
+                     : M.on    ? "Drag: look - WASD: move - Space/Shift: up/down - Wheel: speed - 1-9: views"
                                : "Drag: orbit - Wheel: zoom - Right-drag: pan - Shift + `: walk/fly";
   if (V.full) hint += " - F11/Esc: leave fullscreen";
-  if (V.loaded || V.full) {
+  if (V.loaded || V.full || M.on) {
     int hw = std::min((int)hint.size() * 8 + 12, V.view.w);
     rect(V.view.x, h - 20, hw, 20, 0x0c1216);
     text(V.view.x + 6, h - 14, hint, 0xb8c6cf, hw - 6, false, 8);
@@ -2896,7 +3619,7 @@ static void apply_view_settings() {
 }
 
 static int run(int argc, char **argv) {
-  std::string model, texdir, export_out, selftest, library, list_dir, settings_file;
+  std::string model, texdir, export_out, selftest, library, list_dir, settings_file, map_dump;
   bool settings_given = false, list_meta = false;
   std::string obj_out;
   int view_w = 704, view_h = 700;
@@ -2910,6 +3633,7 @@ static int run(int argc, char **argv) {
     else if (a == "--textures" && i + 1 < argc) texdir = argv[++i];
     else if (a == "--library" && i + 1 < argc) library = argv[++i];
     else if (a == "--list" && i + 1 < argc) list_dir = argv[++i];
+    else if (a == "--map-dump" && i + 1 < argc) map_dump = argv[++i];
     else if (a == "--meta") list_meta = true;  // --list: each texture's size and hue too
     else if (a == "--export-obj" && i + 1 < argc) obj_out = argv[++i];
     else if (a == "--settings" && i + 1 < argc) { settings_file = argv[++i]; settings_given = true; }
@@ -2926,10 +3650,27 @@ static int run(int argc, char **argv) {
     }
     else if (!a.empty() && a[0] != '-') model = a;
     else {
-      fprintf(stderr, "usage: skinner [model.dts] [--library DIR] [--textures DIR] [--slot N=image]... [--view WxH] [--settings FILE]\n"
-                      "       [--export-glb OUT.glb | --export-obj OUT.zip] [--xform N=90xy]... | --selftest OUTDIR | --list DIR [--meta]]\n");
+      fprintf(stderr, "usage: skinner [model.dts | mission.mis] [--library DIR] [--textures DIR] [--slot N=image]... [--view WxH] [--settings FILE]\n"
+                      "       [--export-glb OUT.glb | --export-obj OUT.zip] [--xform N=90xy]... | --selftest OUTDIR | --list DIR [--meta]]\n"
+                      "       skinner --map-dump mission.mis [--library BASE]\n");
       return 2;
     }
+  }
+  if (!map_dump.empty()) {  // headless: what a mission places, for comparing with the Python importer
+    try {
+      load_mission(M, map_dump, library);
+    } catch (const std::exception &e) {
+      printf("E\t%s\n", e.what());
+      return 1;
+    }
+    for (auto &v : M.volumes) printf("U\t%s\n", v.c_str());
+    auto mat = [](const double *m) { std::string s; char b[32]; for (int k = 0; k < 16; k++) { snprintf(b, sizeof b, "\t%.6f", m[k]); s += b; } return s; };
+    for (auto &o : M.objects)
+      printf("O\t%d\t%s\t%s\t%c\t%d%s\n", o.entity, o.cls.c_str(), lower(o.shape).c_str(), o.interior ? 'i' : 's', o.part >= 0, mat(o.m).c_str());
+    for (auto &v : M.views) printf("V%s\n", mat(v.data()).c_str());
+    for (auto &w : M.warnings) printf("W\t%s\n", w.c_str());
+    printf("T\t%zu objects\t%zu parts\t%zu triangles\n", M.objects.size(), M.parts.size(), M.triangles);
+    return 0;
   }
   if (!list_dir.empty()) {  // headless library scan, for checking the sort, families and search inputs
     scan_library(list_dir);
@@ -3007,7 +3748,9 @@ static int run(int argc, char **argv) {
   window_open = true;  // busy() can draw from here on
   if (!library.empty()) set_library(library);
   else if (!setting("library", "").empty()) set_library(setting("library", ""));
-  if (!model.empty()) {
+  bool map_test = !selftest.empty() && ends_with_ci(model, ".mis");
+  if (ends_with_ci(model, ".mis")) open_map(model);
+  else if (!model.empty()) {
     open_model(model, texdir);
     if (selftest.empty()) for (auto &[slot, file] : slots) apply_texture(slot, file);
   } else if (selftest.empty() && !setting("model", "").empty() && exists_any(setting("model", ""))) {
@@ -3015,7 +3758,7 @@ static int run(int argc, char **argv) {
   }
 
   int frame = 0, fails = 0, moves = 0, wheels = 0;
-  double theta0 = 0, dist0 = 0;
+  double theta0 = 0, dist0 = 0, eye0[3] = {0, 0, 0};
   auto check = [&](bool ok, const std::string &what) { printf("%s %s\n", ok ? "PASS" : "FAIL", what.c_str()); fails += !ok; };
   auto click = [](const Rect &r) { plat_post_mouse(-1, r.cx(), r.cy(), -1); plat_post_mouse(0, r.cx(), r.cy(), 1); plat_post_mouse(0, r.cx(), r.cy(), 0); };
   auto type = [](const char *s) { for (unsigned cp : codepoints(s)) plat_post_char((int)cp); };  // UTF-8, as typed
@@ -3030,8 +3773,9 @@ static int run(int argc, char **argv) {
   double last_frame = plat_time();
   for (bool run = true; run;) {
     PlatEvent e;
-    bool any = false, spinning = V.o.turn && V.loaded, tip_due = V.tip && plat_time() - V.tip_since < .6;  // keep drawing until the tip shows
-    bool animating = spinning || V.walking || tip_due;
+    bool any = false, spinning = V.o.turn && V.loaded && !M.on, tip_due = V.tip && plat_time() - V.tip_since < .6;  // keep drawing until the tip shows
+    bool flying = M.on && !V.focus && map_moving();
+    bool animating = spinning || V.walking || tip_due || flying;
     if (animating && selftest.empty()) {  // turntable and walking redraw continuously: cap them near 60 fps on a shared PC
       double wait = last_frame + 1 / 60.0 - plat_time();
       if (wait > 0) usleep((useconds_t)(wait * 1e6));
@@ -3039,6 +3783,7 @@ static int run(int argc, char **argv) {
     double now = plat_time(), dt = std::min(std::max(now - last_frame, 0.0), .1);
     if (spinning) V.o.rot[1] += dt * .4;  // skinner.js: rotation.y += delta * .4
     if (V.walking) { move_camera(dt); plat_walk(1, V.view.cx(), V.view.cy()); }  // the hold point follows a resize
+    if (flying) map_move(dt);
     last_frame = now;
     bool redraw = redraw_pending;  // a progress screen replaced the last frame
     redraw_pending = false;
@@ -3086,6 +3831,7 @@ static int run(int argc, char **argv) {
           if (V.fov_drag) fov_from_slider(e.x);  // the range input's input event: live, not recorded
           int dx = e.x - V.last_x, dy = e.y - V.last_y;
           V.mouse_x = V.last_x = e.x; V.mouse_y = V.last_y = e.y;
+          if (M.on) { if (V.drag >= 0) map_look(dx, dy); break; }  // the map page: any drag looks
           if (V.drag == 0) {  // OrbitControls rotate: a full turn per viewport height
             V.theta -= 2 * M_PI * dx / h;
             V.phi = std::min(std::max(V.phi - 2 * M_PI * dy / h, 1e-6), M_PI - 1e-6);
@@ -3100,7 +3846,8 @@ static int run(int argc, char **argv) {
           wheels++;
           if (V.walking) { walk_wheel(e.wheel); break; }
           V.mouse_x = e.x; V.mouse_y = e.y;
-          if (in_view) V.dist *= pow(0.95, e.wheel);  // OrbitControls zoom: 0.95 per wheel step
+          if (in_view && M.on) M.speed = std::max(2.0, std::min(2000.0, M.speed * (e.wheel > 0 ? 1.2 : 1 / 1.2)));  // the map page's speed
+          else if (in_view) V.dist *= pow(0.95, e.wheel);  // OrbitControls zoom: 0.95 per wheel step
           else V.wheel += e.wheel;                    // the list under the pointer scrolls
           break;
         case EV_CHAR:
@@ -3120,6 +3867,10 @@ static int run(int argc, char **argv) {
           bool toggle = e.key == KEY_BACKQUOTE && shift && !repeat;  // Shift + `: walk / fly
           if (V.walking) {  // every key moves or ends the walk
             if (e.key == KEY_ESCAPE || e.key == KEY_ENTER || toggle) stop_walk();
+          } else if (M.on && !typing && !(e.mods & MOD_CTRL) && e.key != KEY_ESCAPE && e.key != KEY_F11) {
+            if (e.key >= '1' && e.key <= '9' && !repeat) map_view(e.key - '1');  // the map page's digit keys; others move
+          } else if (M.on && (e.mods & MOD_CTRL)) {
+            if (e.key == 'O') open_dialog();  // nothing else: undo and export act on a model
           } else if (e.mods & MOD_CTRL) {
             if (e.key == 'O') open_dialog();
             else if (e.key == 'E' && V.loaded) export_dialog();
@@ -3136,8 +3887,8 @@ static int run(int argc, char **argv) {
         }
         case EV_DROP: {
           std::string p = plat_dropped();
-          if (is_model(p)) select_model(p);
-          else if (V.loaded) apply_texture(V.slot, p);
+          if (is_model(p) || ends_with_ci(p, ".mis")) select_model(p);
+          else if (V.loaded && !M.on) apply_texture(V.slot, p);
           break;
         }
       }
@@ -3153,7 +3904,50 @@ static int run(int argc, char **argv) {
       V.status = "View PNG saved: " + base_of(V.png_request);
       V.png_request.clear();
     }
-    if (!selftest.empty() && !model.empty()) {  // model mode: each step reads back the 3D view just drawn
+    if (map_test) {  // map mode: loads, draws, looks, flies, changes view
+      if (frame == 1) {
+        int shown = 0;
+        for (auto &o : M.objects) shown += o.part >= 0;
+        check(M.on && shown > 0, "map opened: " + V.status);
+        printf("map %s: %zu objects (%d drawn), %zu parts, %zu triangles, %zu views, %zu warnings\n", M.name.c_str(), M.objects.size(), shown,
+               M.parts.size(), M.triangles, M.views.size(), M.warnings.size());
+        save_view_png(selftest + "/map.png", w, h);
+        std::vector<double> t;  // draw + glFinish; a self-test window is never in front, so this is not a measurement
+        for (int i = 0; i < 21; i++) { double t0 = plat_time(); draw_scene(h); glFinish(); t.push_back((plat_time() - t0) * 1000); }
+        std::sort(t.begin(), t.end());
+        printf("map draw median %.2f ms (window not in front: indicative only)\n", t[10]);
+        theta0 = V.theta;
+        int cx = V.view.cx(), cy = h / 2;
+        plat_post_mouse(-1, cx, cy, -1);
+        plat_post_mouse(0, cx, cy, 1);
+        plat_post_mouse(-1, cx + 140, cy, 0);
+        plat_post_mouse(0, cx + 140, cy, 0);
+        plat_post_wheel(1, cx, cy);
+      } else if (frame == 3) {
+        check(fabs(V.theta - (theta0 - 140 * .0025)) < 1e-9, "drag looks 0.0025 rad per pixel, as the map page");
+        check(fabs(M.speed - 48) < 1e-9, "wheel raises the speed by 1.2");
+        eye(eye0);
+        plat_post_key('W', 1);
+      } else if (frame == 8) {
+        plat_post_key('W', 0);
+      } else if (frame == 10) {
+        double e[3], r[3], u[3], f[3];
+        eye(e);
+        camera_axes(r, u, f);
+        double along = (e[0] - eye0[0]) * f[0] + (e[1] - eye0[1]) * f[1] + (e[2] - eye0[2]) * f[2];
+        check(along > 0 && !map_moving(), "W flies forward and stops on release");
+        if (M.views.size() > 1) {
+          plat_post_key('2', 1);
+          plat_post_key('2', 0);
+        }
+      } else if (frame == 12) {
+        check(M.views.size() < 2 || M.view == 1, "key 2 picks the second view");
+        save_view_png(selftest + "/map-view2.png", w, h);
+        close_map();
+        check(!M.on && M.parts.empty(), "Close map frees the map");
+        plat_post_close();
+      }
+    } else if (!selftest.empty() && !model.empty()) {  // model mode: each step reads back the 3D view just drawn
       if (frame == 1) {
         check(V.loaded, "model loaded: " + V.status);
         save_view_png(selftest + "/before.png", w, h);
