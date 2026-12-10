@@ -191,7 +191,9 @@ Shape parse(const std::vector<uint8_t> &data) {
     else if (v >= 8) { k.key = r.u16(); mat = r.u16(); }
     else if (v < 3) { k.key = (uint32_t)r.s32(); mat = 0; }
     else { k.key = (uint32_t)r.s32(); mat = r.s32(); }
-    k.mat_index = mat;
+    // Versions 3-7 keep the visible, visibility, material and frame flags in bits 31-28; the engine moves them to
+    // 0x8000-0x1000 on load (ts_shape.cpp, V7Keyframe into Keyframe). Without this a station's hulk shows at rest.
+    k.mat_index = v >= 3 && v <= 7 ? (int)(((uint32_t)mat & 0xfff) | (((uint32_t)mat >> 16) & 0xf000)) : mat;
     k.material_slot = mat & 0xfff;
   }
   s.transforms.resize(num_tf);
