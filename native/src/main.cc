@@ -1316,6 +1316,7 @@ struct View {
   const char *tip = nullptr, *tip_last = nullptr;  // the hovered button's tooltip, drawn last after half a second
   double tip_since = 0;
   std::set<std::string> cut_labels;     // fixed labels that did not fit (the self-test fails on any)
+  std::map<std::string, std::array<int, 4>> buttons;  // each button label's last rectangle, for self-test clicks
   std::string chosen;  // library entry last picked from the list or by Previous/Next
   bool maps = false;   // the library list shows maps (search, folder filter, Prev/Next act on them), not models
   std::string other_query, other_family;  // the other list's search and filter, kept while this one shows
@@ -1416,8 +1417,51 @@ struct MisNode {
 static bool word_char(char c) { return isalnum((unsigned char)c) || c == '_'; }
 static bool space_char(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v'; }
 // parse_mission: nested `instant Class "name" { key = "value"; };` objects up to the export end marker.
+// re.sub(r'^([ \t]*instant[ \t]+\w+(?:[ \t]+"[^"\n]*")?)[ \t]*\r?\n[ \t]*\{', r'\1 {', text, flags=re.M): an opening
+// brace on a line of its own (Tribal Combat) joins its instant line, as the engine reads it. Lines end in \n here.
+static std::string join_brace_lines(const std::string &text) {
+  auto blank = [](char c) { return c == ' ' || c == '\t'; };
+  std::string out;
+  out.reserve(text.size());
+  size_t ls = 0;
+  while (ls < text.size()) {
+    size_t le = std::min(text.find('\n', ls), text.size()), head = std::string::npos, i = ls;
+    while (i < le && blank(text[i])) i++;
+    if (text.compare(i, 7, "instant") == 0 && i + 7 < le && blank(text[i + 7])) {
+      size_t k = i + 7;
+      while (k < le && blank(text[k])) k++;
+      size_t w = k;
+      while (w < le && word_char(text[w])) w++;
+      if (w > k) {
+        size_t end = w, q = w;
+        while (q < le && blank(text[q])) q++;
+        if (q > w && q < le && text[q] == '"') {  // the name, when only blanks follow it
+          size_t c = text.find('"', q + 1), t = c + 1;
+          while (c < le && t < le && blank(text[t])) t++;
+          if (c < le && t == le) end = c + 1;
+        }
+        size_t t = end;
+        while (t < le && blank(text[t])) t++;
+        if (t == le) head = end;
+      }
+    }
+    size_t brace = le + 1;
+    while (head != std::string::npos && brace < text.size() && blank(text[brace])) brace++;
+    if (head == std::string::npos || brace >= text.size() || text[brace] != '{') {
+      out.append(text, ls, le - ls + 1);  // with its \n (none on the last line)
+      ls = le + 1;
+      continue;
+    }
+    size_t next = std::min(text.find('\n', brace), text.size());
+    out.append(text, ls, head - ls);
+    out += " {";
+    out.append(text, brace + 1, next - brace);  // the rest of the brace's line, with its \n
+    ls = next + 1;
+  }
+  return out;
+}
 static MisNode parse_mission(const std::string &all) {
-  std::string text = all.substr(0, all.find("//--- export object end ---//"));
+  std::string text = join_brace_lines(all.substr(0, all.find("//--- export object end ---//")));
   MisNode root;
   root.cls = "root";
   std::vector<MisNode *> stack{&root};  // ancestors only: a new child never moves them
@@ -1451,7 +1495,7 @@ static MisNode parse_mission(const std::string &all) {
         size_t at = i;
         if (!(ws() && quoted(name))) { i = at; name.clear(); }
         ws();
-        opened = lit("{") && i == s.size();
+        opened = lit("{") && (ws(), i == s.size() || s.compare(i, 2, "//") == 0);  // \{(?:\s*//.*)?: a comment may follow
       }
     }
     if (empty) { MisNode n; n.cls = lower(cls); n.name = name; stack.back()->kids.push_back(n); }
@@ -1613,7 +1657,18 @@ struct MapFiles {
 // key. light: Item::getLight's lightType 1 (constant) or 2 (pulsing), radius 3, period 1.5 s and white unless set.
 // A mod's entries replace the base's whole ({**base, **mod}), so a mod block with a light and no shape hides the shape.
 struct Datablock { std::string shape; bool light = false; int type = 0; double radius = 3, time = 1.5; std::vector<double> color; };
-static void scan_datablocks(const std::string &text, std::map<std::string, Datablock> &found) {
+// Universal newlines (Path.read_text; the importer's scan does the same to every script): \r\n and a lone \r both end
+// a line. The RPG mod's rpgstaticshape.cs and rpgmap6.mis end lines with a lone \r.
+static std::string loose_text(const std::string &b) {
+  std::string t;
+  t.reserve(b.size());
+  for (size_t i = 0; i < b.size(); i++)
+    if (b[i] != '\r') t += b[i];
+    else { t += '\n'; if (i + 1 < b.size() && b[i + 1] == '\n') i++; }
+  return t;
+}
+static void scan_datablocks(const std::string &raw, std::map<std::string, Datablock> &found) {
+  const std::string text = loose_text(raw);
   size_t ls = 0;
   while (ls < text.size()) {
     size_t i = ls, next_line = text.find('\n', ls);
@@ -2435,6 +2490,7 @@ struct Shell {
 struct MapObject {
   std::string name, cls, shape, datablock, file;  // file: an interior's placed .dis (name.N.dis: the mission's lit instance)
   bool interior = false, container = true;
+  bool npc = false;                   // an RPG town bot, player or AI player: the NPCs switch hides it
   std::shared_ptr<Shell> shell;       // an unlinked building's BSP, for the camera closed inside it
   std::shared_ptr<Shell> shelter;     // what keeps rain and snow out (pack_shelter): any building's; a linked one's box alone
   int inside = -1;                    // the building whose box holds this object's whole box (its container), else -1
@@ -2487,6 +2543,12 @@ struct MapScene {
   // The mission's first Snowfall, when it shows (suspendRendering "false"): rain or snow, intensity 0-1, wind.
   // drops: x, y, z of each, moved by the tick and wrapped around the eye as drawn.
   struct Weather { bool on = false, rain = false; double intensity = 0, wind[3] = {0, 0, 0}; std::vector<float> drops; } weather;
+  // An RPG mission's named zones (import_t1_map.rpg_places): kind (TOWN, PROTECTED, DUNGEON...), name and where
+  // players land, viewer axes. zone: the one the panel last stepped to (-1 none).
+  struct Zone { std::string kind, name; double pos[3]; };
+  std::vector<Zone> zones;
+  int zone = -1;
+  bool npcs = true;  // the page's NPCs switch, on
   double flare_eye[3] = {NAN, NAN, NAN};  // where the flare's line of sight was last tested, and whether it was blocked
   bool flare_blocked = false;
   std::vector<MapLight> lights;
@@ -2536,7 +2598,7 @@ static unsigned char *map_texture(MapScene &s, const std::string &name, bool alp
 static void load_mission(MapScene &s, const std::string &path, const std::string &base_dir) {
   std::vector<uint8_t> bytes;
   if (!read_any(path, bytes)) throw std::runtime_error("cannot read " + path);
-  MisNode root = parse_mission(std::string(bytes.begin(), bytes.end()));
+  MisNode root = parse_mission(loose_text(std::string(bytes.begin(), bytes.end())));  // read_text's newlines
   std::vector<MisItem> items;
   std::vector<std::string> groups;
   mis_walk(root, groups, items);
@@ -2657,13 +2719,30 @@ static void load_mission(MapScene &s, const std::string &path, const std::string
     std::vector<std::string> mod;
     if (lower(base_of(archive.empty() ? mdir : own)) == "missions") {
       std::vector<std::string> all;
-      if (archive.empty()) scan_dir(parent_of(mdir) + "/scripts", 12, all);  // depth 12: this folder only
+      if (archive.empty()) {
+        // Classic mods (Tribes RPG) pack their scripts in volumes beside missions/: every .cs member of the mod
+        // folder's volumes and zips, in name order, then the mod folder's loose .cs, then scripts/ below.
+        const std::string root = parent_of(mdir);
+        for (auto &[k, p] : s.files.files(root))
+          if (ends_with_ci(k, ".vol") || ends_with_ci(k, ".zip")) {
+            const Zip &z = zip_index(p);
+            for (size_t e = 0; z.ok && e < z.entries.size(); e++)
+              if (ends_with_ci(z.entries[e].name, ".cs")) {
+                std::vector<uint8_t> b;
+                if (read_zip_at(p, (int)e, b)) scan_datablocks(std::string(b.begin(), b.end()), mod_blocks);
+              }
+          }
+        for (auto &[k, p] : s.files.files(root)) if (ends_with_ci(k, ".cs")) mod.push_back(p);
+        scan_dir(root + "/scripts", 12, all);  // depth 12: this folder only
+      }
       else {  // the same folder inside the zip
         std::string scripts_dir = lower(dir_of(own).empty() ? "scripts" : dir_of(own) + "/scripts");
         for (auto &e : zip_index(archive).entries) if (lower(dir_of(e.name)) == scripts_dir) all.push_back(archive + "|" + e.name);
       }
-      for (auto &f : all) if (ends_with_ci(f, ".cs")) mod.push_back(f);
-      std::sort(mod.begin(), mod.end(), [&](const std::string &a, const std::string &b) { return parts_of(a) < parts_of(b); });
+      std::vector<std::string> sub;  // sorted apart from the mod folder's own, as the importer's two globs
+      for (auto &f : all) if (ends_with_ci(f, ".cs")) sub.push_back(f);
+      std::sort(sub.begin(), sub.end(), [&](const std::string &a, const std::string &b) { return parts_of(a) < parts_of(b); });
+      mod.insert(mod.end(), sub.begin(), sub.end());
     }
     std::vector<std::string> here;
     for (auto &[k, p] : archive.empty() ? s.files.files(mdir) : s.files.inner[0]) if (ends_with_ci(k, ".cs")) here.push_back(p);
@@ -2674,9 +2753,74 @@ static void load_mission(MapScene &s, const std::string &path, const std::string
   }
   std::map<std::string, std::string> shapes;
   for (auto &[k, v] : blocks) if (!v.shape.empty()) shapes[k] = v.shape;
-  // Objects and views, as import_mission's loop (RPG zones and town bots: not yet).
-  for (size_t entity = 0; entity < items.size(); entity++) {
-    const MisNode &n = *items[entity].node;
+  // import_t1_map.rpg_places (Mods/RPG scripts/zone.cs InitZones, Ai.cs InitTownBots): each named zone at its drop
+  // points' mean when that lies in the box its first two markers span (x and y), else at the markers' mean; the
+  // sound and water zones are not places. Each TownBots group with a marker and a RACE becomes a StaticShape of
+  // datablock RACE + "TownBot" at the marker, as the game spawns them; they follow the mission's own nodes.
+  std::deque<MisNode> bot_nodes;  // stable addresses for the items that point at them
+  std::vector<MisItem> placed = items;
+  for (auto &it : items) {
+    const MisNode &g = *it.node;
+    if (g.cls != "simgroup" || it.groups.empty()) continue;
+    std::vector<const MisNode *> markers;
+    std::map<std::string, std::string> words;  // a child group "WORD rest": WORD upper -> rest (a later one wins)
+    for (auto &k : g.kids) {
+      if (k.cls == "marker" && k.fields.count("position")) markers.push_back(&k);
+      if (k.cls == "simgroup") {
+        size_t sp = k.name.find(' ');
+        std::string head = k.name.substr(0, sp);
+        for (auto &c : head) c = (char)toupper((unsigned char)c);
+        words[head] = sp == std::string::npos ? "" : k.name.substr(sp + 1);
+      }
+    }
+    auto strip = [](std::string t) {
+      size_t a = t.find_first_not_of(" \t\r\n"), b = t.find_last_not_of(" \t\r\n");
+      return a == std::string::npos ? std::string() : t.substr(a, b - a + 1);
+    };
+    const std::string &parent = it.groups.back();
+    if (parent == "zones" && g.name.find(' ') != std::string::npos && !markers.empty()) {
+      std::string kind = g.name.substr(0, g.name.find(' ')), name = strip(g.name.substr(g.name.find(' ') + 1));
+      for (auto &c : kind) c = (char)toupper((unsigned char)c);
+      if (kind == "WATER" || kind == "MUSIC" || kind == "ENTERSOUND" || kind == "EXITSOUND" || kind == "AMBIENTSOUND") continue;
+      std::vector<std::array<double, 3>> drops, corners;
+      bool good = true;
+      for (auto &k : g.kids)
+        if (k.cls == "simgroup" && lower(k.name) == "droppoints")
+          for (auto &d : k.kids)
+            if (d.cls == "marker" && d.fields.count("position")) { std::array<double, 3> v; good = good && mis_floats(d.get("position"), v.data(), 3); drops.push_back(v); }
+      for (size_t i = 0; i < markers.size() && i < 2; i++) { std::array<double, 3> v; good = good && mis_floats(markers[i]->get("position"), v.data(), 3); corners.push_back(v); }
+      if (!good) { s.warnings.push_back("Zone " + g.name + ": bad position"); continue; }  // the importer stops here
+      auto mean = [](const std::vector<std::array<double, 3>> &v) {
+        std::array<double, 3> a = {0, 0, 0};
+        for (auto &p : v) for (int k = 0; k < 3; k++) a[k] += p[k];
+        for (int k = 0; k < 3; k++) a[k] /= v.size();
+        return a;
+      };
+      std::array<double, 3> point = drops.empty() ? mean(corners) : mean(drops);
+      if (!drops.empty() && corners.size() == 2)
+        for (int k = 0; k < 2; k++)
+          if (point[k] < std::min(corners[0][k], corners[1][k]) || point[k] > std::max(corners[0][k], corners[1][k])) { point = mean(corners); break; }
+      MapScene::Zone z{kind, name, {point[0], point[2], -point[1]}};  // placement(): file (x, y, z up) as viewer (x, z, -y)
+      s.zones.push_back(z);
+    } else if (parent == "townbots" && !markers.empty() && words.count("RACE") && !words["RACE"].empty()) {
+      MisNode b;
+      b.cls = "staticshape";
+      b.name = words.count("NAME") && !words["NAME"].empty() ? words["NAME"] : g.name;
+      b.fields["datablock"] = strip(words["RACE"]) + "TownBot";
+      b.fields["position"] = markers[0]->get("position");
+      b.fields["rotation"] = markers[0]->get("rotation", "0 0 0");
+      bot_nodes.push_back(std::move(b));
+      MisItem item{&bot_nodes.back(), it.groups};
+      item.groups.push_back(lower(g.name));
+      placed.push_back(item);
+    }
+  }
+  std::set<std::string> shapeless;  // town bots whose datablock names no shape: the mod's scripts are not beside it
+  for (size_t i = items.size(); i < placed.size(); i++)
+    if (!shapes.count(lower(placed[i].node->get("datablock")))) shapeless.insert(placed[i].node->get("datablock"));
+  // Objects and views, as import_mission's loop.
+  for (size_t entity = 0; entity < placed.size(); entity++) {
+    const MisNode &n = *placed[entity].node;
     if (!n.fields.count("position") || n.cls == "simterrain") continue;
     double p[3], r[3] = {0, 0, 0}, m[16];
     if (!mis_floats(n.get("position"), p, 3) || !mis_floats(n.get("rotation", "0 0 0"), r, 3)) {
@@ -2698,7 +2842,7 @@ static void load_mission(MapScene &s, const std::string &path, const std::string
       continue;
     }
     if (n.cls == "marker") {
-      const auto &g = items[entity].groups;
+      const auto &g = placed[entity].groups;
       if (std::find(g.begin(), g.end(), "observerdroppoints") != g.end()) { std::array<double, 16> a; std::copy(m, m + 16, a.begin()); s.views.push_back(a); }
       continue;
     }
@@ -2732,6 +2876,7 @@ static void load_mission(MapScene &s, const std::string &path, const std::string
     o.cls = n.cls;
     o.datablock = n.get("datablock");
     o.entity = (int)entity;
+    o.npc = entity >= items.size() || n.cls == "player" || n.cls == "aiplayer";
     std::copy(m, m + 16, o.m);
     std::copy(r, r + 3, o.rot);
     if (n.cls == "item") {
@@ -2825,6 +2970,11 @@ static void load_mission(MapScene &s, const std::string &path, const std::string
     if (o.part >= 0) s.triangles += s.parts[o.part].model.indices.size() / 3;
   }
   for (auto &m : missing) s.warnings.push_back("No model for " + m);
+  if (!shapeless.empty()) {  // the importer's order: after the missing models, before the unlit buildings
+    std::string list;
+    for (auto &d : shapeless) list += (list.empty() ? "" : ", ") + d;
+    s.warnings.push_back("Town NPCs left out, no datablock for: " + list);
+  }
   // import_mission power_animation: a powered shape's "power" sequence, which StaticShape::onPower plays on a powered
   // base (Tribes datablocks only); a shape it cannot read just stays still.
   std::map<int, int> clip_of;  // part -> clip, -1 none
@@ -4209,6 +4359,17 @@ static void map_view(int i) {  // viewer.js showViewpoint: the camera at the vie
   V.target[1] = m[13] - V.dist * cos(V.phi);
   V.target[2] = m[14] - V.dist * sin(V.phi) * cos(V.theta);
 }
+// An RPG zone (not on the web page): the eye two units above where players land there, level, facing as it was.
+static void zone_view(int i) {
+  if (M.zones.empty()) return;
+  M.zone = (i % (int)M.zones.size() + (int)M.zones.size()) % (int)M.zones.size();
+  const double *p = M.zones[M.zone].pos;
+  V.phi = M_PI / 2;
+  V.dist = 1;
+  V.target[0] = p[0] - V.dist * sin(V.phi) * sin(V.theta);
+  V.target[1] = p[1] + 2 - V.dist * cos(V.phi);
+  V.target[2] = p[2] - V.dist * sin(V.phi) * cos(V.theta);
+}
 static void map_look(int dx, int dy) {  // viewer.js: 0.0025 rad per pixel, pitch held inside +-1.55
   double e[3];
   eye(e);
@@ -4825,6 +4986,7 @@ static void draw_map(int h) {
     }
     for (auto &o : M.objects) {
       if (closed >= 0 && &o - M.objects.data() != closed && o.inside != closed) continue;  // the outside, from a closed room
+      if (o.npc && !M.npcs) continue;  // the NPCs switch (hidden NPCs still stand in the flare's way, as on the page)
       if (o.part < 0) {
         if (pass) continue;
         load(o.m);  // viewer.js: a 4 x 4 x 4 magenta box standing on the object's origin, unlit
@@ -5158,6 +5320,7 @@ static bool take_click(int x, int y, int w, int h) {  // a click belongs to one 
 static bool button(int x, int y, int w, int h, const std::string &label, bool enabled = true, const char *tip = nullptr, int caret = 0) {
   bool over = inside(V.mouse_x, V.mouse_y, x, y, w, h), hot = enabled && over;
   if (over && tip) V.tip = tip;
+  V.buttons[label] = {x, y, w, h};
   rect(x, y, w, h, !enabled ? 0x2a3238 : hot ? 0x3d5a6c : 0x2f4655);
   int tw = w - 10 - (caret ? 20 : 0);
   if (cells_of(codepoints(label)) > (size_t)std::max(tw / GLYPH, 1)) V.cut_labels.insert(label);
@@ -5535,6 +5698,21 @@ static void draw_map_panel(int x, int y, int w, int h) {
   if (button(x, y, half, 28, "< View", M.views.size() > 1, "The previous observer view (keys 1-9 pick one).")) map_view(M.view - 1);
   if (button(x + half + 6, y, half, 28, "View >", M.views.size() > 1, "The next observer view (keys 1-9 pick one).")) map_view(M.view + 1);
   y += 34;
+  if (!M.zones.empty()) {  // an RPG mission's zones: where players land in each town and dungeon
+    const auto &z = M.zones[std::max(M.zone, 0)];
+    text(x, y, M.zone < 0 ? std::to_string(M.zones.size()) + " zones" : "Zone " + std::to_string(M.zone + 1) + " of " + std::to_string(M.zones.size()) + ": " + z.kind + " " + z.name,
+         0xe8eef2, w);
+    y += 20;
+    if (button(x, y, half, 28, "< Zone", true, "Fly to the previous RPG zone (where players land there).")) zone_view(M.zone < 0 ? (int)M.zones.size() - 1 : M.zone - 1);
+    if (button(x + half + 6, y, half, 28, "Zone >", true, "Fly to the next RPG zone (where players land there).")) zone_view(M.zone + 1);
+    y += 34;
+  }
+  int npcs = 0;  // as the page counts them: NPCs with a model drawn
+  for (auto &o : M.objects) npcs += o.npc && o.part >= 0;
+  if (button(x, y, w, 28, npcs ? std::string(M.npcs ? "NPCs: on (" : "NPCs: off (") + std::to_string(npcs) + ")" : "NPCs (none)", npcs > 0,
+             npcs ? "Show or hide NPCs: RPG town bots, players and AI players." : "No NPCs on this map."))
+    M.npcs = !M.npcs;
+  y += 34;
   bool lit = false;
   for (auto &o : M.objects) lit = lit || o.anim;
   if (button(x, y, half, 28, M.fog ? "Fog: on" : "Fog: off", M.terrain.ok, "The mission's haze, and the far edge at its visible distance.")) M.fog = !M.fog;
@@ -5689,6 +5867,7 @@ static void draw_right(int w_total, int h) {  // model: export, history, slots; 
 }
 
 static void draw_ui(int w, int h) {
+  V.buttons.clear();  // only the buttons this frame draws
   glViewport(0, 0, w, h);
   glMatrixMode(GL_PROJECTION);
   glLoadIdentity();
@@ -5909,6 +6088,8 @@ static int run(int argc, char **argv) {
       for (int n = 0; n < s.solid + (int)s.outside.size(); n++) b.push_back(n >= 43 && n < 43 + s.solid ? 0 : s.outside[n < 43 ? n : n - s.solid]);
       printf("B\t%d\t%08x\n", o.entity, crc32_of(b));
     }
+    for (auto &z : M.zones) printf("Y\t%s\t%s\t%.6f\t%.6f\t%.6f\n", z.kind.c_str(), z.name.c_str(), z.pos[0], z.pos[1], z.pos[2]);
+    for (auto &o : M.objects) if (o.npc) printf("X\t%d\t%s\n", o.entity, o.name.c_str());
     for (auto &l : M.lights)
       printf("Q\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%d\t%.6f\n", l.pos[0], l.pos[1], l.pos[2], l.range, l.color[0], l.color[1], l.color[2], l.fixed, l.pulse);
     for (auto &o : M.objects)
@@ -6074,8 +6255,24 @@ static int run(int argc, char **argv) {
   std::vector<uint8_t> tags_before, families_before;
   std::string tag_texture;
   std::string walk_from;
-  int walk_left = -1, fov_start = 0, map_step = 0, map_phase = 0;
+  int walk_left = -1, fov_start = 0, map_step = 0, map_phase = 0, rpg_npcs = 0;
   size_t steps_before = 0;
+  std::vector<unsigned char> npc_view;  // the view with NPCs shown, against the view with them hidden
+  auto view_pixels = [&] {              // the 3D view just drawn, RGBA
+    std::vector<unsigned char> px((size_t)V.view.w * V.view.h * 4);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(V.view.x, h - V.view.y - V.view.h, V.view.w, V.view.h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+    return px;
+  };
+  auto click_label = [&](const std::string &label) {  // a click on the middle of the button last drawn with this label
+    auto it = V.buttons.find(label);
+    check(it != V.buttons.end(), "a button reads \"" + label + "\"");
+    if (it == V.buttons.end()) return;
+    int cx = it->second[0] + it->second[2] / 2, cy = it->second[1] + it->second[3] / 2;
+    plat_post_mouse(-1, cx, cy, -1);
+    plat_post_mouse(0, cx, cy, 1);
+    plat_post_mouse(0, cx, cy, 0);
+  };
   std::vector<std::string> walk_failed;
   double last_frame = plat_time(), pace = 0;
   for (bool run = true; run;) {
@@ -6449,6 +6646,47 @@ static int run(int argc, char **argv) {
         }
       } else if (frame == 13) {
         if (M.terrain.ok) save_view_png(selftest + "/terrain-close.png", w, h);
+        rpg_npcs = 0;
+        for (auto &o : M.objects) rpg_npcs += o.npc && o.part >= 0;
+        printf("rpg: %zu zones, %d NPCs drawn (%zu NPC objects)\n", M.zones.size(), rpg_npcs,
+               (size_t)std::count_if(M.objects.begin(), M.objects.end(), [](const MapObject &o) { return o.npc; }));
+        for (auto &z : M.zones) printf("zone %s %s %.3f %.3f %.3f\n", z.kind.c_str(), z.name.c_str(), z.pos[0], z.pos[1], z.pos[2]);
+        if (!M.zones.empty()) click_label("Zone >");  // the panel's real buttons: a click acts in the next frame's draw
+      } else if (frame == 15) {
+        if (!M.zones.empty()) {
+          double e[3];
+          eye(e);
+          const double *p = M.zones[0].pos;
+          check(M.zone == 0 && fabs(e[0] - p[0]) + fabs(e[1] - p[1] - 2) + fabs(e[2] - p[2]) < 1e-6,
+                "Zone > flies to the first zone: " + M.zones[0].kind + " " + M.zones[0].name);
+          save_view_png(selftest + "/map-zone1.png", w, h);
+        }
+        if (rpg_npcs) {  // three units in front of the first NPC drawn, then the NPCs button
+          for (auto &o : M.objects)
+            if (o.npc && o.part >= 0) {
+              V.theta = atan2(-o.m[8], -o.m[10]);  // the eye where it faces: file +y, the matrix's -z column
+              V.phi = M_PI / 2;
+              V.dist = 3;
+              V.target[0] = o.m[12]; V.target[1] = o.m[13] + 1.5; V.target[2] = o.m[14];
+              printf("NPC in view: %s (%s)\n", o.name.c_str(), o.shape.c_str());
+              break;
+            }
+          draw_scene(h);
+          npc_view = view_pixels();
+          save_view_png(selftest + "/map-npcs-on.png", w, h);
+          click_label("NPCs: on (" + std::to_string(rpg_npcs) + ")");
+        }
+      } else if (frame == 17) {
+        if (rpg_npcs) {
+          draw_scene(h);  // the frame before drew the view ahead of the panel's click
+          std::vector<unsigned char> off = view_pixels();
+          int changed = 0;
+          for (size_t i = 0; i + 2 < off.size() && off.size() == npc_view.size(); i += 4)
+            changed += abs(off[i] - npc_view[i]) + abs(off[i + 1] - npc_view[i + 1]) + abs(off[i + 2] - npc_view[i + 2]) > 24;
+          check(!M.npcs && changed > 200, "the NPCs button hides the NPCs (" + std::to_string(changed) + " pixels change)");
+          save_view_png(selftest + "/map-npcs-off.png", w, h);
+          M.npcs = true;
+        }
         std::string probe;  // one of the map's shapes, written out: a model to open once the map is closed
         for (auto &p : M.parts) {
           std::vector<uint8_t> b;
@@ -6465,7 +6703,7 @@ static int run(int argc, char **argv) {
                                                                        " volumes read from zips (" + std::to_string(held.second) + " bytes)");
         if (probe.empty()) plat_post_close();
         else { select_model(probe); V.o.light = true; }  // lit: its own lights over what the map's left
-      } else if (frame == 15) {  // the model view draws after the map's lighting and second texture unit
+      } else if (frame == 19) {  // the model view draws after the map's lighting and second texture unit
         std::vector<unsigned char> px((size_t)V.view.w * V.view.h * 4);
         glPixelStorei(GL_PACK_ALIGNMENT, 1);
         glReadPixels(V.view.x, h - V.view.y - V.view.h, V.view.w, V.view.h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());

@@ -99,7 +99,7 @@ OpenGL driver threads overflow.
                                                          each building's lightmap size and CRCs, its light
                                                          animation, the haze, sky, stars, planets, lens flare
                                                          bitmaps, weather, building shelters, point lights,
-                                                         spin and power clips)
+                                                         spin and power clips, RPG zones, NPCs)
     skinner.exe --selftest OUTDIR mission.mis
 
 The library's Maps button lists its `.mis` files, loose or inside a zip (a downloaded map pack or zipped install),
@@ -137,6 +137,15 @@ taking the haze. Buildings keep it out as in the game: inside one, nothing falls
 building's box faces, and elsewhere only from the way out the camera looks toward. The page's Weather list (other
 maps' and games' weather, storms, live intensity and wind) is not here.
 
+An RPG mod's mission places its town bots as the importer does: each `TownBots` group with a marker and a `RACE` is a
+`RACE` + `TownBot` shape at the marker, from the mod's scripts: every `.cs` inside the mod folder's volumes and zips
+(the RPG mods keep theirs there), then the mod folder's loose `.cs`, `scripts/*.cs` and the missions folder's. A
+mission may write a `//` comment after an opening brace (the RPG mods' `rpgmap6` and `RMR`) or put the brace on a
+line of its own (Tribal Combat), as the engine allows; `tools/import_t1_map.py` does not read these three yet. The
+NPCs button
+hides them and any players or AI players, as the page's. The panel also steps through the mission's named zones
+(towns, dungeons), putting the eye where players land in each; the web page does not show zones.
+
 `SKINNER_NO_SHADERS=1` also draws maps without the shader: plain linear fog and no point lights.
 
 A model inside a volume is named `volume|member`, as `--list` prints it. `SKINNER_NO_MSAA=1` and
@@ -166,8 +175,8 @@ only with `--settings`, and refuse to edit tags or families unless `SKINNER_DATA
 
 ## Not ported yet
 
-Other games' importers and catalogs, the rest of the T1 map viewer (the Sky, Weather and Terrain lists, RPG zones and
-bots), notes, and Linux/macOS windowing (the window and GL layer is Win32 only).
+Other games' importers and catalogs, the rest of the T1 map viewer (the Sky, Weather and Terrain lists), notes, and
+Linux/macOS windowing (the window and GL layer is Win32 only).
 Compressed `.vol` members. A classic bitmap's palette comes from its volume's world, not from the mission that uses it
 (only the map importer knows that). Against the 1.40 PNGs of the same names it gives the same colours for every
 bitmap in world volumes and nearly all model textures (Entities 772/772, interiors 395/400); editor and HUD bitmaps
