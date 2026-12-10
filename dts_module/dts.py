@@ -215,7 +215,7 @@ class dts:
                 pos = helper.get_float(data, curr_data_index)   # f4
                 kv = helper.get_int(data, curr_data_index)      # u4
                 mat_idx = helper.get_int(data, curr_data_index) # u4
-                self.keyframes.append(dts_key_frames(pos, kv, mat_idx))
+                self.keyframes.append(v7_keyframe(pos, kv, mat_idx))
         elif self.version == 9:
             for _ in range(self.num_keyframes):
                 pos, key, material, flags = struct.unpack_from('<fIHBx', data, curr_data_index[0])
@@ -242,7 +242,7 @@ class dts:
             for _ in range(0, self.num_keyframes):
                 [position, key_value, mat_index_val] = struct.unpack(kf_struct, data[curr_data_index[0]:curr_data_index[0] + kf_bytesize])
                 curr_data_index[0] += kf_bytesize
-                self.keyframes.append(dts_key_frames(position, key_value, mat_index_val))
+                self.keyframes.append(v7_keyframe(position, key_value, mat_index_val))
         print(f"DEBUG: After keyframes. Read {len(self.keyframes)}. curr_data_index: {curr_data_index[0]}")
 
 
@@ -519,6 +519,14 @@ class dts_key_frames:
         self.material_slot = mat_index & 0xfff if flags is None else mat_index
         self.mat_index = mat_index if flags is None else (
             (mat_index & 0xfff) | sum(0x8000 >> bit for bit in range(4) if flags & (1 << bit)))
+
+
+def v7_keyframe(position, key_value, word):
+    """A version 3-7 keyframe: visible, visibility, material and frame flags sit in bits 31-28 of the material
+    word. The engine moves them to 0x8000-0x1000 on load (Ts3 ts_shape.cpp, V7Keyframe into Keyframe), as the v9
+    flag byte is moved above. Read raw, a station's destroyed hulk showed at rest."""
+    word &= 0xffffffff
+    return dts_key_frames(position, key_value, word & 0xfff, sum(1 << bit for bit in range(4) if word & (0x80000000 >> bit)))
 
 class dts_transform:
     def __init__(self, rotate_quat, translate_vec, scale_vec): # Changed params for clarity

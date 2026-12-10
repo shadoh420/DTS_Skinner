@@ -42,6 +42,10 @@ roots have identity rotation; the TA models' roots do not.
   `StaticBase`, `explosion.cpp:229` does the same). That sequence's object tracks (key `mat_index`: `0x4000`
   = visibility key, `0x8000` = visible) override the flag. This hides the destroyed "hulk" and debris
   objects of generators, turrets, stations and sensors, and some door pieces.
+- Shapes of versions 3-7 store those flags in bits 31-28 of a 32-bit word (visible, visibility, material,
+  frame); the engine moves them to `0x8000`-`0x1000` on load (`Ts3/code/ts_shape.cpp`, `V7Keyframe` into
+  `Keyframe`). `dts_module` does the same (`v7_keyframe`). Read raw, the ammo pad and command station
+  showed their hulks, the two-part doors a damaged copy, and clips hid every node of these shapes.
 
 Skinner: `export_model.initially_visible(shape, obj)`, also used by the GLB animation baker for every
 clip that has no visibility track of its own.
