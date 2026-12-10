@@ -4197,6 +4197,14 @@ static void step_clips(double seconds) {
     }
   }
 }
+// Sleep to the next 1/60 s mark of a fixed schedule, so a late wake (about 1 ms at a 1 ms timer) does not push back
+// the frames after it; more than a frame behind (idle, a slow frame), the schedule starts again from now.
+static void pace_60(double &deadline) {
+  double now = plat_time();
+  deadline += 1 / 60.0;
+  if (deadline < now - 1 / 60.0) deadline = now;
+  if (deadline > now) usleep((useconds_t)((deadline - now) * 1e6));
+}
 static void map_tick(double dt) {
   M.clock += dt;
   step_clips(M.clock);
@@ -5562,7 +5570,7 @@ static int run(int argc, char **argv) {
   if (!selftest.empty()) printf("view settings: fov %d, background %s\n", V.o.fov, field_value(F_BG).c_str());
 
   char err[256];
-  if (!selftest.empty()) plat_quiet(1);
+  if (!selftest.empty() && !getenv("SKINNER_FRAMETIME")) plat_quiet(1);  // a frame timing needs the window in front
   if (plat_open("DTS Skinner", LP + view_w + RP, view_h, err, sizeof err)) { fprintf(stderr, "window: %s\n", err); return 2; }
   if (gl_load(err, sizeof err)) { fprintf(stderr, "missing GL entry point: %s\n", err); return 2; }
   if (!selftest.empty()) printf("msaa: %d samples\n", plat_msaa());
@@ -5584,6 +5592,51 @@ static int run(int argc, char **argv) {
   if (ends_with_ci(model, ".mis")) {
     open_map(model);
     if (!selftest.empty() && getenv("SKINNER_TEST_VIEW")) map_view(atoi(getenv("SKINNER_TEST_VIEW")) - 1);  // self-test from view N
+    if (map_test && getenv("SKINNER_FRAMETIME")) {  // foreground timing: each view runs the live frame (tick, draw, UI, swap)
+      double secs = atof(getenv("SKINNER_FRAMETIME"));
+      if (secs <= 0) secs = 3;
+      plat_front(1);
+      auto pct = [](std::vector<double> v, double q) { std::sort(v.begin(), v.end()); return v.empty() ? 0.0 : v[(size_t)(q * (v.size() - 1))]; };
+      PlatEvent e;
+      printf("window %dx%d, MSAA %d; frame = start to start with the app's 60 fps cap and the driver's swap; work = tick + draw + UI + glFinish\n",
+             w, h, plat_msaa());
+      if (!M.on) { printf("FAIL the map did not open: %s\n", V.status.c_str()); plat_exit(1); }
+      for (size_t i = 0; i < M.views.size(); i++) {
+        map_view((int)i);
+        std::vector<double> frame_ms, work_ms, slept_ms;
+        bool front = true;
+        for (int pass = 0; pass < 2; pass++) {  // pass 0 as the live loop runs; pass 1 waits for the GPU on each frame
+          double warm = plat_time() + .5, end = warm + secs, prev = plat_time(), pace = 0;
+          while (plat_time() < end) {
+            while (plat_poll(&e, 0)) {}
+            if (!pass) {
+              bool asleep = pace + 1 / 60.0 > plat_time();
+              pace_60(pace);
+              if (asleep && plat_time() > warm) slept_ms.push_back((plat_time() - pace) * 1000);  // how late the sleep wakes
+            }
+            double t0 = plat_time();
+            if (!pass && t0 > warm) frame_ms.push_back((t0 - prev) * 1000);
+            map_tick(std::min(t0 - prev, .1));
+            prev = t0;
+            plat_size(&w, &h);  // as the live frame: layout, clear, the 3D view, then the panels
+            layout(w, h);
+            glClearColor(0, 0, 0, 1);
+            glClear(GL_COLOR_BUFFER_BIT);
+            draw_scene(h);
+            draw_ui(w, h);
+            if (pass) { glFinish(); if (t0 > warm) work_ms.push_back((plat_time() - t0) * 1000); }
+            plat_swap();
+            front = front && plat_front(0);
+          }
+        }
+        draw_scene(h);
+        save_view_png(selftest + "/frametime-view" + std::to_string(i + 1) + ".png", w, h);
+        printf("view %zu: frame median %.2f p95 %.2f max %.2f ms (%zu frames, sleep overshoot median %.2f ms); work median %.2f p95 %.2f ms; %s\n",
+               i + 1, pct(frame_ms, .5), pct(frame_ms, .95), pct(frame_ms, 1), frame_ms.size(), pct(slept_ms, .5), pct(work_ms, .5), pct(work_ms, .95),
+               front ? "in front throughout" : "NOT in front");
+      }
+      plat_exit(0);
+    }
   }
   else if (!model.empty()) {
     open_model(model, texdir);
@@ -5604,16 +5657,13 @@ static int run(int argc, char **argv) {
   int walk_left = -1, fov_start = 0;
   size_t steps_before = 0;
   std::vector<std::string> walk_failed;
-  double last_frame = plat_time();
+  double last_frame = plat_time(), pace = 0;
   for (bool run = true; run;) {
     PlatEvent e;
     bool any = false, spinning = V.o.turn && V.loaded && !M.on, tip_due = V.tip && plat_time() - V.tip_since < .6;  // keep drawing until the tip shows
     bool flying = M.on && !V.focus && map_moving(), alive = map_alive();
     bool animating = spinning || V.walking || tip_due || flying || alive;
-    if (animating && selftest.empty()) {  // turntable and walking redraw continuously: cap them near 60 fps on a shared PC
-      double wait = last_frame + 1 / 60.0 - plat_time();
-      if (wait > 0) usleep((useconds_t)(wait * 1e6));
-    }
+    if (animating && selftest.empty()) pace_60(pace);  // turntable and walking redraw continuously: 60 fps on a shared PC
     double now = plat_time(), dt = std::min(std::max(now - last_frame, 0.0), .1);
     if (spinning) V.o.rot[1] += dt * .4;  // skinner.js: rotation.y += delta * .4
     if (V.walking) { move_camera(dt); plat_walk(1, V.view.cx(), V.view.cy()); }  // the hold point follows a resize

@@ -122,7 +122,15 @@ A model inside a volume is named `volume|member`, as `--list` prints it. `SKINNE
 `SKINNER_NO_SHADERS=1` turn those off; for tests, `SKINNER_NO_COMBINE=1` forces the plain GL 1.1 light,
 `SKINNER_NO_MULTITEXTURE=1` draws a map's buildings sun-lit as without GL 1.3, and
 `SKINNER_TEST_MSAA_FAIL=1` makes the multisample window fail so the plain one is used, and `SKINNER_TEST_VIEW=N`
-starts a map self-test from observer view N.
+starts a map self-test from observer view N. `SKINNER_FRAMETIME=S` turns a map self-test into a frame timing: the
+window takes focus, and each observer view runs the live frame (tick, 3D view, panels, swap) for S seconds as the app
+paces it, then S seconds waiting for the GPU each frame. It prints the frame time, how far the pacing sleep
+overshoots, the work per frame and whether the window stayed in front, and saves each view as
+`frametime-viewN.png`.
+
+While something moves, frames are paced to a fixed 1/60 s schedule, so a late wake does not delay the frames after it.
+The app asks Windows for a 1 ms timer while it runs (`timeBeginPeriod`), so those sleeps are not rounded up to the
+default 15.6 ms period.
 
 `--selftest` shows the window without taking focus and drives it through the window's message queue, exiting
 non-zero on failure. With a model it saves the 3D view before and after the slot edits, checks an orbit drag and a

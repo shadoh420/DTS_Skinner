@@ -21,6 +21,7 @@ typedef struct PlatEvent {
 } PlatEvent;
 
 void plat_quiet(int on);  // before plat_open: show the window without activating it
+int plat_front(int raise);  // 1 when the window has the foreground; raise asks for it first
 // Returns 0 on success, else writes a reason (the missing API) into err.
 int plat_open(const char *title, int width, int height, char *err, int errlen);
 int plat_poll(PlatEvent *event, int wait);  // 1 when an event was returned

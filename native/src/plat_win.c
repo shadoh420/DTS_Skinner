@@ -239,6 +239,11 @@ int plat_open(const char *title, int width, int height, char *err, int errlen) {
     snprintf(err, errlen, "native windowing is implemented for Windows only (Win32 + WGL); this OS needs an X11/Wayland or Cocoa backend");
     return -1;
   }
+  // Sleeps round up to the timer period, 15.6 ms by default, so the 60 fps cap's ~16 ms sleep took ~31 ms (32 fps).
+  // 1 ms while the app runs; Windows drops the request when the process ends.
+  int64_t winmm = LoadLibraryA("winmm.dll");
+  uint32_t (WINAPI *timeBeginPeriod_)(uint32_t) = winmm ? GetProcAddress(winmm, "timeBeginPeriod") : 0;
+  if (timeBeginPeriod_) timeBeginPeriod_(1);
 #ifdef __x86_64__
   int removed = drop_cosmo_exception_handlers();
   if (removed != 2) fprintf(stderr, "warning: removed %d of 2 Cosmopolitan exception handlers; system dialogs may crash\n", removed);
@@ -602,6 +607,18 @@ void plat_post_wheel(float notches, int x, int y) {
 }
 
 void plat_post_close(void) { PostMessage_(hwnd, 0x0010, 0, 0); }
+
+int plat_front(int raise) {
+  static int64_t (WINAPI *GetForegroundWindow_)(void);
+  static int32_t (WINAPI *SetForegroundWindow_)(int64_t);
+  if (!GetForegroundWindow_) {
+    int64_t user32 = LoadLibraryA("user32.dll");
+    GetForegroundWindow_ = GetProcAddress(user32, "GetForegroundWindow");
+    SetForegroundWindow_ = GetProcAddress(user32, "SetForegroundWindow");
+  }
+  if (raise) SetForegroundWindow_(hwnd);
+  return GetForegroundWindow_() == hwnd;
+}
 
 // Straight from FindFirstFileExW: Cosmopolitan's readdir opens every entry to read its inode (WinSxS's 89k files took
 // 22 s), and skips System files. kind: 1 file, 2 directory, 3 reparse point (junction or link: the caller stats it).
