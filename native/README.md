@@ -1,0 +1,184 @@
+# DTS Skinner native (Tribes 1 DTS, Windows)
+
+One executable, `skinner.exe`, built with Cosmopolitan (cosmocc 3.9.2). It opens its own window (Win32 + OpenGL),
+draws its own UI, and needs no browser, server, Python or runtime. Models, textures, settings and exports stay outside it.
+
+What it does today, for Tribes 1 `.dts` shapes and `.dis` interiors:
+
+- **Library:** choose a folder once ("Choose library"), such as a Tribes `base` folder. It is searched recursively for
+  `.dts`, `.dis`, `.png`, `.jpg` and `.dds` files, including those inside `.zip` volumes and classic `.vol` (PVOL)
+  volumes, so both a 1.40 install and a stock 1.11 install work as they are. Models are listed in the web app's order
+  (`model_sort_key`), with its families: "Custom map buildings" for the interiors the shipped receipts name
+  (`static/t1-buildings`), the shipped T1 families, overlaid by your own from the shared data folder's
+  `model-families.json`. A mission's numbered copy of an interior (`X.2.dis`) is listed only when there is no `X.dis`.
+  The team pairs the receipts merged (identical geometry: `be_rig` and `ds_rig` as `rig`, six in all) are listed once
+  under the neutral name, opening the BE file; the DS textures stay in the texture browser. Search by name or family, filter by family, and step with
+  Previous/Next or the Up/Down keys.
+- **Families:** type a family name, then Move open model or Move all listed (every model in the list; asks first);
+  an empty name puts them back in their imported family. Rename family or Delete family act on the family chosen in
+  the Family drop-down (your own families only; Delete asks first). Buttons explain themselves in a tooltip. Written to `model-families.json` as the web app writes it (`tools/model_data.py`).
+- **Viewer:** shows a model the way the Skinner viewer does: the same preview pose (`tools/export_model.py`), or an
+  interior's largest detail level (`tools/export_interior.py`, its `.dml`/`.dig` read beside it or from the library), unlit by
+  default, 4x MSAA where the driver offers it, nearest/repeat textures, alpha-blended slots drawn after opaque ones, magenta for missing textures, grey for
+  empty slots, the viewer's framing and OrbitControls drag/wheel/right-drag. Slot textures are found beside the model,
+  then anywhere in the library.
+- **Classic bitmaps:** a 1.11 install's textures are 8-bit `.bmp` (PBMP or Windows) found where a slot names `.png`.
+  They are decoded as `tools/import_t1_map.py` does, with the install's own `.ppl` palette sets: the set of the bitmap's
+  own world first (`lushWorld.vol` -> `lush.*.ppl`), then the first set by name, then the shared ids in
+  `tools/t1_shared_palettes.bin`. Shapes keep the colour key (index 0 clear, or the palette's alpha for translucent
+  bitmaps); interiors are opaque. Compressed volume members (RLE/LZH) are skipped and counted in the library note; no
+  install seen uses them.
+- **View tab:** Light (the viewer's 0.6 ambient + 0.8 directional light, per pixel through a GLSL 1.10 shader, per
+  vertex where there is none), Wire, Turntable; the seven camera views (Perspective, Front, Back, Left, Right, Top,
+  Bottom) and Frame (F); field of view (slider, typed, or -/+ by 5, 20-110); background (typed `#rrggbb`, or Pick...
+  for the Windows colour dialog); the model's rotate buttons (90 degrees about X, Y or Z), its position (typed, or -/+ by
+  the step) with Reset rot / Reset pos; Save PNG of the 3D view; Reset all. Rotation and position are view only (the
+  GLB is unchanged, as in the web app) and are kept per model in the settings file.
+- **Walk / fly** (Walk button or Shift+`): the mouse looks around, WASD or the arrows move, E/Q go up and down, Shift
+  is 4x and Alt 0.2x speed, the wheel changes the speed (x1.2 a notch); Esc, Enter or Shift+` ends it. Level keeps
+  movement horizontal, Fly follows the view. The speed box sets units per second (default 5).
+- **Fullscreen** (View tab or F11): the 3D view alone over the whole monitor; F11 or Esc leaves.
+- **Texture browser (Tex tab):** thumbnails of every texture in the library, searched by file name and by your tags
+  (every term must match). Pick one, optionally turn or flip it as a copy (L90, R90, FlH, FlV, Clr; the selected
+  thumbnail shows the result), and Apply it to the selected slot, or Save the copy as a PNG. You can also choose an
+  image file or drop one on the window, and reset a slot.
+- **Find tab:** the web app's size and hue search: width and height ranges (whole pixels, min <= max), Similar size
+  (within the tolerance, 16 px by default) and Similar hue (within 0-180 degrees, 20 by default; neutral textures match
+  neutral ones) from the selected texture, and Clear search filters. Size and hue are measured as
+  `tools/texture_workshop.py` does (the first size or hue search reads them all, on up to 4 threads: about 0.2 s for
+  4,200 textures). The
+  selected texture's tags can be edited here (comma separated) and are saved to `texture-tags.json` as the web app
+  saves them.
+- **Info tab:** the model's geometry and its texture inventory (each texture once, missing ones marked).
+- **Undo/redo** (buttons, Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z): model choices, slot changes, texture copy transforms, view
+  settings, model rotation/position, texture filters, tag edits and walks, 100 steps; each step also restores the
+  camera, as the web app's does. Family edits are not recorded (nor are they in the web app).
+- **Text boxes** take any Unicode text (non-ASCII characters drawn with a system font) and Ctrl+V pastes.
+- **Export:** GLB the way `app.py` does for T1 (an interior: one static mesh, as the web app exports it): every DTS sequence baked as a morph-target clip
+  (`tools/animate_t1.py`, `tools/glb_exporter.py`), with the current slot textures, turned and flipped as applied. OBJ:
+  a ZIP of OBJ, MTL, README and textures as `tools/obj_exporter.py` writes it (entries stored, not deflated).
+- **Shared data files:** tags and families are read fresh from disk before each edit and written through a temporary
+  file and a rename, in Python's layout (`json.dump` indent 2, CRLF), so edits made in the web app meanwhile survive.
+  Other games' entries are kept as they are; a file that does not parse is left untouched and the edit refused.
+- **Loading:** the library scan uses the Windows directory listing's own file types (a stock Tribes folder: under
+  0.1 s; an RPG install with five mods, 560 maps and 2986 models: 0.2 s; a folder of 90,000 files: about 3.5 s), and zip volumes stay open while the app runs (they can still be
+  replaced or deleted). A step still running after 0.25 s, such as scanning a big folder, shows a progress screen and
+  keeps the window responding; a close meanwhile takes effect when it ends.
+- **Settings** (library folder, last model, thumbnail size, background, FOV, each model's rotation and position) live
+  in `%LOCALAPPDATA%\DTS-Skinner\native-settings.ini`, beside the web app's data folder, never inside it.
+
+## Build
+
+From a POSIX shell (Git Bash on Windows):
+
+    COSMOCC=/path/to/cosmopolitan/.cosmocc/3.9.2 sh native/build.sh
+    COSMOCC=/path/to/cosmocc COSMO_SRC=/path/to/cosmopolitan sh native/build.sh
+
+The build needs a Cosmopolitan source tree (`COSMO_SRC`, by default two folders above `COSMOCC`, as in a Cosmopolitan
+checkout's `.cosmocc/3.9.2`): image reading and writing use Cosmopolitan's own stb (`third_party/stb/stb_image.c`,
+`stb_image_write.c`, and `dsp/core/dct.c` for its JPEG writer), which cosmocc does not ship. Without `COSMOCC`, cosmocc
+3.9.2 is downloaded into `native/.cosmocc`.
+
+Output: `native/o/skinner.exe`. The build compiles `native/src` and those three Cosmopolitan files, and embeds
+`static/t1-families.json`, the interior names from `static/t1-buildings/*.json` and `tools/t1_shared_palettes.bin`;
+it then raises the PE stack reserve to 8 MiB (`scripts/pe-stack.sh`), because Cosmopolitan's 64 KiB default makes
+OpenGL driver threads overflow.
+
+## Use
+
+    skinner.exe [model.dts] [--library DIR] [--textures DIR] [--slot N=image]... [--view WxH] [--settings FILE]
+    skinner.exe --export-glb out.glb model.dts|.dis [--library DIR] [--textures DIR] [--slot N=image]... [--xform N=90xy]...
+                                                       (no window, no settings; --xform: slot N's turn 0/90/180/270, flips)
+    skinner.exe --export-obj out.zip model.dts|.dis [--library DIR] [--textures DIR] [--slot N=image]... [--xform N=90xy]...
+    skinner.exe --list DIR [--meta]                     (print the library scan; --meta adds each texture's size and hue)
+    skinner.exe --selftest OUTDIR model.dts [--slot N=image]... [--view WxH]
+    skinner.exe --selftest OUTDIR [--library DIR] [--settings FILE]
+    skinner.exe mission.mis                             (open a Tribes 1 mission as a map)
+    skinner.exe --map-dump mission.mis [--library BASE] (no window: volumes, placed objects, views, warnings,
+                                                         terrain size and array CRCs, terrain slots, the sun,
+                                                         each building's lightmap size and CRCs, its light
+                                                         animation, the haze, sky, stars, planets, lens flare
+                                                         bitmaps, weather, building shelters, point lights,
+                                                         spin and power clips)
+    skinner.exe --selftest OUTDIR mission.mis
+
+The library's Maps button lists its `.mis` files, loose or inside a zip (a downloaded map pack or zipped install),
+as "name · type", the type being the `$MDESC::Type` of the `.dsc` beside it, as the web Maps page labels them
+(`tools/import_t1_map.py`). In a library with more than one mod folder (the folder that holds `missions/`: `base`,
+`DeltaAirForce`; for a zip, the zip's name) the folder follows. Search by name, type or
+folder, filter by folder, and pick or step with
+Previous/Next to open one (in a map the arrow keys move the camera, so Up/Down do not step). Models switches back; each list keeps its own search and filter. `--list`
+prints them as `MIS` lines (name, folder, file, type).
+
+A mission (the Maps list, Open, a drop, or the command line) shows its objects in place, read from the mission's install: the
+nearest folder above it holding `base/` (the status says when there is none, and only the mission's own folders are
+searched). A mission inside a zip (`--map-dump "pack.zip|missions/X.mis"`; the web importer reads loose missions
+only) takes the zip's files beside it first (its own `.ted` terrain and volumes, read from the zip in memory), then
+the nearest `base/` above the zip, else the one above the library folder, else none (only the zip's own files).
+Drag to look, W/S/A/D to move, Space/Shift up and down, the wheel for
+speed, 1-9 for the observer views, as the web Maps page. The terrain repeats as the page draws it, with its baked
+light. Buildings carry lightmaps baked as the importer bakes them (the mission's relit instance, else the building's
+own lighting plus the sun); lights the game animates change as the game runs them, 67 ms at a time (the panel's
+Lights button holds them). Shapes, and buildings without a lightmap, take the mission's sun and ambient, per vertex;
+a shape's unshaded, transparent and translucent materials draw unlit, and a translucent one with an additive bitmap
+adds itself (the page does that only for shapes it converted into a pack). Lightmaps need GL 1.3 multitexture;
+without it buildings are sun-lit. The mission's sky (its dome panels, or its colour), stars and planets draw behind
+everything; the DarkStar haze fades the world into the haze colour out to the visible distance (the Fog button turns
+it off and moves the far edge out). Point lights and item glows light shapes per vertex and buildings and terrain per
+pixel, as the page does, at most 64; items that rotate spin, and powered shapes run their power animation. As in the
+game, a camera inside a building, in a room whose BSP leaf sees none of the building's box faces, draws only that
+building and the objects wholly inside its box: no terrain, sky or neighbouring buildings poking through the walls.
+
+A planet that asks for a lens flare gets the page's: `lensflare.dml`'s six bitmaps, eleven times over, strung from the sun through
+the view's centre and a wash of the sun's colour, fading as the sun leaves the centre, gone while a placed object or
+the terrain stands in front. The mission's rain or snow (its first `Snowfall`, when it shows) falls in a box around
+the camera as on the page: rain 2048 grey streaks x intensity, snow 1024 white flakes, drifting with its wind and
+taking the haze. Buildings keep it out as in the game: inside one, nothing falls in a room that sees none of the
+building's box faces, and elsewhere only from the way out the camera looks toward. The page's Weather list (other
+maps' and games' weather, storms, live intensity and wind) is not here.
+
+`SKINNER_NO_SHADERS=1` also draws maps without the shader: plain linear fog and no point lights.
+
+A model inside a volume is named `volume|member`, as `--list` prints it. `SKINNER_NO_MSAA=1` and
+`SKINNER_NO_SHADERS=1` turn those off; for tests, `SKINNER_NO_COMBINE=1` forces the plain GL 1.1 light,
+`SKINNER_NO_MULTITEXTURE=1` draws a map's buildings sun-lit as without GL 1.3, and
+`SKINNER_TEST_MSAA_FAIL=1` makes the multisample window fail so the plain one is used, and `SKINNER_TEST_VIEW=N`
+starts a map self-test from observer view N. `SKINNER_FRAMETIME=S` turns a map self-test into a frame timing: the
+window takes focus, and each observer view runs the live frame (tick, 3D view, panels, swap) for S seconds as the app
+paces it, then S seconds waiting for the GPU each frame. It prints the frame time, how far the pacing sleep
+overshoots, the work per frame and whether the window stayed in front, and saves each view as
+`frametime-viewN.png`.
+
+While something moves, frames are paced to a fixed 1/60 s schedule, so a late wake does not delay the frames after it.
+The app asks Windows for a 1 ms timer while it runs (`timeBeginPeriod`), so those sleeps are not rounded up to the
+default 15.6 ms period.
+
+`--selftest` shows the window without taking focus and drives it through the window's message queue, exiting
+non-zero on failure. With a model it saves the 3D view before and after the slot edits, checks an orbit drag and a
+wheel zoom, and exports `OUTDIR/export.glb`; then it clicks through the View tab (Light, Wire, X+90) and checks the
+camera views, the FOV boxes and slider (one undo step per drag), the background box, undo, a model move (export unchanged), Save PNG, the turntable and Reset
+all; then the Info tab, an OBJ export, a walk (mouse look, W, E, the wheel, Esc, undo, Shift+`) and fullscreen. With a
+library it types a model search, clicks a result, types a texture search, clicks a thumbnail, applies it, checks undo
+and redo and a texture copy transform, scrolls the list; then Similar size and hue, width ranges, a tag edit with undo
+and redo, and moving, renaming and deleting a family; steps Next through every model; and rescans with the progress
+screen forced on (saved as `busy.png`). Self-tests touch settings
+only with `--settings`, and refuse to edit tags or families unless `SKINNER_DATA_DIR` names a scratch folder.
+
+## Not ported yet
+
+Other games' importers and catalogs, the rest of the T1 map viewer (the Sky, Weather and Terrain lists, RPG zones and
+bots), notes, and Linux/macOS windowing (the window and GL layer is Win32 only).
+Compressed `.vol` members. A classic bitmap's palette comes from its volume's world, not from the mission that uses it
+(only the map importer knows that). Against the 1.40 PNGs of the same names it gives the same colours for every
+bitmap in world volumes and nearly all model textures (Entities 772/772, interiors 395/400); editor and HUD bitmaps
+(interface, edit, ted volumes) mostly match no palette.
+
+## Third-party code
+
+None is kept in this folder. Everything else comes from Cosmopolitan (ISC):
+
+- cosmocc's libc and libc++, including its zlib, and the UI font: the VGA console font in libcosmo
+  (`libc/vga/vga-font-default.c`, 8x13, drawn at 1x; the title at 2x).
+- Cosmopolitan's stb (`third_party/stb`: stb_image, stb_image_write, public domain/MIT, with Cosmopolitan's changes),
+  compiled from `COSMO_SRC`. Its inflate also reads deflated `.zip` entries.
+- `scripts/download-cosmocc.sh`, from Cosmopolitan.
