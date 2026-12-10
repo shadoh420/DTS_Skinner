@@ -49,7 +49,19 @@ extern "C" const char skinner_shared_palettes[], skinner_shared_palettes_end[];
 #define X(ret, name, args) ret(GLAPI_ *gl##name) args;
 GL_FUNCS(X)
 GL2_FUNCS(X)
+GL13_FUNCS(X)
 #undef X
+static bool gl13_load() {  // multitexture; false if either entry point is missing (checked once)
+  static int ok = -1;
+  if (ok < 0 && getenv("SKINNER_NO_MULTITEXTURE")) ok = 0;  // tests the sun-lit fallback for buildings
+  if (ok < 0) {
+    ok = 1;
+#define X(ret, name, args) ok = (*(void **)&gl##name = plat_gl("gl" #name)) && ok;
+    GL13_FUNCS(X)
+#undef X
+  }
+  return ok;
+}
 static bool gl2_load() {  // the optional shader entry points; false if any is missing
   bool ok = true;
 #define X(ret, name, args) ok = (*(void **)&gl##name = plat_gl("gl" #name)) && ok;
@@ -1437,9 +1449,14 @@ static bool mis_floats(const std::string &text, double *out, int count) {  // fl
 }
 // placement(): three.js column-major matrix for a mission position and DarkStar Euler rotation; file (x, y, z-up)
 // maps to viewer (x, z, -y), the basis the models use. rotation_rows: row k is where the object's k axis points.
-static void mis_placement(const double p[3], const double r[3], double m[16]) {
+static void mis_rows(const double r[3], double rows[3][3]) {
   double sx = sin(r[0]), sy = sin(r[1]), sz = sin(r[2]), cx = cos(r[0]), cy = cos(r[1]), cz = cos(r[2]);
-  double rows[3][3] = {{cy * cz - sy * sz * sx, cy * sz + sy * cz * sx, -cx * sy}, {-cx * sz, cx * cz, sx}, {sy * cz + cy * sz * sx, sy * sz - cy * cz * sx, cx * cy}};
+  double out[3][3] = {{cy * cz - sy * sz * sx, cy * sz + sy * cz * sx, -cx * sy}, {-cx * sz, cx * cz, sx}, {sy * cz + cy * sz * sx, sy * sz - cy * cz * sx, cx * cy}};
+  memcpy(rows, out, sizeof out);
+}
+static void mis_placement(const double p[3], const double r[3], double m[16]) {
+  double rows[3][3];
+  mis_rows(r, rows);
   auto viewer = [](const double *v, double *o, double s) { o[0] = s * v[0]; o[1] = s * v[2]; o[2] = s * -v[1]; };
   viewer(rows[0], m, 1);
   viewer(rows[2], m + 4, 1);
@@ -1819,6 +1836,294 @@ static std::vector<std::string> dml_names(const std::vector<uint8_t> &d) {  // i
   }
   return names;
 }
+
+// ---- building lightmaps: import_t1_map.read_lighting, light_colours, bake_lightmap ----
+static void py_slice(int64_t n, int64_t a, int64_t b, int64_t &lo, int64_t &hi) {  // Python's [a:b] bounds
+  auto f = [n](int64_t i) { if (i < 0) i += n; return std::max<int64_t>(0, std::min(n, i)); };
+  lo = f(a);
+  hi = std::max(lo, f(b));
+}
+struct Lighting {  // ITRLighting or ITRMissionLighting (.dil, version 6 or 7)
+  uint32_t build = 0;
+  int32_t shift = 0;
+  struct State { uint16_t c[4]; float time; int16_t count, first; };
+  struct Data { int16_t surface, slot; int32_t start; };
+  struct Light { int32_t count, first; float duration; uint32_t flags; };
+  struct Surface { int32_t value; uint8_t width, height, left, top; };
+  std::vector<State> states;
+  std::vector<Data> data;
+  std::vector<Light> lights;
+  std::vector<Surface> surfaces;
+  std::vector<uint8_t> maps;
+  std::vector<std::array<int32_t, 2>> nodes;  // Huffman tree: (branch on 1, branch on 0), negative = leaf
+  std::vector<uint32_t> leaves;
+  bool mission = false;
+  std::map<int32_t, int32_t> replaced;  // base map offset -> this file's map offset
+};
+static Lighting read_lighting(const std::vector<uint8_t> &d) {
+  auto bad = [] { return std::runtime_error("Unsupported interior lighting"); };
+  auto need = [&](size_t at, size_t n) { if (at + n > d.size() || at + n < at) throw bad(); };
+  Lighting L;
+  need(0, 10);
+  size_t size = d[8] | d[9] << 8;
+  need(10, size);
+  std::string kind((const char *)&d[10], size);
+  size_t at = 10 + size + (size & 1);
+  if (memcmp(d.data(), "PERS", 4) || (kind != "ITRLighting" && kind != "ITRMissionLighting")) throw bad();
+  need(at, 36);
+  int32_t version = s32_at(d, at);
+  if (version != 6 && version != 7) throw bad();
+  L.build = (uint32_t)s32_at(d, at + 4);
+  L.shift = s32_at(d, at + 8);
+  int32_t counts[5];
+  for (int k = 0; k < 5; k++) if ((counts[k] = s32_at(d, at + 16 + k * 4)) < 0) throw bad();
+  at += 36;
+  auto u16 = [&](size_t o) { return (uint16_t)(d[o] | d[o + 1] << 8); };
+  need(at, (size_t)counts[0] * 16);
+  for (int32_t i = 0; i < counts[0]; i++, at += 16) {
+    Lighting::State s;
+    for (int k = 0; k < 4; k++) s.c[k] = u16(at + k * 2);
+    s.time = f32_at(d, at + 8);
+    s.count = (int16_t)u16(at + 12);
+    s.first = (int16_t)u16(at + 14);
+    L.states.push_back(s);
+  }
+  need(at, (size_t)counts[1] * 8);
+  for (int32_t i = 0; i < counts[1]; i++, at += 8) L.data.push_back({(int16_t)u16(at), (int16_t)u16(at + 2), s32_at(d, at + 4)});
+  need(at, (size_t)counts[2] * 24);
+  for (int32_t i = 0; i < counts[2]; i++, at += 24) L.lights.push_back({s32_at(d, at + 8), s32_at(d, at + 12), f32_at(d, at + 16), (uint32_t)s32_at(d, at + 20)});
+  need(at, (size_t)counts[3] * 12);
+  for (int32_t i = 0; i < counts[3]; i++, at += 12) L.surfaces.push_back({s32_at(d, at), d[at + 8], d[at + 9], d[at + 10], d[at + 11]});
+  need(at, (size_t)counts[4]);
+  L.maps.assign(d.begin() + at, d.begin() + at + counts[4]);
+  at += counts[4];
+  need(at, 4);
+  at += 4 + (uint32_t)s32_at(d, at);  // light names
+  need(at, 1);
+  if (d[at++]) {
+    need(at, 8);
+    int32_t node_count = s32_at(d, at), leaf_count = s32_at(d, at + 4);
+    if (node_count < 0 || leaf_count < 0) throw bad();
+    at += 8;
+    need(at, (size_t)node_count * 8 + (size_t)leaf_count * 4);
+    for (int32_t i = 0; i < node_count; i++, at += 8) L.nodes.push_back({s32_at(d, at), s32_at(d, at + 4)});
+    for (int32_t i = 0; i < leaf_count; i++, at += 4) L.leaves.push_back((uint32_t)s32_at(d, at));
+  }
+  if (kind == "ITRMissionLighting") {
+    L.mission = true;
+    need(at, 4);
+    int32_t count = s32_at(d, at);
+    if (count < 0) throw bad();
+    size_t used = 0;
+    std::vector<uint8_t> pairs = lzh_expand(d, at + 4, (size_t)count * 8, &used);
+    at += 4 + used + (count == 0);  // an empty LZH stream is still one byte
+    for (int32_t i = 0; i < count; i++) L.replaced[s32_at(pairs, i * 8)] = s32_at(pairs, i * 8 + 4);
+  }
+  if (at != d.size()) throw bad();
+  return L;
+}
+// One surface light map's 4:4:4 texels: a packed colour, raw words or Huffman-coded words.
+static std::vector<uint16_t> light_colours(const Lighting &L, int index) {
+  if (index < 0 || index >= (int)L.surfaces.size()) throw std::runtime_error("light map index");
+  const auto &s = L.surfaces[index];
+  size_t n = (size_t)s.width * s.height;
+  if (s.value < 0) return std::vector<uint16_t>(n, (uint16_t)(s.value & 0xffff));
+  size_t start = (size_t)(s.value & ~0x40000000);
+  std::vector<uint16_t> out;
+  if (!(s.value & 0x40000000)) {
+    if (start + n * 2 > L.maps.size()) throw std::runtime_error("light map out of range");
+    for (size_t i = 0; i < n; i++) out.push_back((uint16_t)(L.maps[start + i * 2] | L.maps[start + i * 2 + 1] << 8));
+    return out;
+  }
+  size_t bit = start * 8;
+  for (size_t i = 0; i < n; i++) {
+    int64_t node = 0;
+    while (node >= 0) {
+      if (node >= (int64_t)L.nodes.size() || (bit >> 3) >= L.maps.size()) throw std::runtime_error("light map code out of range");
+      node = L.nodes[node][!(L.maps[bit >> 3] >> (bit & 7) & 1)];
+      bit++;
+    }
+    if (-node - 1 >= (int64_t)L.leaves.size()) throw std::runtime_error("light map code out of range");
+    out.push_back((uint16_t)(L.leaves[-node - 1] & 0xffff));
+  }
+  return out;
+}
+static uint16_t add_light(uint16_t c, int r, int g, int b) {  // saturating add of 4-bit channels
+  return (uint16_t)(std::min(15, (c >> 8 & 15) + r) << 8 | std::min(15, (c >> 4 & 15) + g) << 4 | std::min(15, (c & 15) + b));
+}
+struct Baked {
+  int w = 0, h = 0;
+  std::vector<uint8_t> rgb;     // the importer's atlas: mission light, the lights that never change, the sun
+  std::vector<float> uv;        // atlas coordinates per exported vertex, in export_interior's order
+  uint32_t crc_rgb = 0, crc_uv = 0;
+};
+// bake_lightmap for one placed interior. sun (may be empty): the 4-bit channels added to a face flagged as seen from
+// outside, given its file-space normal. The importer leaves lights the game animates out of the atlas for the page to
+// add as they change; with `first_states` each one's state at time 0 is added after the CRCs, as the page's step(0)
+// shows before any time passes.
+static Baked bake_lightmap(const dts::Dig &geo, const Lighting &base, const Lighting *mission,
+                           const std::function<std::array<int, 3>(const double *)> &sun, bool first_states) {
+  if (geo.build != base.build || (mission && mission->build != base.build) || geo.surfaces.size() != base.surfaces.size())
+    throw std::runtime_error("Interior lighting does not match its geometry");
+  static const std::map<int32_t, int32_t> none;
+  const auto &replaced = mission ? mission->replaced : none;
+  std::map<int32_t, int> targets;
+  if (mission)
+    for (size_t i = 0; i < mission->surfaces.size(); i++)
+      if (mission->surfaces[i].value >= 0) targets.emplace(mission->surfaces[i].value & ~0x40000000, (int)i);
+  auto states_of = [&](const Lighting::Light &l, int64_t &lo, int64_t &hi) { py_slice((int64_t)base.states.size(), l.first, (int64_t)l.first + l.count, lo, hi); };
+  auto data_of = [&](const Lighting::State &s, int64_t &lo, int64_t &hi) { py_slice((int64_t)base.data.size(), s.first, (int64_t)s.first + s.count, lo, hi); };
+  struct Slot { int c[3]; int32_t start; };
+  std::map<int, std::map<int, Slot>> slots;  // later state data replaces earlier in the same light-map slot
+  std::vector<const Lighting::Light *> animated;
+  for (auto &l : base.lights) {
+    int64_t lo, hi;
+    states_of(l, lo, hi);
+    bool animates = (l.flags & 1) && l.count > 1 && l.duration > 0;
+    if (animates && (l.flags & 4)) {  // a flicker light redraws every states[1].time; the game cannot run one where that is 0
+      if (hi - lo < 2) throw std::runtime_error("light states out of range");
+      animates = base.states[lo + 1].time > 0;
+    }
+    if (animates) animated.push_back(&l);
+    else if (l.count) {
+      if (hi <= lo) throw std::runtime_error("light states out of range");
+      const auto &s = base.states[lo];
+      int64_t a, b;
+      data_of(s, a, b);
+      for (int64_t k = a; k < b; k++) {
+        const auto &e = base.data[k];
+        slots[e.surface][e.slot] = {{(s.c[0] + 128) >> 8 & 255, (s.c[1] + 128) >> 8 & 255, (s.c[2] + 128) >> 8 & 255}, e.start};
+      }
+    }
+  }
+  struct Cell { int index, w, h; std::vector<uint16_t> c; };
+  std::vector<Cell> cells;
+  for (size_t index = 0; index < geo.surfaces.size(); index++) {
+    const auto &sf = geo.surfaces[index];
+    if (sf.num_verts < 3) continue;  // not exported
+    const auto &bs = base.surfaces[index];
+    if (!(bs.width * bs.height)) { cells.push_back({(int)index, 1, 1, {0xfff}}); continue; }  // surfaces the game does not draw
+    const Lighting *source = &base;
+    int at = (int)index;
+    if (bs.value >= 0 && replaced.count(bs.value & ~0x40000000)) {
+      auto t = targets.find(replaced.at(bs.value & ~0x40000000));
+      if (t == targets.end()) throw std::runtime_error("mission light map missing");
+      source = mission;
+      at = t->second;
+      if (mission->surfaces[at].width != bs.width || mission->surfaces[at].height != bs.height) throw std::runtime_error("Mission light map does not match its surface");
+    }
+    std::vector<uint16_t> c = light_colours(*source, at);
+    auto it = slots.find((int)index);
+    if (it != slots.end())
+      for (auto &[slot, s] : it->second) {
+        if (s.start < 0) continue;
+        int64_t lo, hi;
+        py_slice((int64_t)base.maps.size(), s.start, (int64_t)s.start + c.size(), lo, hi);
+        for (int64_t p = lo; p < hi; p++) {
+          int i = base.maps[p];
+          if (i >= 16) c[p - lo] = add_light(c[p - lo], s.c[0] * i >> 12, s.c[1] * i >> 12, s.c[2] * i >> 12);
+        }
+      }
+    if (sun && (sf.flags & 0x40)) {
+      if (sf.plane >= (int)geo.planes.size()) throw std::runtime_error("plane out of range");
+      const auto &pl = geo.planes[sf.plane];
+      int side = sf.flags & 0x80 ? 1 : -1;
+      double n[3] = {(double)pl[0] * side, (double)pl[1] * side, (double)pl[2] * side};
+      std::array<int, 3> add = sun(n);
+      for (auto &v : c) v = add_light(v, add[0], add[1], add[2]);
+    }
+    cells.push_back({(int)index, bs.width, bs.height, std::move(c)});
+  }
+  if (cells.empty()) throw std::runtime_error("Interior has no surfaces");
+  if (base.shift < 0 || base.shift > 30) throw std::runtime_error("bad light map scale");
+  // Shelf packing, tallest first, into the smallest power-of-two width that is not taller than wide.
+  std::stable_sort(cells.begin(), cells.end(), [](const Cell &a, const Cell &b) { return a.h > b.h; });
+  int64_t widest = 0, area = 0;
+  for (auto &c : cells) { widest = std::max<int64_t>(widest, c.w + 2); area += (int64_t)(c.w + 2) * (c.h + 2); }
+  int64_t root = (int64_t)sqrtl((long double)area);  // math.isqrt
+  while (root * root > area) root--;
+  while ((root + 1) * (root + 1) <= area) root++;
+  int64_t want = std::max(widest, root), width = 1;
+  while (width < want) width *= 2;
+  std::map<int, std::pair<int, int>> placed;
+  int64_t height;
+  for (;;) {
+    int64_t x = 0, y = 0, row = 0;
+    placed.clear();
+    for (auto &c : cells) {
+      if (x + c.w + 2 > width) { x = 0; y += row; row = 0; }
+      placed[c.index] = {(int)x + 1, (int)y + 1};
+      x += c.w + 2;
+      row = std::max<int64_t>(row, c.h + 2);
+    }
+    height = y + row;
+    if (height <= width) break;
+    width *= 2;
+  }
+  Baked out;
+  out.w = (int)width;
+  out.h = (int)height;
+  auto paint = [&](const Cell &c) {  // the cell and a gutter of its repeated edge texels
+    auto [px, py] = placed[c.index];
+    for (int v = -1; v <= c.h; v++)
+      for (int u = -1; u <= c.w; u++) {
+        uint16_t t = c.c[(size_t)std::max(0, std::min(c.h - 1, v)) * c.w + std::max(0, std::min(c.w - 1, u))];
+        uint8_t *o = &out.rgb[((size_t)(py + v) * width + px + u) * 3];
+        o[0] = (uint8_t)((t >> 8 & 15) * 17); o[1] = (uint8_t)((t >> 4 & 15) * 17); o[2] = (uint8_t)((t & 15) * 17);
+      }
+  };
+  out.rgb.assign((size_t)width * height * 3, 0);
+  for (auto &c : cells) paint(c);
+  double scale = (double)(1 << base.shift);
+  for (size_t index = 0; index < geo.surfaces.size(); index++) {
+    const auto &sf = geo.surfaces[index];
+    if (sf.num_verts < 3) continue;
+    const auto &bs = base.surfaces[index];
+    int64_t lo, hi;
+    py_slice((int64_t)geo.verts.size(), sf.vert_id, (int64_t)sf.vert_id + sf.num_verts, lo, hi);
+    for (int64_t k = lo; k < hi; k++) {
+      int t = geo.verts[k].second;
+      if (t >= (int)geo.p2.size()) throw std::runtime_error("texture point out of range");
+      double u = geo.p2[t][0], v = geo.p2[t][1], left = bs.left, top = bs.top;
+      if (!(bs.width * bs.height)) u = v = left = top = 0;
+      out.uv.push_back((float)((placed[(int)index].first + (u * (sf.tsx + 1) + left) / scale + .5) / width));
+      out.uv.push_back((float)((placed[(int)index].second + (v * (sf.tsy + 1) + top) / scale + .5) / height));
+    }
+  }
+  out.crc_rgb = crc32_of(out.rgb);
+  out.crc_uv = crc32_of(std::vector<uint8_t>((const uint8_t *)out.uv.data(), (const uint8_t *)(out.uv.data() + out.uv.size())));
+  if (!first_states) return out;
+  // ponytail: animated lights frozen at their time-0 state (viewer.js step(0)); step 4 runs them.
+  std::map<int, const Cell *> by_index;
+  for (auto &c : cells) if (c.w * c.h && (base.surfaces[c.index].width * base.surfaces[c.index].height)) by_index[c.index] = &c;
+  std::map<int, Cell> lit;
+  for (auto *l : animated) {
+    int64_t lo, hi;
+    states_of(*l, lo, hi);
+    if (hi - lo < 2) continue;
+    const auto &s0 = base.states[lo], &s1 = base.states[lo + 1];
+    double span = s1.time - s0.time, mix = (l->flags & 4) ? 0 : span ? (0 - s0.time) / span : 1;
+    int colour[3];
+    for (int k = 0; k < 3; k++) colour[k] = (int)floor((s0.c[k] + (s1.c[k] - s0.c[k]) * mix) / 256 + .5) & 255;
+    int64_t a, b;
+    data_of(s0, a, b);
+    for (int64_t k = a; k < b; k++) {
+      const auto &e = base.data[k];
+      auto cell = by_index.find(e.surface);
+      if (e.start < 0 || cell == by_index.end()) continue;
+      size_t n = (size_t)cell->second->w * cell->second->h;
+      if ((size_t)e.start + n > base.maps.size()) continue;
+      if (*std::max_element(base.maps.begin() + e.start, base.maps.begin() + e.start + n) < 16) continue;
+      Cell &c = lit.emplace(e.surface, *cell->second).first->second;
+      for (size_t p = 0; p < n; p++) {
+        int i = base.maps[e.start + p];
+        if (i >= 16) c.c[p] = add_light(c.c[p], colour[0] * i >> 12, colour[1] * i >> 12, colour[2] * i >> 12);
+      }
+    }
+  }
+  for (auto &[index, c] : lit) paint(c);
+  return out;
+}
 struct MapTerrain {
   bool ok = false;
   TIndex index;
@@ -1829,17 +2134,30 @@ struct MapTerrain {
   unsigned list = 0;               // the tile's draw, compiled once and called per tile
 };
 
-struct MapTex { unsigned id = 0; int mode = 0; bool missing = false, blank = false; };  // mode: 0 opaque, 1 keyed, 2 blended
+// mode: 0 opaque, 1 keyed, 2 blended. cut: three's alphaTest (texels under it are dropped; 0 none). unlit: a shape's
+// TS flags draw it without the sun (0x100 unshaded, 0x1000 transparent, 0x2000 translucent); add: translucent with an
+// additive bitmap, which adds itself.
+struct MapTex { unsigned id = 0; int mode = 0; float cut = 0; bool missing = false, blank = false, unlit = false, add = false; };
 struct MapPart {
   std::string shape;  // lowercase stem
   bool interior = false, ok = false;
   dts::Model model;
-  std::vector<float> v, uv;
+  std::vector<float> v, uv, n;
   std::vector<uint32_t> idx;        // merged: one run per material, as the viewer draws
   std::vector<dts::Group> runs;
   std::vector<MapTex> tex;
 };
-struct MapObject { std::string name, cls, shape, datablock; bool interior = false; int entity = 0, part = -1; double m[16]; };
+struct MapObject {
+  std::string name, cls, shape, datablock, file;  // file: an interior's placed .dis (name.N.dis: the mission's lit instance)
+  bool interior = false;
+  int entity = 0, part = -1;
+  double m[16], rot[3] = {0, 0, 0};  // rot: the mission's DarkStar Euler rotation
+  Baked lm;                           // a building's lightmap atlas (lm.w 0: none, drawn sun-lit)
+  std::string light_from;             // the .dis it was baked from
+  char light_mode = 0;                // m: the mission's relit instance, s: own lighting + sun, b: own lighting (linked)
+  unsigned light_tex = 0;
+};
+struct MapSun { double azimuth = 0, incidence = 45, intensity[3] = {.6, .6, .6}, ambient[3] = {.4, .4, .4}; };
 struct MapScene {
   bool on = false;
   std::string path, name;
@@ -1851,6 +2169,7 @@ struct MapScene {
   bool view_fallback = false;  // no observer drop points: a view above the objects (the importer uses the terrain top)
   std::vector<MapPart> parts;
   MapTerrain terrain;
+  MapSun sun;
   struct Px { int w = 0, h = 0; std::vector<unsigned char> px; };
   std::map<int, Px> terrain_px;  // decoded terrain textures by slot, until uploaded
   size_t triangles = 0;
@@ -1859,6 +2178,21 @@ struct MapScene {
   double speed = 40, fov = 90;  // the map page's start speed and field of view
 } M;
 
+// import_t1_map.bitmap_attributes: a PBMP's head flags (BMA_*: 1 transparent, 4 translucent, 16 additive), else 0.
+static uint32_t pbmp_attributes(const std::vector<uint8_t> &d) {
+  if (d.size() < 4 || memcmp(d.data(), "PBMP", 4)) return 0;
+  uint32_t flags = 0;
+  for (size_t o = 8; o + 8 <= d.size();) {
+    size_t n = le32(&d[o + 4]), len = std::min(n, d.size() - (o + 8));
+    if (!memcmp(&d[o], "head", 4)) {  // a later head chunk replaces an earlier one, as the dict keeps
+      flags = 0;
+      for (size_t k = 16; k < std::min<size_t>(20, len); k++) flags |= (uint32_t)d[o + 8 + k] << ((k - 16) * 8);
+    }
+    if (n > d.size()) break;
+    o += 8 + n;
+  }
+  return flags;
+}
 // import_mission's texture(): NAME.png, else NAME.bmp, from the mission's files, in the mission's palette.
 static unsigned char *map_texture(MapScene &s, const std::string &name, bool alpha, int *w, int *h) {
   const MisPal *was = mission_pal;
@@ -2020,6 +2354,7 @@ static void load_mission(MapScene &s, const std::string &path, const std::string
       }
       o.shape = f;
       o.interior = true;
+      o.file = n.get("filename");
     } else {
       auto it = shapes.find(lower(n.get("datablock")));
       o.shape = it != shapes.end() && !it->second.empty() ? it->second : path_stem(n.get("shapefile"));
@@ -2030,7 +2365,51 @@ static void load_mission(MapScene &s, const std::string &path, const std::string
     o.datablock = n.get("datablock");
     o.entity = (int)entity;
     std::copy(m, m + 16, o.m);
+    std::copy(r, r + 3, o.rot);
     s.objects.push_back(o);
+  }
+  // The sun, as import_mission: a shadow-casting planet, else a directional SimLight shining along its aim. Every
+  // light's ambient is added to the scene's (SimLightSet::getSceneLighting), the directional one's only with a planet.
+  {
+    const MisNode *planet = nullptr, *light = nullptr;
+    for (auto &it : items) {
+      if (!planet && it.node->cls == "planet" && lower(it.node->get("castshadows")) == "true") planet = it.node;
+      if (!light && it.node->cls == "simlight" && it.node->get("type") == "1") light = it.node;
+    }
+    auto number = [](const std::string &t, double fallback) {  // float(): a number with spaces around it
+      char *end;
+      double v = strtod(t.c_str(), &end);
+      while (*end && space_char(*end)) end++;
+      return end == t.c_str() || *end ? fallback : v;
+    };
+    MapSun &sun = s.sun;
+    std::vector<std::array<double, 3>> ambient;
+    for (auto &it : items)
+      if (it.node->cls == "simlight" && (planet || it.node != light)) {
+        std::array<double, 3> a;
+        if (mis_floats(it.node->get("ambient", "0 0 0"), a.data(), 3)) ambient.push_back(a);
+        else s.warnings.push_back("Light " + it.node->name + ": bad ambient");  // the importer stops here
+      }
+    std::string intensity = ".6 .6 .6", amb = ".4 .4 .4";
+    if (planet) {
+      sun.azimuth = number(planet->get("azimuth", "0"), 0);
+      sun.incidence = number(planet->get("incidence", "45"), 45);
+      intensity = planet->get("intensity", "0.6 0.6 0.6");
+      amb = planet->get("ambient", "0.4 0.4 0.4");
+    } else if (light) {
+      double a[3] = {0, 0, -1};
+      if (!mis_floats(light->get("aim", "0 0 -1"), a, 3)) s.warnings.push_back("Sun: bad aim");
+      double len = std::hypot(a[0], a[1], a[2]);
+      sun.azimuth = a[0] || a[1] ? atan2(-a[1], -a[0]) * (180.0 / M_PI) - 90 : 0;
+      sun.incidence = asin(std::max(-1.0, std::min(1.0, -a[2] / (len ? len : 1)))) * (180.0 / M_PI);
+      intensity = light->get("color", "0.6 0.6 0.6");
+      amb = light->get("ambient", "0.4 0.4 0.4");
+    }
+    if (!mis_floats(intensity, sun.intensity, 3) || !mis_floats(amb, sun.ambient, 3)) {
+      s.warnings.push_back("Sun: bad intensity or ambient");
+      sun = MapSun();
+    }
+    for (auto &a : ambient) for (int k = 0; k < 3; k++) sun.ambient[k] += a[k];
   }
   // Each distinct shape once: a DIS with its DML/DIG from the mission's files, or a DTS (export_model's pose).
   std::map<std::string, int> part_of;
@@ -2065,6 +2444,71 @@ static void load_mission(MapScene &s, const std::string &path, const std::string
     if (o.part >= 0) s.triangles += s.parts[o.part].model.indices.size() / 3;
   }
   for (auto &m : missing) s.warnings.push_back("No model for " + m);
+  // import_mission lightmap(): the mission's lit instance (name.N.dis), else the building's own .dis with the sun on
+  // faces seen from outside; any failure tries the next, and none leaves the building sun-lit like a shape.
+  double turn = (s.sun.azimuth + 90) * (M_PI / 180.0), climb = std::max(-89.0, std::min(89.0, s.sun.incidence)) * (M_PI / 180.0);
+  const double toward[3] = {cos(climb) * cos(turn), cos(climb) * sin(turn), sin(climb)};  // file space
+  std::set<std::string> unlit;
+  for (auto &o : s.objects) {
+    if (!o.interior || o.part < 0) continue;
+    busy("Lighting " + s.name + " buildings", &o - s.objects.data(), s.objects.size());
+    double rows[3][3];
+    mis_rows(o.rot, rows);
+    auto sunlight = [&](const double *n) {
+      double sum = 0;
+      for (int axis = 0; axis < 3; axis++) sum += (n[0] * rows[0][axis] + n[1] * rows[1][axis] + n[2] * rows[2][axis]) * toward[axis];
+      double facing = (1 + sum) / 2;
+      std::array<int, 3> c = {0, 0, 0};
+      if (facing > 0)
+        for (int k = 0; k < 3; k++) c[k] = std::min(15, (int)(std::max(0.0, s.sun.ambient[k] + s.sun.intensity[k] * facing) * 16));
+      return c;
+    };
+    for (const std::string &candidate : {o.file, o.shape + ".dis"}) {
+      try {
+        auto need = [&](const std::string &name) {
+          std::vector<uint8_t> b;
+          if (!s.files.read(name, b)) throw std::runtime_error("missing " + name);
+          return b;
+        };
+        dts::Dis dis = dts::read_dis(need(candidate));
+        if (dis.lods.empty()) throw std::runtime_error("no detail levels");
+        const dts::Dis::Lod *lod = &dis.lods[0];  // max(lods, key=min_pixels): the first of the largest
+        for (auto &l : dis.lods) if (l.min_pixels > lod->min_pixels) lod = &l;
+        auto name = [&](uint32_t offset) {
+          size_t end = offset <= dis.names.size() ? dis.names.find('\0', offset) : std::string::npos;
+          if (end == std::string::npos) throw std::runtime_error("bad name offset");
+          return dis.names.substr(offset, end - offset);
+        };
+        if (lod->light_state >= dis.lod_lights.size()) throw std::runtime_error("bad light state");
+        std::string lit = name(dis.lod_lights[lod->light_state]);
+        Lighting base = read_lighting(need(lit)), mission;
+        bool relit = base.mission;
+        if (relit) {  // name-<state><lod><light state>-<instance>.dil replaces maps of the building's own name-<...>.dil
+          mission = std::move(base);
+          size_t last = lit.rfind('-'), prev = last == std::string::npos || !last ? std::string::npos : lit.rfind('-', last - 1);
+          std::string own = lit;
+          if (prev != std::string::npos && last - prev > 1 &&
+              std::all_of(lit.begin() + prev + 1, lit.begin() + last, [](char c) { return c >= '0' && c <= '9'; }))
+            own = lit.substr(0, last) + ".dil";
+          base = read_lighting(need(own));
+        }
+        dts::Dig geo = dts::read_dig(need(name(lod->geometry)));
+        bool sun = !relit && !dis.linked;
+        Baked b = bake_lightmap(geo, base, relit ? &mission : nullptr, sun ? std::function<std::array<int, 3>(const double *)>(sunlight) : nullptr, true);
+        if (b.uv.size() / 2 != s.parts[o.part].model.vertices.size() / 3) continue;  // the model is of other geometry
+        o.lm = std::move(b);
+        o.light_from = candidate;
+        o.light_mode = relit ? 'm' : sun ? 's' : 'b';
+        break;
+      } catch (const std::exception &) {}  // the interior readers are tolerant of stock files only: try the next
+    }
+    if (!o.lm.w) unlit.insert(lower(o.shape));
+  }
+  if (!unlit.empty()) {
+    std::string list;
+    for (auto &u : unlit) list += (list.empty() ? "" : ", ") + u;
+    s.warnings.push_back("No lightmap, plain sun shading instead: " + list);
+  }
   if (!s.objects.empty()) {
     s.ground = INFINITY;
     s.lo[0] = s.lo[1] = INFINITY;
@@ -2095,6 +2539,24 @@ static void load_mission(MapScene &s, const std::string &path, const std::string
     std::copy(m, m + 16, a.begin());
     s.views.push_back(a);
   }
+}
+
+// three.js computeVertexNormals: area-weighted face normals (C-B) x (A-B), summed per index, normalised.
+static std::vector<float> vertex_normals(const std::vector<float> &v, const std::vector<uint32_t> &ix) {
+  std::vector<double> n(v.size(), 0.0);
+  for (size_t i = 0; i + 2 < ix.size(); i += 3) {
+    const float *a = &v[ix[i] * 3], *b = &v[ix[i + 1] * 3], *c = &v[ix[i + 2] * 3];
+    double cb[3] = {(double)c[0] - b[0], (double)c[1] - b[1], (double)c[2] - b[2]}, ab[3] = {(double)a[0] - b[0], (double)a[1] - b[1], (double)a[2] - b[2]};
+    double f[3] = {cb[1] * ab[2] - cb[2] * ab[1], cb[2] * ab[0] - cb[0] * ab[2], cb[0] * ab[1] - cb[1] * ab[0]};
+    for (int k = 0; k < 3; k++)
+      for (int j = 0; j < 3; j++) n[ix[i + k] * 3 + j] += f[j];
+  }
+  std::vector<float> out(n.size());
+  for (size_t i = 0; i < n.size(); i += 3) {
+    double l = sqrt(n[i] * n[i] + n[i + 1] * n[i + 1] + n[i + 2] * n[i + 2]);
+    for (int k = 0; k < 3; k++) out[i + k] = (float)(l ? n[i + k] / l : n[i + k]);
+  }
+  return out;
 }
 
 static void frame_model() {  // skinner.js frameModel: the chosen view's direction, aimed at the model's position
@@ -2169,21 +2631,7 @@ static bool open_model(const std::string &path, const std::string &texdir) {
   V.verts.resize(p.size());
   for (size_t i = 0; i < p.size(); i++) V.verts[i] = (float)(p[i] - c[i % 3]);
   V.uvs.assign(V.doc.pose.uvs.begin(), V.doc.pose.uvs.end());
-  // three.js computeVertexNormals: area-weighted face normals (C-B) x (A-B), summed per index, normalised.
-  const auto &ix = V.doc.pose.indices;
-  std::vector<double> n(V.verts.size(), 0.0);
-  for (size_t i = 0; i + 2 < ix.size(); i += 3) {
-    const float *a = &V.verts[ix[i] * 3], *b = &V.verts[ix[i + 1] * 3], *c = &V.verts[ix[i + 2] * 3];
-    double cb[3] = {(double)c[0] - b[0], (double)c[1] - b[1], (double)c[2] - b[2]}, ab[3] = {(double)a[0] - b[0], (double)a[1] - b[1], (double)a[2] - b[2]};
-    double f[3] = {cb[1] * ab[2] - cb[2] * ab[1], cb[2] * ab[0] - cb[0] * ab[2], cb[0] * ab[1] - cb[1] * ab[0]};
-    for (int v = 0; v < 3; v++)
-      for (int k = 0; k < 3; k++) n[ix[i + v] * 3 + k] += f[k];
-  }
-  V.norms.resize(n.size());
-  for (size_t i = 0; i < n.size(); i += 3) {
-    double l = sqrt(n[i] * n[i] + n[i + 1] * n[i + 1] + n[i + 2] * n[i + 2]);
-    for (int k = 0; k < 3; k++) V.norms[i + k] = (float)(l ? n[i + k] / l : n[i + k]);
-  }
+  V.norms = vertex_normals(V.verts, V.doc.pose.indices);
   V.slot = 0;
   V.slot_scroll = 0;
   V.loaded = true;
@@ -2903,6 +3351,7 @@ static unsigned lit_program(int *u_light) {
 static void free_map() {
   for (auto &p : M.parts) for (auto &t : p.tex) if (t.id) glDeleteTextures(1, &t.id);
   for (auto &[slot, id] : M.terrain.tex) if (id) glDeleteTextures(1, &id);
+  for (auto &o : M.objects) if (o.light_tex) glDeleteTextures(1, &o.light_tex);
   if (M.terrain.list) glDeleteLists(M.terrain.list, 1);
   M = MapScene();
 }
@@ -3003,19 +3452,42 @@ static void upload_map(MapScene &s) {
     for (size_t k = 0; k < p.tex.size(); k++) {
       const std::string &name = m.material_textures[k];
       MapTex &t = p.tex[k];
+      // viewer.js: a shape's TS flags draw transparent (0x1000) colour-keyed with depth and translucent (0x2000)
+      // blended without; a model without flags (the interiors) is blended when its texture has alpha.
+      uint32_t flags = k < m.material_flags.size() ? m.material_flags[k] : 0;
+      bool flagged = !m.material_flags.empty();
+      t.mode = flagged ? (flags & 0x2000 ? 2 : flags & 0x1000 ? 1 : 0) : 0;
+      t.cut = flagged && (flags & 0x1000) ? .5f : 0;
+      t.unlit = flagged && (flags & 0x3100);
+      std::vector<uint8_t> bmp;  // import_mission marks an additive bitmap (BMA_ADDITIVE) 0x10000
+      t.add = (flags & 0x2000) && !name.empty() && s.files.read(path_stem(name) + ".bmp", bmp) && (pbmp_attributes(bmp) & 16);
       if (name.empty() || name[0] == '[') { t.blank = true; continue; }
       int w, h;
       unsigned char *px = map_texture(s, name, !p.interior, &w, &h);  // shapes keep their colour key; buildings stay as baked
       if (!px) { t.missing = true; continue; }
       bool alpha = false;
       for (int i = 0; i < w * h && !alpha; i++) alpha = px[i * 4 + 3] < 255;
+      if (!flagged && alpha) { t.mode = 2; t.cut = .02f; }
       t.id = upload_mip(px, w, h);
       free(px);
-      // viewer.js: a shape's TS flags draw transparent (0x1000) colour-keyed with depth and translucent (0x2000)
-      // blended without; a model without flags (the interiors) is blended when its texture has alpha.
-      uint32_t flags = k < m.material_flags.size() ? m.material_flags[k] : 0;
-      t.mode = !m.material_flags.empty() ? (flags & 0x2000 ? 2 : flags & 0x1000 ? 1 : 0) : alpha ? 2 : 0;
     }
+    p.n = vertex_normals(p.v, p.idx);
+  }
+  // Building lightmaps: linear, no mip levels (they would bleed between atlas cells), as the page loads them. The
+  // atlas is padded to a power-of-two height for GL 1.x, its coordinates scaled to match.
+  for (auto &o : s.objects) {
+    if (!o.lm.w || !gl13_load()) continue;
+    int h2 = 1;
+    while (h2 < o.lm.h) h2 *= 2;
+    std::vector<unsigned char> rgba((size_t)o.lm.w * h2 * 4, 0);
+    for (size_t i = 0; i < (size_t)o.lm.w * o.lm.h; i++) { memcpy(&rgba[i * 4], &o.lm.rgb[i * 3], 3); rgba[i * 4 + 3] = 255; }
+    o.light_tex = upload(rgba.data(), o.lm.w, h2);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    for (size_t i = 1; i < o.lm.uv.size(); i += 2) o.lm.uv[i] = (float)(o.lm.uv[i] * o.lm.h / h2);
+    o.lm.rgb = {};
   }
 }
 static void map_view(int i) {  // viewer.js showViewpoint: the camera at the view, its yaw and pitch (Euler YXZ), no roll
@@ -3133,8 +3605,30 @@ static void draw_map(int h) {
     glEnd();
   }
   glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+  // The sun, as the page's AmbientLight and DirectionalLight (three r149's legacy lights: texture x colour x (ambient +
+  // sun x n.l)), on what has no lightmap: per vertex here, both faces lit (DoubleSide). GL_POSITION goes through the
+  // modelview, so the view alone is loaded for it.
+  // ponytail: GL clamps ambient + sun at 1 before the texture, three does not; texture combine x2 if a map passes 1.
+  {
+    double id[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    load(id);
+    double turn = M.sun.azimuth * M_PI / 180, climb = std::max(-89.0, std::min(89.0, M.sun.incidence)) * M_PI / 180;
+    float dir[4] = {(float)(-sin(turn) * cos(climb)), (float)sin(climb), (float)(-cos(turn) * cos(climb)), 0}, none[4] = {0, 0, 0, 1}, two[1] = {1};
+    float dif[4] = {(float)M.sun.intensity[0], (float)M.sun.intensity[1], (float)M.sun.intensity[2], 1};
+    float amb[4] = {(float)M.sun.ambient[0], (float)M.sun.ambient[1], (float)M.sun.ambient[2], 1};
+    glLightfv(GL_LIGHT0, GL_POSITION, dir);
+    glLightfv(GL_LIGHT0, GL_DIFFUSE, dif);
+    glLightfv(GL_LIGHT0, GL_AMBIENT, none);
+    glLightModelfv(GL_LIGHT_MODEL_AMBIENT, amb);
+    glLightModelfv(GL_LIGHT_MODEL_TWO_SIDE, two);
+    glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);
+    glEnable(GL_COLOR_MATERIAL);
+    glEnable(GL_LIGHT0);
+  }
+  auto unit = [](unsigned u) { glActiveTexture(u); glClientActiveTexture(u); };
   glEnableClientState(GL_VERTEX_ARRAY);
   glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+  glEnableClientState(GL_NORMAL_ARRAY);
   for (int pass = 0; pass < 2; pass++) {  // opaque and colour-keyed, then blended without depth writes
     if (pass) {
       glEnable(GL_BLEND);
@@ -3144,8 +3638,9 @@ static void draw_map(int h) {
     for (auto &o : M.objects) {
       if (o.part < 0) {
         if (pass) continue;
-        load(o.m);  // viewer.js: a 4 x 4 x 4 magenta box standing on the object's origin
+        load(o.m);  // viewer.js: a 4 x 4 x 4 magenta box standing on the object's origin, unlit
         glDisable(GL_TEXTURE_2D);
+        glDisable(GL_LIGHTING);
         glDisableClientState(GL_VERTEX_ARRAY);
         glDisableClientState(GL_TEXTURE_COORD_ARRAY);
         glColor4ub(0xcc, 0, 0xcc, 255);
@@ -3165,24 +3660,47 @@ static void draw_map(int h) {
       load(o.m);
       glVertexPointer(3, GL_FLOAT, 0, p.v.data());
       glTexCoordPointer(2, GL_FLOAT, 0, p.uv.data());
+      glNormalPointer(GL_FLOAT, 0, p.n.data());
+      bool lightmap = o.light_tex != 0;  // viewer.js: texture x lightmap, which already holds the sun; no scene lights
+      if (lightmap) {
+        unit(GL_TEXTURE1);
+        glEnable(GL_TEXTURE_2D);
+        glBindTexture(GL_TEXTURE_2D, o.light_tex);
+        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+        glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+        glTexCoordPointer(2, GL_FLOAT, 0, o.lm.uv.data());
+        unit(GL_TEXTURE0);
+      }
       for (auto &run : p.runs) {
         const MapTex &t = p.tex[run.material];
         if ((t.mode == 2) != (pass == 1)) continue;
+        if (!lightmap && !t.unlit) glEnable(GL_LIGHTING);
+        else glDisable(GL_LIGHTING);
         if (t.id) { glEnable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D, t.id); glColor4f(1, 1, 1, 1); }
         else { glDisable(GL_TEXTURE_2D); if (t.missing) glColor4ub(0xcc, 0, 0xcc, 255); else glColor4ub(0x99, 0x99, 0x99, 255); }
-        if (t.mode == 1) { glEnable(GL_ALPHA_TEST); glAlphaFunc(GL_GREATER, .5f); }
-        else if (t.mode == 2) { glEnable(GL_ALPHA_TEST); glAlphaFunc(GL_GREATER, 0); }
+        if (t.cut > 0) { glEnable(GL_ALPHA_TEST); glAlphaFunc(GL_GEQUAL, t.cut); }  // three: discard when alpha < alphaTest
+        if (t.add) glBlendFunc(GL_ONE, GL_ONE);
         glDrawElements(GL_TRIANGLES, run.count, GL_UNSIGNED_INT, p.idx.data() + run.start);
+        if (t.add) glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glDisable(GL_ALPHA_TEST);
+      }
+      if (lightmap) {  // the terrain, the panels and the model view all run on unit 0 alone
+        unit(GL_TEXTURE1);
+        glDisable(GL_TEXTURE_2D);
+        glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+        unit(GL_TEXTURE0);
       }
     }
   }
+  glDisable(GL_LIGHTING);
+  glDisable(GL_COLOR_MATERIAL);
   glDisable(GL_BLEND);
   glDepthMask(1);
   glDisable(GL_TEXTURE_2D);
   glDisable(GL_DEPTH_TEST);
   glDisableClientState(GL_VERTEX_ARRAY);
   glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+  glDisableClientState(GL_NORMAL_ARRAY);
 }
 
 static void draw_scene(int h) {
@@ -3795,7 +4313,7 @@ static void draw_map_panel(int x, int y, int w, int h) {
   y += 22;
   if (button(x, y, w, 28, "Close map", true, "Leave the map; the model open before comes back.")) { close_map(); return; }
   y += 36;
-  y = text_wrapped(x, y, w, "Drag in the view to look. W/S/A/D move, Space up, Shift down. Not drawn yet: building and shape lighting, sky, fog.", 0x7d8a92, h - 40) + 8;
+  y = text_wrapped(x, y, w, "Drag in the view to look. W/S/A/D move, Space up, Shift down. Not drawn yet: point lights, sky, fog, animation.", 0x7d8a92, h - 40) + 8;
   if (!M.warnings.empty()) {
     text(x, y, std::to_string(M.warnings.size()) + " warning" + (M.warnings.size() == 1 ? "" : "s"), 0xefb987, w);
     y += 20;
@@ -4098,6 +4616,14 @@ static int run(int argc, char **argv) {
       for (int slot : slots)
         printf("S\t%d\t%s\t%d\n", slot, slot < (int)t.names.size() ? t.names[slot].c_str() : "", (int)M.terrain_px.count(slot));
     }
+    const MapSun &sun = M.sun;
+    printf("G\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\n", sun.azimuth, sun.incidence, sun.intensity[0], sun.intensity[1], sun.intensity[2],
+           sun.ambient[0], sun.ambient[1], sun.ambient[2]);
+    for (auto &o : M.objects)  // building lightmaps: the importer's atlas (before animated lights) and coordinates as CRCs
+      if (o.interior && o.part >= 0) {
+        if (!o.lm.w) printf("L\t%d\t-\n", o.entity);
+        else printf("L\t%d\t%s\t%c\t%d\t%d\t%08x\t%08x\n", o.entity, o.light_from.c_str(), o.light_mode, o.lm.w, o.lm.h, o.lm.crc_rgb, o.lm.crc_uv);
+      }
     printf("T\t%zu objects\t%zu parts\t%zu triangles\n", M.objects.size(), M.parts.size(), M.triangles);
     return 0;
   }
@@ -4187,8 +4713,7 @@ static int run(int argc, char **argv) {
   }
 
   int frame = 0, fails = 0, moves = 0, wheels = 0;
-  double theta0 = 0, dist0 = 0, eye0[3] = {0, 0, 0};
-  auto check = [&](bool ok, const std::string &what) { printf("%s %s\n", ok ? "PASS" : "FAIL", what.c_str()); fails += !ok; };
+  double theta0 = 0, dist0 = 0, eye0[3] = {0, 0, 0};  auto check = [&](bool ok, const std::string &what) { printf("%s %s\n", ok ? "PASS" : "FAIL", what.c_str()); fails += !ok; };
   auto click = [](const Rect &r) { plat_post_mouse(-1, r.cx(), r.cy(), -1); plat_post_mouse(0, r.cx(), r.cy(), 1); plat_post_mouse(0, r.cx(), r.cy(), 0); };
   auto type = [](const char *s) { for (unsigned cp : codepoints(s)) plat_post_char((int)cp); };  // UTF-8, as typed
   Snap applied;
@@ -4348,6 +4873,18 @@ static int run(int argc, char **argv) {
           int diff = abs(top[0] - bottom[0]) + abs(top[1] - bottom[1]) + abs(top[2] - bottom[2]);
           check(M.terrain.ok && M.terrain.list && diff > 24, "terrain built and drawn below the horizon (" + std::to_string(diff) + ")");
         }
+        int interiors = 0, lit = 0, baked = 0;
+        for (auto &o : M.objects) if (o.interior && o.part >= 0) { interiors++; baked += o.lm.w > 0; lit += o.light_tex != 0; }
+        if (gl13_load()) check(lit == baked && (!interiors || lit > 0), "buildings lightmapped: " + std::to_string(lit) + " of " + std::to_string(interiors));
+        else check(lit == 0, "no multitexture: buildings sun-lit (" + std::to_string(baked) + " lightmaps baked, none drawn)");
+        int unlit = 0, additive = 0;
+        for (auto &p : M.parts)
+          for (size_t k = 0; k < p.tex.size(); k++) {
+            unlit += p.tex[k].unlit;
+            additive += p.tex[k].add;
+            if (p.tex[k].add) printf("additive: %s slot %zu %s\n", p.shape.c_str(), k, p.model.material_textures[k].c_str());
+          }
+        printf("material slots: %d unlit, %d additive\n", unlit, additive);
         std::vector<double> t;  // draw + glFinish; a self-test window is never in front, so this is not a measurement
         for (int i = 0; i < 21; i++) { double t0 = plat_time(); draw_scene(h); glFinish(); t.push_back((plat_time() - t0) * 1000); }
         std::sort(t.begin(), t.end());
@@ -4394,8 +4931,28 @@ static int run(int argc, char **argv) {
         }
       } else if (frame == 13) {
         if (M.terrain.ok) save_view_png(selftest + "/terrain-close.png", w, h);
+        std::string probe;  // one of the map's shapes, written out: a model to open once the map is closed
+        for (auto &p : M.parts) {
+          std::vector<uint8_t> b;
+          if (p.ok && !p.interior && M.files.read(p.shape + ".dts", b)) {
+            probe = selftest + "/probe.dts";
+            if (FILE *f = fopen(probe.c_str(), "wb")) { fwrite(b.data(), 1, b.size(), f); fclose(f); }
+            break;
+          }
+        }
         close_map();
         check(!M.on && M.parts.empty(), "Close map frees the map");
+        if (probe.empty()) plat_post_close();
+        else { select_model(probe); V.o.light = true; }  // lit: its own lights over what the map's left
+      } else if (frame == 15) {  // the model view draws after the map's lighting and second texture unit
+        std::vector<unsigned char> px((size_t)V.view.w * V.view.h * 4);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glReadPixels(V.view.x, h - V.view.y - V.view.h, V.view.w, V.view.h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        int drawn = 0;
+        for (size_t i = 0; i < px.size(); i += 4)
+          drawn += abs(px[i] - (int)(V.o.bg >> 16)) + abs(px[i + 1] - (int)(V.o.bg >> 8 & 255)) + abs(px[i + 2] - (int)(V.o.bg & 255)) > 24;
+        save_view_png(selftest + "/model-after-map.png", w, h);
+        check(V.loaded && !M.on && drawn > 200, "a model draws after the map is closed (" + std::to_string(drawn) + " pixels)");
         plat_post_close();
       }
     } else if (!selftest.empty() && !model.empty()) {  // model mode: each step reads back the 3D view just drawn

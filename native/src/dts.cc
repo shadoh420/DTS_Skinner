@@ -632,27 +632,67 @@ Model animated(const Shape &s, const Model &pre) {
   return out;
 }
 
+// interiorshape.load_bitstream: ITRs, states, LODs, LOD light states, light states, a NUL-separated name buffer, the
+// material list offset and the linked flag (read when present).
+Dis read_dis(const std::vector<uint8_t> &dis) {
+  Reader r{dis};
+  Dis out;
+  if (!r.tag("ITRs")) return out;
+  r.skip(12);  // ITRs, chunk size, version
+  int32_t n = r.s32();
+  for (int32_t i = 0; i < n; i++) r.skip(12);
+  n = r.s32();
+  for (int32_t i = 0; i < n; i++) { Dis::Lod l; l.min_pixels = r.u32(); l.geometry = r.u32(); l.light_state = r.u32(); r.skip(4); out.lods.push_back(l); }
+  n = r.s32();
+  for (int32_t i = 0; i < n; i++) out.lod_lights.push_back(r.u32());
+  n = r.s32();
+  for (int32_t i = 0; i < n; i++) r.skip(4);
+  n = r.s32();
+  r.need(n > 0 ? (size_t)n : 0);
+  out.names.assign((const char *)&dis[r.at], n > 0 ? (size_t)n : 0);
+  r.at += out.names.size();
+  if (r.at + 5 <= dis.size()) { r.skip(4); out.linked = r.u8() != 0; }
+  return out;
+}
+
+// dig.load_bitstream
+Dig read_dig(const std::vector<uint8_t> &dig) {
+  Dig out;
+  Reader g{dig};
+  if (!g.tag("PERS")) return out;
+  g.skip(10);
+  if (!g.tag("ITRGeometry")) return out;
+  g.skip(11 + 1 + 4);  // name, NUL, chunk size
+  out.build = g.u32();
+  g.skip(4 + 24);  // texture scale, bounds
+  int32_t n[9];
+  for (auto &x : n) x = g.s32();
+  for (int32_t i = 0; i < n[0]; i++) {
+    DigSurface s;
+    s.flags = g.u8();
+    s.mats = g.u8(); s.tsx = g.u8(); s.tsy = g.u8(); s.tox = g.u8(); s.toy = g.u8();
+    s.plane = g.u16();
+    s.vert_id = g.s32();
+    g.skip(4);
+    s.num_verts = g.u8();
+    g.skip(3);
+    out.surfaces.push_back(s);
+  }
+  g.skip((size_t)std::max(n[1], 0) * 8 + (size_t)std::max(n[2], 0) * 12 + (size_t)std::max(n[3], 0) * 44 + (size_t)std::max(n[4], 0));
+  for (int32_t i = 0; i < n[5]; i++) { int a = g.u16(); out.verts.emplace_back(a, g.u16()); }
+  for (int32_t i = 0; i < n[6]; i++) { std::array<double, 3> v; for (auto &x : v) x = g.f32(); out.p3.push_back(v); }
+  for (int32_t i = 0; i < n[7]; i++) { std::array<double, 2> v; for (auto &x : v) x = g.f32(); out.p2.push_back(v); }
+  for (int32_t i = 0; i < n[8]; i++) { std::array<float, 4> v; for (auto &x : v) x = g.f32(); out.planes.push_back(v); }
+  out.mip = g.s32();
+  return out;
+}
+
 // tools/export_interior.py main() with interior_module's DIS/DIG/DML readers.
 Model interior(const std::vector<uint8_t> &dis, const std::function<bool(const std::string &, std::vector<uint8_t> &)> &read_named,
                const std::function<bool(const std::string &, int *, int *)> &texture_size) {
   auto fail = [](const std::string &s) { throw std::runtime_error(s); };
-  // interiorshape.load_bitstream: ITRs, states, LODs, light offsets, a NUL-separated name buffer
-  Reader r{dis};
-  std::string names;
-  struct Lod { int32_t min_pixels, offset; };
-  std::vector<Lod> lods;
-  if (r.tag("ITRs")) {
-    r.skip(12);  // ITRs, chunk size, version
-    int32_t n = r.s32();
-    for (int32_t i = 0; i < n; i++) r.skip(12);
-    n = r.s32();
-    for (int32_t i = 0; i < n; i++) { Lod l; l.min_pixels = r.s32(); l.offset = r.s32(); r.skip(8); lods.push_back(l); }
-    for (int k = 0; k < 2; k++) { n = r.s32(); for (int32_t i = 0; i < n; i++) r.skip(4); }
-    n = r.s32();
-    r.need(n > 0 ? (size_t)n : 0);
-    names.assign((const char *)&dis[r.at], n > 0 ? (size_t)n : 0);
-    r.at += names.size();
-  }
+  Dis shape = read_dis(dis);
+  const std::string &names = shape.names;
   std::vector<std::string> list;  // name_buffer.split(b'\0')
   for (size_t s = 0;;) {
     size_t e = names.find('\0', s);
@@ -709,10 +749,11 @@ Model interior(const std::vector<uint8_t> &dis, const std::function<bool(const s
   std::string dig_name;
   bool chosen = false;
   int32_t best = -1;
-  for (auto &l : lods) {
-    if (l.min_pixels <= best) continue;
-    best = l.min_pixels;
-    int64_t start = l.offset < 0 ? std::max<int64_t>(0, (int64_t)names.size() + l.offset) : l.offset;
+  for (auto &lod : shape.lods) {
+    int32_t min_pixels = (int32_t)lod.min_pixels, offset = (int32_t)lod.geometry;
+    if (min_pixels <= best) continue;
+    best = min_pixels;
+    int64_t start = offset < 0 ? std::max<int64_t>(0, (int64_t)names.size() + offset) : offset;
     if (start > (int64_t)names.size()) continue;
     size_t end = names.find('\0', (size_t)start);
     if (end == std::string::npos) continue;
@@ -725,39 +766,12 @@ Model interior(const std::vector<uint8_t> &dis, const std::function<bool(const s
   }
   std::vector<uint8_t> dig;
   if (!read_named(dig_name, dig)) fail("DIG file '" + dig_name + "' not found");
-  // dig.load_bitstream
-  struct Surface { int mats, tsx, tsy, tox, toy; int32_t vert_id; int num_verts; };
-  std::vector<Surface> surfaces;
-  std::vector<std::pair<int, int>> verts;
-  std::vector<std::array<double, 3>> p3;
-  std::vector<std::array<double, 2>> p2;
-  int32_t mip = 0;
-  Reader g{dig};
-  if (g.tag("PERS")) {
-    g.skip(10);
-    if (g.tag("ITRGeometry")) {
-      g.skip(11 + 1 + 4 + 4 + 4 + 24);  // name, NUL, chunk size, build id, texture scale, bounds
-      int32_t n[9];
-      for (auto &x : n) x = g.s32();
-      for (int32_t i = 0; i < n[0]; i++) {
-        Surface s;
-        g.u8();
-        s.mats = g.u8(); s.tsx = g.u8(); s.tsy = g.u8(); s.tox = g.u8(); s.toy = g.u8();
-        g.skip(2);
-        s.vert_id = g.s32();
-        g.skip(4);
-        s.num_verts = g.u8();
-        g.skip(3);
-        surfaces.push_back(s);
-      }
-      g.skip((size_t)std::max(n[1], 0) * 8 + (size_t)std::max(n[2], 0) * 12 + (size_t)std::max(n[3], 0) * 44 + (size_t)std::max(n[4], 0));
-      for (int32_t i = 0; i < n[5]; i++) { int a = g.u16(); verts.emplace_back(a, g.u16()); }
-      for (int32_t i = 0; i < n[6]; i++) { std::array<double, 3> v; for (auto &x : v) x = g.f32(); p3.push_back(v); }
-      for (int32_t i = 0; i < n[7]; i++) { std::array<double, 2> v; for (auto &x : v) x = g.f32(); p2.push_back(v); }
-      g.skip((size_t)std::max(n[8], 0) * 16);
-      mip = g.s32();
-    }
-  }
+  Dig geometry = read_dig(dig);
+  const auto &surfaces = geometry.surfaces;
+  const auto &verts = geometry.verts;
+  const auto &p3 = geometry.p3;
+  const auto &p2 = geometry.p2;
+  int32_t mip = geometry.mip;
   if (mip < 0 || mip > 24) fail("DIG highest mip level out of range");
   // export_interior: root rotation X -90, the matrix product in Python's order (so -0.0 and rounding match)
   double rad = -90.0 * (M_PI / 180.0), c = cos(rad), s = sin(rad);

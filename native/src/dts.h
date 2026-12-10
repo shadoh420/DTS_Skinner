@@ -2,6 +2,7 @@
 // Ports of dts_module/dts.py + dts_mesh.py, tools/export_model.py (preview pose) and
 // tools/animate_t1.py (baked clips), keeping their conventions so exports match.
 #pragma once
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -74,5 +75,27 @@ Model animated(const Shape &shape, const Model &preview); // tools/animate_t1.py
 // the DIS names; texture_size gives a slot texture's size (false: 256 x 256). Throws std::runtime_error.
 Model interior(const std::vector<uint8_t> &dis, const std::function<bool(const std::string &, std::vector<uint8_t> &)> &read_named,
                const std::function<bool(const std::string &, int *, int *)> &texture_size);
+
+// interior_module's interiorshape and dig readers. Empty when the header is not ITRs / PERS ITRGeometry; throw when the
+// file ends early.
+struct Dis {
+  struct Lod { uint32_t min_pixels, geometry, light_state; };  // geometry: a name-buffer offset
+  std::vector<Lod> lods;
+  std::vector<uint32_t> lod_lights;  // name-buffer offsets of each LOD light state's .dil
+  std::string names;                 // the NUL-separated name buffer
+  bool linked = false;
+};
+Dis read_dis(const std::vector<uint8_t> &dis);
+struct DigSurface { int flags, mats, tsx, tsy, tox, toy, plane; int32_t vert_id; int num_verts; };
+struct Dig {
+  uint32_t build = 0;
+  std::vector<DigSurface> surfaces;
+  std::vector<std::pair<int, int>> verts;  // point index, texture point index
+  std::vector<std::array<double, 3>> p3;
+  std::vector<std::array<double, 2>> p2;   // float32 values
+  std::vector<std::array<float, 4>> planes;
+  int32_t mip = 0;
+};
+Dig read_dig(const std::vector<uint8_t> &dig);
 
 }  // namespace dts
