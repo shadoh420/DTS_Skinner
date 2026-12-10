@@ -2436,6 +2436,7 @@ struct MapObject {
   std::string name, cls, shape, datablock, file;  // file: an interior's placed .dis (name.N.dis: the mission's lit instance)
   bool interior = false, container = true;
   std::shared_ptr<Shell> shell;       // an unlinked building's BSP, for the camera closed inside it
+  std::shared_ptr<Shell> shelter;     // what keeps rain and snow out (pack_shelter): any building's; a linked one's box alone
   int inside = -1;                    // the building whose box holds this object's whole box (its container), else -1
   double lo[3] = {0, 0, 0}, hi[3] = {0, 0, 0};  // world box
   int entity = 0, part = -1;
@@ -2482,6 +2483,12 @@ struct MapScene {
   bool stars = false;
   double star_colors[3][3] = {{1, 1, 1}, {.5, .5, .5}, {.25, .25, .25}};
   std::vector<MapPlanet> planets;
+  std::vector<MapImage> flare;  // lensflare.dml's first six bitmaps, when a planet asks for a flare (else empty)
+  // The mission's first Snowfall, when it shows (suspendRendering "false"): rain or snow, intensity 0-1, wind.
+  // drops: x, y, z of each, moved by the tick and wrapped around the eye as drawn.
+  struct Weather { bool on = false, rain = false; double intensity = 0, wind[3] = {0, 0, 0}; std::vector<float> drops; } weather;
+  double flare_eye[3] = {NAN, NAN, NAN};  // where the flare's line of sight was last tested, and whether it was blocked
+  bool flare_blocked = false;
   std::vector<MapLight> lights;
   // A shape's baked "power" sequence: its own geometry (animate_t1's), whose vertices step through the frames, drawn
   // with the part's textures; IFL tracks keep the IFL keys in range of the part's slots. Placements share it.
@@ -2891,6 +2898,24 @@ static void load_mission(MapScene &s, const std::string &path, const std::string
           if (end == std::string::npos) throw std::runtime_error("bad name offset");
           return dis.names.substr(offset, end - offset);
         };
+        dts::Dig geo = dts::read_dig(need(name(lod->geometry)));
+        auto shell_of = [&](bool bsp) {  // the box, and the BSP with what each empty leaf sees of the box
+          auto sh = std::make_shared<Shell>();
+          std::copy(geo.box, geo.box + 6, sh->box);
+          sh->solid = geo.solid;
+          if (bsp) {
+            sh->planes = geo.planes;
+            sh->nodes = geo.nodes;
+          }
+          for (auto &[count, index] : geo.empty) sh->outside.push_back(count && index < geo.bits.size() ? geo.bits[index] & 0xfc : 0);
+          return sh;
+        };
+        // import_mission shelter(): the first candidate whose geometry reads, lit or not; a linked building keeps
+        // nothing but its box, so nothing falls inside it.
+        // pack_shelter fails (and the next candidate is tried) when a reserved leaf or a PVS index is past its list.
+        bool leaves_ok = (int)geo.empty.size() >= std::min(43, geo.solid + (int)geo.empty.size());
+        for (auto &[count, index] : geo.empty) leaves_ok = leaves_ok && (!count || index < geo.bits.size());
+        if (!o.shelter && leaves_ok) o.shelter = shell_of(!dis.linked);
         if (lod->light_state >= dis.lod_lights.size()) throw std::runtime_error("bad light state");
         std::string lit = name(dis.lod_lights[lod->light_state]);
         Lighting base = read_lighting(need(lit)), mission;
@@ -2904,16 +2929,7 @@ static void load_mission(MapScene &s, const std::string &path, const std::string
             own = lit.substr(0, last) + ".dil";
           base = read_lighting(need(own));
         }
-        dts::Dig geo = dts::read_dig(need(name(lod->geometry)));
-        if (!o.shell && !dis.linked && !geo.nodes.empty()) {
-          auto sh = std::make_shared<Shell>();
-          std::copy(geo.box, geo.box + 6, sh->box);
-          sh->planes = geo.planes;
-          sh->nodes = geo.nodes;
-          sh->solid = geo.solid;
-          for (auto &[count, index] : geo.empty) sh->outside.push_back(count && index < geo.bits.size() ? geo.bits[index] & 0xfc : 0);
-          o.shell = sh;
-        }
+        if (!o.shell && !dis.linked && !geo.nodes.empty()) o.shell = shell_of(true);
         bool sun = !relit && !dis.linked;
         Baked b = bake_lightmap(geo, base, relit ? &mission : nullptr, sun ? std::function<std::array<int, 3>(const double *)>(sunlight) : nullptr);
         if (b.uv.size() / 2 != s.parts[o.part].model.vertices.size() / 3) continue;  // the model is of other geometry
@@ -3023,6 +3039,35 @@ static void load_mission(MapScene &s, const std::string &path, const std::string
         p.flare = lower(n.get("uselensflare")) == "true";
         s.planets.push_back(std::move(p));
       }
+    }
+    // The six lens flare bitmaps, when a planet asks for a flare; all six or none.
+    if (std::any_of(s.planets.begin(), s.planets.end(), [](const MapPlanet &p) { return p.flare; })) {
+      std::vector<uint8_t> b;
+      std::vector<std::string> names;
+      if (s.files.read("lensflare.dml", b)) try { names = dml_names(b); } catch (const std::exception &) {}
+      for (size_t i = 0; i < names.size() && i < 6; i++) {
+        MapImage im;
+        unsigned char *px = map_texture(s, names[i], true, &im.w, &im.h);
+        if (!px) break;
+        im.px.assign(px, px + (size_t)im.w * im.h * 4);
+        free(px);
+        s.flare.push_back(std::move(im));
+      }
+      if (s.flare.size() < 6) { s.flare.clear(); s.warnings.push_back("Lens flare bitmaps not found"); }
+    }
+  }
+  // Rain or snow: the first Snowfall, shown only when the mission says suspendRendering "false".
+  if (const MisNode *fall = first("snowfall"); fall && lower(fall->get("suspendrendering")) == "false" && fall->fields.count("intensity")) {
+    auto &w = s.weather;
+    w.on = py_number(fall->get("intensity"), &w.intensity) && mis_floats(fall->get("wind", "0 0 0"), w.wind, 3);
+    w.intensity = std::max(0.0, std::min(1.0, w.intensity));
+    w.rain = lower(fall->get("rain")) == "true";
+    // Each drop anywhere in the box (the page's Math.random; a fixed sequence here, so captures repeat).
+    uint32_t state = 1;
+    w.drops.resize(w.on ? (size_t)std::floor(w.intensity * (w.rain ? 2048 : 1024)) * 3 : 0);  // none when a field is bad
+    for (float &d : w.drops) {
+      state ^= state << 13; state ^= state >> 17; state ^= state << 5;
+      d = (float)((state >> 8) / 16777216.0 * (w.rain ? 220 : 400));
     }
   }
   if (!s.objects.empty()) {
@@ -3952,6 +3997,7 @@ static void free_map() {
   if (M.terrain.list) glDeleteLists(M.terrain.list, 1);
   for (auto &im : M.sky.images) if (im.id) glDeleteTextures(1, &im.id);
   for (auto &p : M.planets) if (p.image.id) glDeleteTextures(1, &p.image.id);
+  for (auto &im : M.flare) if (im.id) glDeleteTextures(1, &im.id);
   if (MG.white) glDeleteTextures(1, &MG.white);
   if (MG.prog) glDeleteProgram(MG.prog);
   MG = MapGL();
@@ -4138,6 +4184,12 @@ static void upload_map(MapScene &s) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     p.image.px = {};
   }
+  for (auto &im : s.flare) {  // as the sky's (the page's default texture: mipmapped, clamped); w and h stay for sizing
+    im.id = upload_mip(im.px.data(), im.w, im.h);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    im.px = {};
+  }
   for (auto &c : s.clips) {  // the first frame, until the clock moves it
     c.v.assign(c.c.frames[0].begin(), c.c.frames[0].end());
     c.n = vertex_normals(c.v, c.idx);
@@ -4253,7 +4305,7 @@ static bool map_alive() {
   for (auto &c : M.clips) if (c.c.loop || M.clock < c.c.duration) return true;  // a clip held at its end is still
   for (auto &o : M.objects) if (o.spin || (o.anim && M.animate)) return true;
   for (int i = 0; i < MG.lights; i++) if (M.lights[i].pulse) return true;
-  return false;
+  return !M.weather.drops.empty();  // rain and snow fall
 }
 // viewer.js loadAnimation's animator: the frames blended over the clip's times, looping or held at the end, normals
 // rebuilt; each IFL track's key at or before the time remaps its slot (a later track wins).
@@ -4295,9 +4347,16 @@ static void pace_60(double &deadline) {
   if (deadline < now - 1 / 60.0) deadline = now;
   if (deadline > now) usleep((useconds_t)((deadline - now) * 1e6));
 }
+static void weather_step(const MapScene::Weather &w, double out[3]);
 static void map_tick(double dt) {
   M.clock += dt;
   step_clips(M.clock);
+  if (!M.weather.drops.empty()) {  // the fall and its wind; draw_map_weather wraps them around the eye
+    double move[3];
+    weather_step(M.weather, move);
+    for (size_t i = 0; i + 2 < M.weather.drops.size(); i += 3)
+      for (int k = 0; k < 3; k++) M.weather.drops[i + k] += (float)(move[k] * dt);
+  }
   if (M.animate)  // the game steps building lights 67 ms at a time (InteriorShape::sm_minLightUpdateMS)
     for (M.light_time += dt; M.light_time >= .067; M.light_time -= .067)
       for (auto &o : M.objects) if (o.anim && step_light_anim(*o.anim, .067, o.lm_px)) o.lm_dirty = true;
@@ -4320,7 +4379,7 @@ static void map_tick(double dt) {
 }
 // viewer.js buildSky and buildSkyObjects: sixteen panels and two caps, then the stars, then the planets, centred on
 // the eye and scaled into the clip range (10 / max(1.05 x visible, size)), drawn first without depth, haze or light.
-// A plain sky is the clear colour alone. Not drawn: the lens flare and the Sky list's other skies.
+// A plain sky is the clear colour alone. Not drawn: the Sky list's other skies (the flare is draw_map_flare).
 template <class Load> static void draw_map_sky(const double *e, const double *rt, const double *up, Load load) {
   const MapSky &sk = M.sky;
   double radius = M.terrain.visible * 1.05, scale = 10 / std::max(radius, sk.textured ? sk.size : 0.0);
@@ -4396,6 +4455,242 @@ template <class Load> static void draw_map_sky(const double *e, const double *rt
   }
   glDisable(GL_ALPHA_TEST);
   glDisable(GL_TEXTURE_2D);
+  glDepthMask(1);
+}
+// A placed object's matrix inverted: its rotation and scale (columns 0-2) as rows of `inv`. False when singular.
+static bool object_inverse(const double *m, double inv[9]) {
+  const double a = m[0], b = m[4], c = m[8], d = m[1], e = m[5], f = m[9], g = m[2], h = m[6], i = m[10];
+  double det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+  if (!det) return false;
+  const double r[9] = {e * i - f * h, c * h - b * i, b * f - c * e, f * g - d * i, a * i - c * g, c * d - a * f, d * h - e * g, b * g - a * h, a * e - b * d};
+  for (int k = 0; k < 9; k++) inv[k] = r[k] / det;
+  return true;
+}
+static void to_object(const double inv[9], const double *m, const double *w, bool point, double out[3]) {
+  double d[3] = {w[0] - (point ? m[12] : 0), w[1] - (point ? m[13] : 0), w[2] - (point ? m[14] : 0)};
+  for (int k = 0; k < 3; k++) out[k] = inv[k * 3] * d[0] + inv[k * 3 + 1] * d[1] + inv[k * 3 + 2] * d[2];
+}
+// viewer.js ground(): the terrain's height under (x, z), bilinear over its squares; the terrain repeats without end.
+static double map_ground(double x, double z) {
+  const MapTerrain &t = M.terrain;
+  const int size = t.block.size;
+  const double unit = t.index.unit;
+  double column = fmod((x - t.pos[0]) / unit, size), row = fmod((-z - t.pos[1]) / unit, size);
+  if (column < 0) column += size;
+  if (row < 0) row += size;
+  int i = std::min((int)column, size - 1), j = std::min((int)row, size - 1);
+  double u = column - i, v = row - j;
+  auto at = [&](int a, int b) { return (double)t.block.heights[(size_t)b * (size + 1) + a]; };
+  return t.pos[2] + (at(i, j) * (1 - u) + at(i + 1, j) * u) * (1 - v) + (at(i, j + 1) * (1 - u) + at(i + 1, j + 1) * u) * v;
+}
+// Whether a ray from p along unit d enters the box lo-hi (the slab test).
+static bool ray_box(const double *p, const double *d, const double *lo, const double *hi) {
+  double near = 0, far = INFINITY;
+  for (int k = 0; k < 3; k++) {
+    if (!d[k]) { if (p[k] < lo[k] || p[k] > hi[k]) return false; continue; }
+    double a = (lo[k] - p[k]) / d[k], b = (hi[k] - p[k]) / d[k];
+    near = std::max(near, std::min(a, b));
+    far = std::min(far, std::max(a, b));
+  }
+  return near <= far;
+}
+// The page's Raycaster over the placed objects (its occluders): anything in front along the ray, either face of a
+// triangle, the magenta boxes included. ponytail: every triangle of each object whose world box the ray enters,
+// on the CPU; a spinning item tested at its placed turn.
+static bool map_ray_blocked(const double *e, const double *d) {
+  for (auto &o : M.objects) {
+    if (o.part >= 0 && !ray_box(e, d, o.lo, o.hi)) continue;
+    double inv[9], p[3], q[3];
+    if (!object_inverse(o.m, inv)) continue;
+    to_object(inv, o.m, e, true, p);
+    to_object(inv, o.m, d, false, q);
+    if (o.part < 0) {
+      const double lo[3] = {-2, 0, -2}, hi[3] = {2, 4, 2};
+      if (ray_box(p, q, lo, hi)) return true;
+      continue;
+    }
+    const MapPart &part = M.parts[o.part];
+    const float *v = part.v.data();
+    for (size_t t = 0; t + 2 < part.idx.size(); t += 3) {  // Moller-Trumbore
+      const float *a = v + part.idx[t] * 3, *b = v + part.idx[t + 1] * 3, *c = v + part.idx[t + 2] * 3;
+      double e1[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]}, e2[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
+      double s[3] = {q[1] * e2[2] - q[2] * e2[1], q[2] * e2[0] - q[0] * e2[2], q[0] * e2[1] - q[1] * e2[0]};
+      double det = e1[0] * s[0] + e1[1] * s[1] + e1[2] * s[2];
+      if (fabs(det) < 1e-12) continue;
+      double w[3] = {p[0] - a[0], p[1] - a[1], p[2] - a[2]}, f = 1 / det;
+      double bu = f * (w[0] * s[0] + w[1] * s[1] + w[2] * s[2]);
+      if (bu < 0 || bu > 1) continue;
+      double r[3] = {w[1] * e1[2] - w[2] * e1[1], w[2] * e1[0] - w[0] * e1[2], w[0] * e1[1] - w[1] * e1[0]};
+      double bv = f * (q[0] * r[0] + q[1] * r[1] + q[2] * r[2]);
+      if (bv < 0 || bu + bv > 1) continue;
+      if (f * (e2[0] * r[0] + e2[1] * r[1] + e2[2] * r[2]) > 0) return true;
+    }
+  }
+  return false;
+}
+// The flare's line of sight: a placed object in the way, else the terrain, walked 4 units a step until past its peak.
+static bool sun_hidden(const double *e, const double *dir) {
+  if (map_ray_blocked(e, dir)) return true;
+  if (!M.terrain.ok) return false;
+  double peak = M.terrain.pos[2] + *std::max_element(M.terrain.block.heights.begin(), M.terrain.block.heights.end());
+  for (double reach = 4; reach < 9000; reach += 4) {
+    double p[3] = {e[0] + dir[0] * reach, e[1] + dir[1] * reach, e[2] + dir[2] * reach};
+    if (dir[1] > 0 && p[1] >= peak) break;
+    if (map_ground(p[0], p[2]) > p[1]) return true;
+  }
+  return false;
+}
+// viewer.js buildFlare (after ArenaPrototype's TribesPlanetFlare): eleven bitmaps strung from the sun through the
+// view's centre and a wash of the sun's colour, both fading as the sun leaves the centre, gone when anything stands
+// in front. sx, aspect: the projection's x scale and the view's width / height. The line of sight is tested again
+// whenever the eye moves (the page tests every 15th frame; here a still frame is not redrawn).
+static void draw_map_flare(const double *e, const double *rt, const double *up, const double *fw, double sx, double aspect, int width, int height) {
+  const MapPlanet *planet = nullptr;
+  for (auto &p : M.planets) if (p.flare) { planet = &p; break; }
+  if (!planet || M.flare.size() < 6) return;
+  double turn = planet->azimuth * M_PI / 180, climb = std::max(-89.0, std::min(89.0, planet->incidence)) * M_PI / 180;
+  const double dir[3] = {-sin(turn) * cos(climb), sin(climb), -cos(turn) * cos(climb)};
+  double ahead = dir[0] * fw[0] + dir[1] * fw[1] + dir[2] * fw[2];
+  if (ahead <= 0) return;
+  double ex = (dir[0] * rt[0] + dir[1] * rt[1] + dir[2] * rt[2]) / ahead, ey = (dir[0] * up[0] + dir[1] * up[1] + dir[2] * up[2]) / ahead;
+  double sunX = (sx * ex + 1) / 2 * width, sunY = (sx * aspect * ey + 1) / 2 * height, dx = width - 2 * sunX, dy = height - 2 * sunY;
+  double fraction = 2 * std::hypot(dx, dy) / std::min(width, height);
+  if (fraction >= 1) return;
+  if (memcmp(M.flare_eye, e, sizeof M.flare_eye)) {
+    std::copy(e, e + 3, M.flare_eye);
+    M.flare_blocked = sun_hidden(e, dir);
+  }
+  if (M.flare_blocked) return;
+  glMatrixMode(GL_PROJECTION);
+  glLoadIdentity();
+  glOrtho(0, width, 0, height, -1, 1);
+  glMatrixMode(GL_MODELVIEW);
+  glLoadIdentity();
+  glDisable(GL_DEPTH_TEST);
+  glDepthMask(0);
+  glEnable(GL_BLEND);
+  glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+  glEnable(GL_TEXTURE_2D);
+  glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+  // Bitmap, place along the line (0 the sun, 1 its mirror through the centre), smallest and largest size, turns with the line.
+  static const double parts[11][5] = {{1, -.15, .9, .9, 1}, {0, 0, .001, .8, 0}, {1, .136, 1.2, 1.2, 1}, {2, .182, 1, 1, 1}, {4, .304, 1, 1, 1}, {4, .405, 1, 1, 1},
+                                      {3, .606, 1, 1, 1}, {3, .682, .7, .7, 1}, {5, .841, .7, .7, 1}, {1, .932, .7, .7, 1}, {1, 1, 1, 1, 1}};
+  const double angle = atan2(-dy, dx) - M_PI / 2;
+  auto quad = [](double a, double b, double c, double d, double x, double y) {  // the page's plane, -1..1, under (a b; c d) + (x, y)
+    glBegin(GL_QUADS);
+    for (int k = 0; k < 4; k++) {
+      double px = k == 1 || k == 2 ? 1 : -1, py = k >= 2 ? 1 : -1;
+      glTexCoord2f((float)((px + 1) / 2), (float)((1 - py) / 2));
+      glVertex2f((float)(a * px + b * py + x), (float)(c * px + d * py + y));
+    }
+    glEnd();
+  };
+  glColor4f(1, 1, 1, (float)(.5 * (1 - fraction)));
+  for (auto &part : parts) {
+    const MapImage &im = M.flare[(int)part[0]];
+    double half = .5 * (part[2] + (1 - fraction) * (part[3] - part[2])), across = im.w * width / 640.0 * half, tall = im.h * height / 480.0 * half;
+    double c = part[4] ? cos(angle) : 1, s = part[4] ? sin(angle) : 0;
+    glBindTexture(GL_TEXTURE_2D, im.id);
+    quad(across * c, across * s, -tall * s, tall * c, sunX + dx * part[1], sunY + dy * part[1]);
+  }
+  glDisable(GL_TEXTURE_2D);
+  glColor4f((float)planet->intensity[0], (float)planet->intensity[1], (float)planet->intensity[2], (float)std::max(0.0, 3.3 * (.3 - fraction)));
+  quad(width / 2.0, 0, 0, height / 2.0, width / 2.0, height / 2.0);
+  glDisable(GL_BLEND);
+  glDepthMask(1);
+}
+// viewer.js shelterNear: buildings keep rain and snow out as in the game (Snowfall::processQuery and
+// InteriorShape::getWeatherDistance). With the eye inside a building's box nothing falls unless its BSP leaf sees a
+// face of the box, and then only from `near` ahead, the way out the eye looks toward. The game's own arithmetic,
+// slips included: it measures from the box's minimum x on every axis, and toward a maximum face from the minimum.
+static double shelter_near(const double *e, const double *fw) {
+  double near = 2;
+  for (auto &o : M.objects) {
+    if (!o.shelter) continue;
+    const Shell &s = *o.shelter;
+    double inv[9], l[3], t[3];
+    if (!object_inverse(o.m, inv)) continue;
+    to_object(inv, o.m, e, true, l);
+    const double p[3] = {l[0], -l[2], l[1]};  // the building's own axes, z up
+    if (p[0] < s.box[0] || p[0] > s.box[3] || p[1] < s.box[1] || p[1] > s.box[4] || p[2] < s.box[2] || p[2] > s.box[5]) continue;
+    int node = s.nodes.empty() ? 1 : 0;
+    for (size_t visits = s.nodes.size(); node >= 0 && visits; visits--) {
+      if (node >= (int)s.nodes.size()) return INFINITY;  // the page reads past its nodes: nothing found, nothing falls
+      unsigned plane = (uint16_t)s.nodes[node].plane;
+      bool front = plane < s.planes.size() && s.planes[plane][0] * p[0] + s.planes[plane][1] * p[1] + s.planes[plane][2] * p[2] > -s.planes[plane][3];
+      node = front ? s.nodes[node].front : s.nodes[node].back;
+    }
+    // pack_shelter's byte per leaf: leaves under 43 take the empty leaves' in order, the solid ones none.
+    int leaf = node < 0 ? -node - 1 : -1, empty = leaf < 43 ? leaf : leaf - s.solid;
+    int faces = leaf >= 0 && !(leaf >= 43 && leaf < 43 + s.solid) && empty < (int)s.outside.size() ? s.outside[empty] : 0;
+    if (!faces) return INFINITY;
+    to_object(inv, o.m, fw, false, t);
+    const double facing[3] = {t[0], -t[2], t[1]};
+    double reach = -1;
+    for (int axis = 0; axis < 3; axis++) {
+      if (faces & 0x80 >> axis && facing[axis] <= 0 && p[axis] - s.box[axis] > reach) reach = p[axis] - s.box[0];
+      if (faces & 0x10 >> axis && facing[axis] >= 0 && s.box[axis] - p[axis] > reach) reach = s.box[axis + 3] - p[axis];
+    }
+    if (reach > 0) near = std::max(near, reach);
+  }
+  return near;
+}
+// viewer.js t1Box and buildBox: drops in a box around the eye that wrap as they or the eye leave it, with
+// ArenaPrototype's counts, box sizes and fall speeds: rain 2048 x intensity, a grey streak 0.03 s of its fall long,
+// in 110 units; snow 1024 x intensity white flakes in 200. A drop nearer than shelter_near along the view is not drawn.
+// Both take three's linear fog (smoothstep over depth), here per vertex. ponytail: the page's Weather list, its
+// layers and settings panel (other maps' and games' weather, storms, live intensity and wind) are not here.
+static void weather_step(const MapScene::Weather &w, double out[3]) {
+  double k = w.rain ? 2 : 1;
+  out[0] = w.wind[0] * k; out[1] = w.rain ? -150 : -35; out[2] = -w.wind[1] * k;
+}
+static void draw_map_weather(const double *e, const double *rt, const double *up, const double *fw, double sx, double aspect, int height) {
+  MapScene::Weather &w = M.weather;
+  if (!w.on || w.drops.empty()) return;
+  const double radius = w.rain ? 110 : 200, size = radius * 2, near = shelter_near(e, fw);
+  if (near >= radius) return;
+  double move[3];
+  weather_step(w, move);
+  const bool fogged = M.fog && M.terrain.ok;
+  const double visible = M.terrain.visible, start = std::min(M.terrain.haze * M.terrain.haze / visible, visible * .75);
+  const float base = w.rain ? 0xaa / 255.f : 1.f, alpha = w.rain ? .55f : 1.f;
+  auto colour = [&](const double *p) {
+    double depth = (p[0] - e[0]) * fw[0] + (p[1] - e[1]) * fw[1] + (p[2] - e[2]) * fw[2], f = 0;
+    if (fogged) { double x = std::max(0.0, std::min(1.0, (depth - start) / (visible - start))); f = x * x * (3 - 2 * x); }
+    glColor4f((float)(base * (1 - f) + M.haze[0] / 255.0 * f), (float)(base * (1 - f) + M.haze[1] / 255.0 * f), (float)(base * (1 - f) + M.haze[2] / 255.0 * f), alpha);
+  };
+  glDisable(GL_TEXTURE_2D);
+  glEnable(GL_DEPTH_TEST);
+  if (w.rain) {  // see-through: no depth writes
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glDepthMask(0);
+  }
+  const double tan_v = 1 / (sx * aspect);  // three's points: .5 x height / 2 / depth pixels, at least one
+  glBegin(w.rain ? GL_LINES : GL_QUADS);
+  for (size_t i = 0; i + 2 < w.drops.size(); i += 3) {
+    double p[3], depth = 0;
+    for (int k = 0; k < 3; k++) {
+      double offset = w.drops[i + k] - e[k] + radius;
+      p[k] = e[k] + fmod(fmod(offset, size) + size, size) - radius;
+      w.drops[i + k] = (float)p[k];
+      depth += (p[k] - e[k]) * fw[k];
+    }
+    if (depth < near) continue;
+    colour(p);
+    if (w.rain) {
+      glVertex3f((float)p[0], (float)p[1], (float)p[2]);
+      glVertex3f((float)(p[0] - move[0] * .03), (float)(p[1] - move[1] * .03), (float)(p[2] - move[2] * .03));
+    } else {
+      double half = tan_v * std::max(.5, 2 * depth / height) / 2;
+      for (int k = 0; k < 4; k++) {
+        double a = k == 1 || k == 2 ? half : -half, b = k >= 2 ? half : -half;
+        glVertex3f((float)(p[0] + rt[0] * a + up[0] * b), (float)(p[1] + rt[1] * a + up[1] * b), (float)(p[2] + rt[2] * a + up[2] * b));
+      }
+    }
+  }
+  glEnd();
+  glDisable(GL_BLEND);
   glDepthMask(1);
 }
 static void draw_map(int h) {
@@ -4609,10 +4904,16 @@ static void draw_map(int h) {
   glDisable(GL_BLEND);
   glDepthMask(1);
   glDisable(GL_TEXTURE_2D);
-  glDisable(GL_DEPTH_TEST);
   glDisableClientState(GL_VERTEX_ARRAY);
   glDisableClientState(GL_TEXTURE_COORD_ARRAY);
   glDisableClientState(GL_NORMAL_ARRAY);
+  {
+    double id[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    load(id);
+    draw_map_weather(e, rt, u, fw, sx, aspect, h);
+  }
+  if (closed < 0) draw_map_flare(e, rt, u, fw, sx, aspect, r.w, h);  // over everything, as the page's overlay
+  glDisable(GL_DEPTH_TEST);
 }
 
 static void draw_scene(int h) {
@@ -5245,7 +5546,7 @@ static void draw_map_panel(int x, int y, int w, int h) {
   y += 22;
   if (button(x, y, w, 28, "Close map", true, "Leave the map; the model open before comes back.")) { close_map(); return; }
   y += 36;
-  y = text_wrapped(x, y, w, "Drag in the view to look. W/S/A/D move, Space up, Shift down. Not drawn yet: lens flare, weather, other skies.", 0x7d8a92, h - 40) + 8;
+  y = text_wrapped(x, y, w, "Drag in the view to look. W/S/A/D move, Space up, Shift down. Not drawn yet: other skies and weathers.", 0x7d8a92, h - 40) + 8;
   if (!M.warnings.empty()) {
     text(x, y, std::to_string(M.warnings.size()) + " warning" + (M.warnings.size() == 1 ? "" : "s"), 0xefb987, w);
     y += 20;
@@ -5592,6 +5893,22 @@ static int run(int argc, char **argv) {
     for (auto &p : M.planets)
       printf("N\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%d\t%d\t%d\t%08x\n", p.azimuth, p.incidence, p.size, p.distance, p.intensity[0], p.intensity[1],
              p.intensity[2], p.flare, p.image.w, p.image.h, pixels(p.image, true));
+    for (auto &im : M.flare) printf("F\t%d\t%d\t%08x\n", im.w, im.h, pixels(im, true));
+    if (M.weather.on)
+      printf("Z\t%d\t%.6f\t%.6f\t%.6f\t%.6f\t%zu\n", M.weather.rain, M.weather.intensity, M.weather.wind[0], M.weather.wind[1], M.weather.wind[2], M.weather.drops.size() / 3);
+    for (auto &o : M.objects) {  // each shelter as the importer's pack_shelter bytes
+      if (!o.shelter) continue;
+      const Shell &s = *o.shelter;
+      std::vector<uint8_t> b;
+      auto put = [&](const void *p, size_t n) { b.insert(b.end(), (const uint8_t *)p, (const uint8_t *)p + n); };
+      put(s.box, 24);
+      int32_t counts[2] = {(int32_t)s.planes.size(), (int32_t)s.nodes.size()};
+      put(counts, 8);
+      for (auto &pl : s.planes) put(pl.data(), 16);
+      for (auto &nd : s.nodes) { put(&nd.plane, 2); put(&nd.front, 2); put(&nd.back, 2); }
+      for (int n = 0; n < s.solid + (int)s.outside.size(); n++) b.push_back(n >= 43 && n < 43 + s.solid ? 0 : s.outside[n < 43 ? n : n - s.solid]);
+      printf("B\t%d\t%08x\n", o.entity, crc32_of(b));
+    }
     for (auto &l : M.lights)
       printf("Q\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%d\t%.6f\n", l.pos[0], l.pos[1], l.pos[2], l.range, l.color[0], l.color[1], l.color[2], l.fixed, l.pulse);
     for (auto &o : M.objects)
@@ -5903,6 +6220,29 @@ static int run(int argc, char **argv) {
         printf("map %s: %zu objects (%d drawn), %zu parts, %zu triangles, %zu views, %zu warnings\n", M.name.c_str(), M.objects.size(), shown,
                M.parts.size(), M.triangles, M.views.size(), M.warnings.size());
         save_view_png(selftest + "/map.png", w, h);
+        if (M.weather.on) {
+          double e[3], rt[3], u[3], fw[3];
+          eye(e);
+          camera_axes(rt, u, fw);
+          int sheltered = 0;
+          for (auto &o : M.objects) sheltered += o.shelter != nullptr;
+          printf("weather: %s, %zu drops, %d buildings keep it out; from view 1 it falls from %.2f units ahead\n", M.weather.rain ? "rain" : "snow",
+                 M.weather.drops.size() / 3, sheltered, shelter_near(e, fw));
+          // 4 x 4 x 4 points inside each sheltering building's box: some are dry (a room that sees no face of the
+          // box); 1000 units above everything nothing keeps it out.
+          int dry = 0, tried = 0;
+          for (auto &o : M.objects) {
+            if (!o.shelter) continue;
+            for (int i = 0; i < 64; i++, tried++) {
+              double p[3] = {o.lo[0] + (o.hi[0] - o.lo[0]) * (i % 4 + .5) / 4, o.lo[1] + (o.hi[1] - o.lo[1]) * (i / 4 % 4 + .5) / 4, o.lo[2] + (o.hi[2] - o.lo[2]) * (i / 16 + .5) / 4};
+              dry += std::isinf(shelter_near(p, fw));
+            }
+          }
+          double high[3] = {e[0], 0, e[2]};
+          for (auto &o : M.objects) high[1] = std::max(high[1], o.hi[1] + 1000);
+          printf("weather: %d of %d points inside sheltering buildings are dry\n", dry, tried);
+          check((!sheltered || dry > 0) && shelter_near(high, fw) == 2, "rain and snow keep out of some rooms and fall in the open");
+        }
         {  // the terrain is built and drawn: the view's bottom differs from the background at its top
           unsigned char top[4], bottom[4];
           glReadPixels(V.view.cx(), h - 1 - (V.view.y + 4), 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, top);
@@ -5949,6 +6289,38 @@ static int run(int argc, char **argv) {
           for (int k = 0; k < 3; k++) V.target[k] = e[k] + d[k];
           draw_scene(h);
           save_view_png(selftest + "/map-planet.png", w, h);
+          if (!M.flare.empty()) {  // the line of sight the capture used, and its cost from this eye (objects, then terrain)
+            double t0 = plat_time();
+            for (int k = 0; k < 10; k++) { M.flare_eye[0] = NAN; draw_scene(h); glFinish(); }
+            double t1 = plat_time();
+            for (int k = 0; k < 10; k++) { draw_scene(h); glFinish(); }
+            printf("flare: %zu bitmaps, the sun %s from view 1; a frame %.2f ms with the line of sight tested, %.2f ms without\n", M.flare.size(),
+                   M.flare_blocked ? "hidden" : "in sight", (t1 - t0) * 100, (plat_time() - t1) * 100);
+            {  // the line of sight: hidden behind the biggest building and under the terrain, clear high above everything
+              const MapPlanet *fp = nullptr;
+              for (auto &p : M.planets) if (p.flare) { fp = &p; break; }
+              double ft = fp->azimuth * M_PI / 180, fc = std::max(-89.0, std::min(89.0, fp->incidence)) * M_PI / 180;
+              const double fd[3] = {-sin(ft) * cos(fc), sin(fc), -cos(ft) * cos(fc)};
+              const MapObject *big = nullptr;
+              auto vol = [](const MapObject &o) { return (o.hi[0] - o.lo[0]) * (o.hi[1] - o.lo[1]) * (o.hi[2] - o.lo[2]); };
+              for (auto &o : M.objects) if (o.interior && o.part >= 0 && (!big || vol(o) > vol(*big))) big = &o;
+              if (big) {
+                double half = std::hypot(big->hi[0] - big->lo[0], big->hi[1] - big->lo[1], big->hi[2] - big->lo[2]) / 2 + 2, behind[3];
+                for (int k = 0; k < 3; k++) behind[k] = (big->lo[k] + big->hi[k]) / 2 - fd[k] * half;
+                check(map_ray_blocked(behind, fd), "the sun is hidden from behind " + big->name);
+              }
+              if (M.terrain.ok && fd[1] > 0) {
+                double under[3] = {e[0], map_ground(e[0], e[2]) - 5, e[2]}, above[3] = {e[0], 0, e[2]};
+                double top = M.terrain.pos[2] + *std::max_element(M.terrain.block.heights.begin(), M.terrain.block.heights.end());
+                for (auto &o : M.objects) top = std::max(top, o.hi[1]);
+                above[1] = top + 50;
+                check(sun_hidden(under, fd) && !sun_hidden(above, fd), "the sun is hidden under the terrain and in sight above everything");
+              }
+            }
+            V.theta += .17;  // the sun about 10 degrees right of the centre: the string of bitmaps, a faint wash
+            draw_scene(h);
+            save_view_png(selftest + "/map-flare.png", w, h);
+          }
           V.theta = keep[0]; V.phi = keep[1]; V.dist = keep[2];
           for (int k = 0; k < 3; k++) V.target[k] = keep[3 + k];
         }
@@ -5982,6 +6354,7 @@ static int run(int argc, char **argv) {
           draw_scene(h);
           glReadPixels(V.view.x, h - V.view.y - V.view.h, V.view.w, V.view.h, GL_RGBA, GL_UNSIGNED_BYTE, a.data());
           bool alive = map_alive();
+          const std::vector<float> drops_before = M.weather.drops;
           map_tick(.067);  // the first tick also sends the cells step(0) set at load
           glFinish();
           double t0 = plat_time();
@@ -5993,6 +6366,16 @@ static int run(int argc, char **argv) {
           size_t changed = 0;
           for (size_t i = 0; i < a.size(); i += 4) changed += a[i] != b[i] || a[i + 1] != b[i + 1] || a[i + 2] != b[i + 2];
           save_view_png(selftest + "/map-ticked.png", w, h);
+          double we[3], wr[3], wu[3], wf[3];
+          eye(we);
+          camera_axes(wr, wu, wf);
+          if (!M.weather.drops.empty() && shelter_near(we, wf) < (M.weather.rain ? 110 : 200)) {  // they fell, and the draw wrapped each back around the eye
+            double radius = M.weather.rain ? 110 : 200;
+            const double *e = we;
+            bool inside = true;
+            for (size_t i = 0; i < M.weather.drops.size(); i++) inside = inside && fabs(M.weather.drops[i] - e[i % 3]) <= radius + .01;
+            check(inside && M.weather.drops != drops_before, "a second of rain or snow falls and stays in the box around the camera");
+          }
           std::string moved = std::string("a second of the clock moves the view: ") + std::to_string(changed) + " pixels changed (" +
                               (alive ? "something moves" : "nothing moves") + ")";
           if (getenv("SKINNER_TEST_VIEW")) printf("%s\n", moved.c_str());  // another view may show nothing that moves

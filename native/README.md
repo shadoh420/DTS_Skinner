@@ -97,7 +97,8 @@ OpenGL driver threads overflow.
     skinner.exe --map-dump mission.mis [--library BASE] (no window: volumes, placed objects, views, warnings,
                                                          terrain size and array CRCs, terrain slots, the sun,
                                                          each building's lightmap size and CRCs, its light
-                                                         animation, the haze, sky, stars, planets, point lights,
+                                                         animation, the haze, sky, stars, planets, lens flare
+                                                         bitmaps, weather, building shelters, point lights,
                                                          spin and power clips)
     skinner.exe --selftest OUTDIR mission.mis
 
@@ -128,6 +129,14 @@ pixel, as the page does, at most 64; items that rotate spin, and powered shapes 
 game, a camera inside a building, in a room whose BSP leaf sees none of the building's box faces, draws only that
 building and the objects wholly inside its box: no terrain, sky or neighbouring buildings poking through the walls.
 
+A planet that asks for a lens flare gets the page's: `lensflare.dml`'s six bitmaps, eleven times over, strung from the sun through
+the view's centre and a wash of the sun's colour, fading as the sun leaves the centre, gone while a placed object or
+the terrain stands in front. The mission's rain or snow (its first `Snowfall`, when it shows) falls in a box around
+the camera as on the page: rain 2048 grey streaks x intensity, snow 1024 white flakes, drifting with its wind and
+taking the haze. Buildings keep it out as in the game: inside one, nothing falls in a room that sees none of the
+building's box faces, and elsewhere only from the way out the camera looks toward. The page's Weather list (other
+maps' and games' weather, storms, live intensity and wind) is not here.
+
 `SKINNER_NO_SHADERS=1` also draws maps without the shader: plain linear fog and no point lights.
 
 A model inside a volume is named `volume|member`, as `--list` prints it. `SKINNER_NO_MSAA=1` and
@@ -157,8 +166,8 @@ only with `--settings`, and refuse to edit tags or families unless `SKINNER_DATA
 
 ## Not ported yet
 
-Other games' importers and catalogs, the rest of the T1 map viewer (lens flare, weather, other games' skies, terrain
-sets, RPG zones and bots), notes, and Linux/macOS windowing (the window and GL layer is Win32 only).
+Other games' importers and catalogs, the rest of the T1 map viewer (the Sky, Weather and Terrain lists, RPG zones and
+bots), notes, and Linux/macOS windowing (the window and GL layer is Win32 only).
 Compressed `.vol` members. A classic bitmap's palette comes from its volume's world, not from the mission that uses it
 (only the map importer knows that). Against the 1.40 PNGs of the same names it gives the same colours for every
 bitmap in world volumes and nearly all model textures (Entities 772/772, interiors 395/400); editor and HUD bitmaps
