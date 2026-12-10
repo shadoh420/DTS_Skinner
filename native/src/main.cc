@@ -1284,6 +1284,33 @@ static unsigned upload(const unsigned char *rgba, int w, int h) {
   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
   return id;
 }
+// Map textures as the map page's loader makes them: linear, mipmapped (box-filtered levels; GL 1.1 has no
+// generator), anisotropy 8 where the driver offers it.
+static unsigned upload_mip(const unsigned char *rgba, int w, int h) {
+  unsigned id = upload(rgba, w, h);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, 0x2703);  // GL_LINEAR_MIPMAP_LINEAR
+  static int aniso = -1;
+  if (aniso < 0) { const char *ext = (const char *)glGetString(0x1F03); aniso = ext && strstr(ext, "GL_EXT_texture_filter_anisotropic"); }
+  if (aniso) glTexParameteri(GL_TEXTURE_2D, 0x84FE, 8);  // GL_TEXTURE_MAX_ANISOTROPY_EXT
+  std::vector<unsigned char> a(rgba, rgba + (size_t)w * h * 4), b;
+  for (int level = 1; w > 1 || h > 1; level++) {
+    int nw = std::max(1, w / 2), nh = std::max(1, h / 2);
+    b.assign((size_t)nw * nh * 4, 0);
+    for (int y = 0; y < nh; y++)
+      for (int x = 0; x < nw; x++)
+        for (int c = 0; c < 4; c++) {
+          int x0 = std::min(2 * x, w - 1), x1 = std::min(2 * x + 1, w - 1), y0 = std::min(2 * y, h - 1), y1 = std::min(2 * y + 1, h - 1);
+          b[((size_t)y * nw + x) * 4 + c] = (unsigned char)((a[((size_t)y0 * w + x0) * 4 + c] + a[((size_t)y0 * w + x1) * 4 + c] +
+                                                             a[((size_t)y1 * w + x0) * 4 + c] + a[((size_t)y1 * w + x1) * 4 + c] + 2) / 4);
+        }
+    glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA, nw, nh, 0, GL_RGBA, GL_UNSIGNED_BYTE, b.data());
+    a.swap(b);
+    w = nw;
+    h = nh;
+  }
+  return id;
+}
 static unsigned char *load_image(const std::string &path, int *w, int *h, bool keep_alpha) {
   std::vector<uint8_t> bytes;
   return read_any(path, bytes) ? decode_image(bytes, w, h, path, keep_alpha) : nullptr;
@@ -1546,6 +1573,262 @@ static void scan_datablocks(const std::string &text, std::map<std::string, std::
   }
 }
 
+// ---- terrain: import_t1_map.lzh_expand, read_terrain_block, read_terrain_index, stitch_terrain ----
+// DarkStar LZH (LZHUF: 4096 window, adaptive Huffman). Returns `length` bytes; *consumed counts the bytes read,
+// including the up to two the bit buffer read ahead, as the Python does (the next array starts after them).
+static std::vector<uint8_t> lzh_expand(const std::vector<uint8_t> &data, size_t offset, size_t length, size_t *consumed) {
+  const int window_size = 4096, lookahead = 60, threshold = 2, symbols = 256 - threshold + lookahead, table = symbols * 2 - 1, root = table - 1;
+  std::vector<int> frequency(table + 1, 0), child(table, 0), parent(table + symbols, 0);
+  for (int i = 0; i < symbols; i++) { frequency[i] = 1; child[i] = i + table; parent[i + table] = i; }
+  for (int node = symbols, leaf = 0; node < table; node++, leaf += 2) {
+    frequency[node] = frequency[leaf] + frequency[leaf + 1];
+    child[node] = leaf;
+    parent[leaf] = parent[leaf + 1] = node;
+  }
+  frequency[table] = 0xffff;
+  parent[root] = 0;
+  size_t position = offset;
+  unsigned buffer = 0;
+  int bits = 0;
+  auto bit = [&]() -> int {
+    while (bits <= 8) {
+      if (position >= data.size()) throw std::runtime_error("Truncated LZH block");
+      buffer |= (unsigned)data[position++] << (8 - bits);
+      bits += 8;
+    }
+    int v = buffer >> 15;
+    buffer = (buffer << 1) & 0xffff;
+    bits--;
+    return v;
+  };
+  auto rebuild = [&] {
+    int count = 0;
+    for (int i = 0; i < table; i++)
+      if (child[i] >= table) { frequency[count] = (frequency[i] + 1) / 2; child[count] = child[i]; count++; }
+    for (int node = symbols, leaf = 0; node < table; node++, leaf += 2) {
+      int total = frequency[leaf] + frequency[leaf + 1], insert = node;
+      while (insert > 0 && total < frequency[insert - 1]) insert--;
+      for (int k = node; k > insert; k--) { frequency[k] = frequency[k - 1]; child[k] = child[k - 1]; }
+      frequency[insert] = total;
+      child[insert] = leaf;
+    }
+    for (int node = 0; node < table; node++) {
+      parent[child[node]] = node;
+      if (child[node] < table) parent[child[node] + 1] = node;
+    }
+  };
+  std::vector<uint8_t> output;
+  output.reserve(length);
+  uint8_t window[window_size];
+  memset(window, ' ', sizeof window);
+  int write = window_size - lookahead;
+  static const int lo[9] = {1, 1, 1, 0, 2, 10, 36, 96, 240}, hi[9] = {0, 0, 0, 0, 4, 17, 47, 119, 255}, sub[9] = {0, 0, 0, 0, 1, 6, 24, 72, 192};
+  while (output.size() < length) {
+    int node = child[root];
+    while (node < table) {
+      int next = node + bit();
+      if (next >= table) throw std::runtime_error("Truncated LZH block");  // the Python's IndexError
+      node = child[next];
+    }
+    int symbol = node - table;
+    if (frequency[root] == 0x8000) rebuild();
+    node = parent[symbol + table];
+    while (true) {
+      int value = ++frequency[node], swap = node + 1;
+      if (value > frequency[swap]) {
+        swap++;
+        while (value > frequency[swap]) swap++;
+        swap--;
+        frequency[node] = frequency[swap];
+        frequency[swap] = value;
+        int first = child[node], second = child[swap];
+        parent[first] = swap;
+        if (first < table) parent[first + 1] = swap;
+        child[swap] = first;
+        parent[second] = node;
+        if (second < table) parent[second + 1] = node;
+        child[node] = second;
+        node = swap;
+      }
+      node = parent[node];
+      if (!node) break;
+    }
+    if (symbol < 256) {
+      output.push_back((uint8_t)symbol);
+      window[write] = (uint8_t)symbol;
+      write = (write + 1) & (window_size - 1);
+      continue;
+    }
+    int code = 0, upper = 0;
+    bool found = false;
+    for (int size = 1; size <= 8 && !found; size++) {
+      code = code << 1 | bit();
+      if (lo[size] <= code && code <= hi[size]) { upper = code - sub[size]; found = true; }
+    }
+    if (!found) throw std::runtime_error("Invalid LZH position code");
+    for (int k = 0; k < 6; k++) upper = upper << 1 | bit();
+    int read = write - upper - 1;
+    for (int k = 0; k < symbol - 255 + threshold && output.size() < length; k++) {
+      uint8_t v = window[(read + k) & (window_size - 1)];
+      output.push_back(v);
+      window[write] = v;
+      write = (write + 1) & (window_size - 1);
+    }
+  }
+  *consumed = position - offset;
+  return output;
+}
+struct TBlock {
+  int size = 0, light_width = 0;
+  bool wide = false;
+  std::vector<float> heights;     // (size + 1)^2, rows along file y
+  std::vector<uint16_t> pairs;    // (flags, material index) per square; a hole has a nonzero empty level (flags >> 3 & 7)
+  std::vector<uint16_t> light;    // light_width^2 4:4:4:4 words
+};
+static int32_t s32_at(const std::vector<uint8_t> &d, size_t at) {
+  if (at + 4 > d.size()) throw std::runtime_error("Truncated terrain data");
+  return (int32_t)le32(&d[at]);
+}
+static float f32_at(const std::vector<uint8_t> &d, size_t at) { int32_t v = s32_at(d, at); float f; memcpy(&f, &v, 4); return f; }
+// GBLK: version 5 is the game's (LZH arrays), 0 newer editors' (raw); Starsiege's 4 as 5, 6 with wide materials,
+// 3 with delta-coded height rows.
+static TBlock read_terrain_block(const std::vector<uint8_t> &d) {
+  if (d.size() < 52 || memcmp(d.data(), "GBLK", 4)) throw std::runtime_error("Unsupported terrain block");
+  int32_t version = s32_at(d, 8), light_scale = s32_at(d, 32), sx = s32_at(d, 44), sy = s32_at(d, 48);
+  float lowest = f32_at(d, 36), highest = f32_at(d, 40);
+  if ((version != 0 && (version < 3 || version > 6)) || sx != sy || light_scale < 0 || sx <= 0 || sx > 4096 || light_scale > 4)
+    throw std::runtime_error("Unsupported terrain block");
+  size_t offset = 52;
+  auto compressed = [&](size_t expected) {
+    if (version == 0 || version == 3) {
+      if (offset + expected > d.size()) throw std::runtime_error("Truncated terrain block");
+      offset += expected;
+      return std::vector<uint8_t>(d.begin() + (offset - expected), d.begin() + offset);
+    }
+    if ((size_t)s32_at(d, offset) != expected) throw std::runtime_error("Unexpected terrain block layout");
+    size_t used;
+    std::vector<uint8_t> out = lzh_expand(d, offset + 4, expected, &used);
+    offset += 4 + used;
+    return out;
+  };
+  TBlock b;
+  b.size = sx;
+  size_t row = sx + 1;
+  if (version == 3) {  // scale, leading height, a signed byte step per height, trailing height
+    for (size_t k = 0; k < row; k++) b.heights.push_back(f32_at(d, offset + k * 4));
+    offset += row * 4;
+    for (int r = 1; r < sx; r++) {
+      double scale = f32_at(d, offset), h = f32_at(d, offset + 4);
+      if (offset + 8 + sx - 1 > d.size()) throw std::runtime_error("Truncated terrain block");
+      b.heights.push_back((float)h);
+      for (int k = 0; k < sx - 1; k++) { h += (int8_t)d[offset + 8 + k] * scale; b.heights.push_back((float)h); }
+      b.heights.push_back(f32_at(d, offset + 8 + sx - 1));
+      offset += 8 + sx - 1 + 4;
+    }
+    for (size_t k = 0; k < row; k++) b.heights.push_back(f32_at(d, offset + k * 4));
+    offset += row * 4;
+  } else {
+    std::vector<uint8_t> raw = compressed(row * row * 4);
+    b.heights.resize(row * row);
+    memcpy(b.heights.data(), raw.data(), raw.size());
+  }
+  auto mm = std::minmax_element(b.heights.begin(), b.heights.end());
+  double tolerance = version == 3 ? 1 : .01;
+  if (fabs(*mm.first - lowest) > tolerance || fabs(*mm.second - highest) > tolerance)
+    throw std::runtime_error("Decoded terrain heights do not match the block height range");
+  size_t squares = (size_t)sx * sx;
+  std::vector<uint8_t> mat = compressed(squares * (version == 6 ? 3 : 2));
+  b.wide = version == 6;
+  b.pairs.resize(squares * 2);
+  for (size_t i = 0; i < squares; i++) {
+    if (!b.wide) { b.pairs[i * 2] = mat[i * 2]; b.pairs[i * 2 + 1] = mat[i * 2 + 1]; continue; }
+    uint16_t flags = mat[i * 3], index = mat[i * 3 + 1] | mat[i * 3 + 2] << 8;
+    if (index >= 4096) { flags |= 8; index = 0xffff; }  // unpack_wide_materials: holes, Joe's 0xffff NoMaterial
+    b.pairs[i * 2] = flags;
+    b.pairs[i * 2 + 1] = index;
+  }
+  for (int k = 0; k < (version ? 11 : 0); k++) {  // pin maps: level-of-detail hints, unused
+    if (offset + 2 > d.size()) throw std::runtime_error("Truncated terrain data");
+    offset += 2 + (d[offset] | d[offset + 1] << 8);
+  }
+  b.light_width = (sx << light_scale) + 1;
+  std::vector<uint8_t> light = compressed((size_t)b.light_width * b.light_width * 2);
+  if (!version && offset != d.size()) throw std::runtime_error("Unexpected terrain block layout");
+  bool any_high = false;
+  for (size_t i = 1; i < light.size() && !any_high; i += 2) any_high = light[i];
+  b.light.resize(light.size() / 2);
+  for (size_t i = 0; i < b.light.size(); i++)  // a raw block's one 8-bit level per word, widened to 4:4:4:4 grey
+    b.light[i] = !version && !any_high ? (uint16_t)((light[i * 2] >> 4) * 0x1111) : (uint16_t)(light[i * 2] | light[i * 2 + 1] << 8);
+  return b;
+}
+struct TIndex { std::string material_list; int unit = 0, columns = 0, rows = 0; std::vector<int32_t> block_map; };
+static TIndex read_terrain_index(const std::vector<uint8_t> &d) {  // GFIL (.dtf): material list, square scale, block grid
+  if (d.size() < 16 || memcmp(d.data(), "GFIL", 4)) throw std::runtime_error("Unsupported terrain index");
+  int32_t version = s32_at(d, 8), length = s32_at(d, 12);
+  if (length < 0 || 16 + (size_t)length > d.size()) throw std::runtime_error("Truncated terrain data");
+  TIndex t;
+  t.material_list.assign((const char *)&d[16], length);
+  size_t at = 16 + length;
+  int32_t scale = s32_at(d, at + 8);
+  t.columns = s32_at(d, at + 52);
+  t.rows = s32_at(d, at + 56);
+  if (scale < 0 || scale > 16 || t.columns <= 0 || t.rows <= 0 || t.columns > 64 || t.rows > 64) throw std::runtime_error("Unsupported terrain index");
+  t.unit = 1 << scale;
+  size_t offset = at + 60 + (version == 1 ? 4 : 0);
+  for (int i = 0; i < t.columns * t.rows; i++) t.block_map.push_back(s32_at(d, offset + i * 4));
+  return t;
+}
+// stitch_terrain: a grid of different blocks as one, neighbours sharing their edge rows.
+static TBlock stitch_terrain(const TIndex &index, const std::function<TBlock(int)> &read_block) {
+  std::map<int, TBlock> blocks;
+  for (int n : index.block_map) if (!blocks.count(n)) blocks[n] = read_block(n);
+  const TBlock &first = blocks[index.block_map[0]];
+  int size = first.size, lw = first.light_width, columns = index.columns, rows = index.rows, step = lw - 1;
+  for (auto &[n, b] : blocks) if (b.size != size || b.light_width != lw) throw std::runtime_error("Terrain blocks differ in size");
+  if (rows != columns) throw std::runtime_error("Only square terrain grids are supported");
+  TBlock out;
+  out.size = rows * size;
+  out.light_width = rows * step + 1;
+  for (auto &[n, b] : blocks) out.wide = out.wide || b.wide;
+  int hw = columns * size + 1, mw = columns * size, Lw = columns * step + 1;
+  out.heights.assign((size_t)(rows * size + 1) * hw, 0);
+  out.pairs.assign((size_t)rows * size * mw * 2, 0);
+  out.light.assign((size_t)(rows * step + 1) * Lw, 0);
+  for (int r = 0; r < rows; r++)
+    for (int c = 0; c < columns; c++) {
+      const TBlock &b = blocks[index.block_map[r * columns + c]];
+      for (int y = 0; y <= size; y++)
+        for (int x = 0; x <= size; x++) out.heights[(size_t)(r * size + y) * hw + c * size + x] = b.heights[(size_t)y * (size + 1) + x];
+      for (int y = 0; y < size; y++)
+        for (int x = 0; x < size; x++)
+          for (int k = 0; k < 2; k++) out.pairs[((size_t)(r * size + y) * mw + c * size + x) * 2 + k] = b.pairs[((size_t)y * size + x) * 2 + k];
+      for (int y = 0; y < lw; y++)
+        for (int x = 0; x < lw; x++) out.light[(size_t)(r * step + y) * Lw + c * step + x] = b.light[(size_t)y * lw + x];
+    }
+  return out;
+}
+static std::vector<std::string> dml_names(const std::vector<uint8_t> &d) {  // interior_module dml.load_binary: material names
+  if (d.size() < 26 || memcmp(d.data(), "PERS", 4) || memcmp(&d[10], "TS::MaterialList", 16)) throw std::runtime_error("Not a TS::MaterialList");
+  int32_t version = s32_at(d, 26), details = s32_at(d, 30), mats = s32_at(d, 34);
+  if (version <= 1) throw std::runtime_error("Unsupported material list version");
+  std::vector<std::string> names;
+  size_t at = 38, rec = 48 + (version > 2 ? 12 : 0) + (version > 3 ? 4 : 0);
+  for (int64_t i = 0; i < (int64_t)mats * details; i++, at += rec) {
+    if (at + rec > d.size()) throw std::runtime_error("Truncated material list");
+    names.emplace_back((const char *)&d[at + 16], strnlen((const char *)&d[at + 16], 32));
+  }
+  return names;
+}
+struct MapTerrain {
+  bool ok = false;
+  TIndex index;
+  TBlock block;
+  double pos[3] = {0, 0, 0}, visible = 500, haze = 250;
+  std::vector<std::string> names;  // the material list's slot names
+  std::map<int, unsigned> tex;     // slot -> texture (0: missing, drawn magenta)
+  unsigned list = 0;               // the tile's draw, compiled once and called per tile
+};
+
 struct MapTex { unsigned id = 0; int mode = 0; bool missing = false, blank = false; };  // mode: 0 opaque, 1 keyed, 2 blended
 struct MapPart {
   std::string shape;  // lowercase stem
@@ -1567,6 +1850,9 @@ struct MapScene {
   std::vector<std::array<double, 16>> views;
   bool view_fallback = false;  // no observer drop points: a view above the objects (the importer uses the terrain top)
   std::vector<MapPart> parts;
+  MapTerrain terrain;
+  struct Px { int w = 0, h = 0; std::vector<unsigned char> px; };
+  std::map<int, Px> terrain_px;  // decoded terrain textures by slot, until uploaded
   size_t triangles = 0;
   double ground = 0, lo[2] = {0, 0}, hi[2] = {0, 0};  // the lowest object (viewer y) and the objects' x/z bounds
   int view = 0;
@@ -1629,6 +1915,39 @@ static void load_mission(MapScene &s, const std::string &path, const std::string
   else if (!s.files.mounted.count(lower(base_of(ted)))) {  // missions mount their terrain volume by convention
     std::string v = s.files.find(path_stem(ted) + ".ted");
     if (!v.empty()) { s.files.mount(v); s.volumes.push_back(base_of(v)); }
+  }
+  if (!ted.empty()) {  // the index, its block (or a stitched grid of blocks), the material list, each used slot's texture
+    MapTerrain &t = s.terrain;
+    try {
+      auto need = [&](const std::string &name) {
+        std::vector<uint8_t> b;
+        if (!s.files.read(name, b)) throw std::runtime_error("Required map resource missing: " + lower(base_of(name)));
+        return b;
+      };
+      t.index = read_terrain_index(need(ted));
+      auto block_file = [&](int n) { return read_terrain_block(need(path_stem(ted) + "#" + std::to_string(n) + ".dtb")); };
+      if (std::set<int32_t>(t.index.block_map.begin(), t.index.block_map.end()).size() == 1) t.block = block_file(t.index.block_map[0]);
+      else {  // drawn once, as one big block
+        t.block = stitch_terrain(t.index, block_file);
+        t.index.columns = t.index.rows = 1;
+      }
+      t.names = dml_names(need(t.index.material_list));
+      if (!mis_floats(terrain->get("position", "0 0 0"), t.pos, 3)) throw std::runtime_error("bad terrain position");
+      t.visible = atof(terrain->get("visibledistance", "500").c_str());
+      t.haze = atof(terrain->get("hazedistance", "250").c_str());
+      t.ok = true;
+    } catch (const std::exception &e) {
+      s.warnings.push_back(std::string("Terrain not drawn: ") + e.what());  // the importer stops here
+      t = MapTerrain();
+    }
+    std::set<int> slots;
+    for (size_t i = 1; t.ok && i < t.block.pairs.size(); i += 2) if (t.block.pairs[i] != 0xffff) slots.insert(t.block.pairs[i]);
+    for (int slot : slots) {
+      int w, h;
+      unsigned char *px = slot < (int)t.names.size() ? map_texture(s, t.names[slot], false, &w, &h) : nullptr;
+      if (px) { s.terrain_px[slot] = {w, h, std::vector<unsigned char>(px, px + (size_t)w * h * 4)}; free(px); }
+      else s.warnings.push_back("Missing terrain texture: " + (slot < (int)t.names.size() ? t.names[slot] : "slot " + std::to_string(slot)));
+    }
   }
   // Datablock -> shape: every script in the base volumes, then loose under base, then a mod's beside its missions.
   std::map<std::string, std::string> shapes, mod_shapes;
@@ -1769,7 +2088,8 @@ static void load_mission(MapScene &s, const std::string &path, const std::string
       for (auto &o : s.objects) { x += o.m[12]; y -= o.m[14]; top = std::max(top, o.m[13]); }
       x /= s.objects.size(); y /= s.objects.size();
     }
-    double p[3] = {x, y - 150, top + 60}, r[3] = {-.5, 0, 0}, m[16];  // ponytail: the importer's top is the terrain's highest point
+    if (s.terrain.ok) top = *std::max_element(s.terrain.block.heights.begin(), s.terrain.block.heights.end());  // the importer's (no z)
+    double p[3] = {x, y - 150, top + 60}, r[3] = {-.5, 0, 0}, m[16];
     mis_placement(p, r, m);
     std::array<double, 16> a;
     std::copy(m, m + 16, a.begin());
@@ -2582,9 +2902,89 @@ static unsigned lit_program(int *u_light) {
 // ---- maps: GL side. Each part's vertices as loaded (not centred), one index run per material, its textures. ----
 static void free_map() {
   for (auto &p : M.parts) for (auto &t : p.tex) if (t.id) glDeleteTextures(1, &t.id);
+  for (auto &[slot, id] : M.terrain.tex) if (id) glDeleteTextures(1, &id);
+  if (M.terrain.list) glDeleteLists(M.terrain.list, 1);
   M = MapScene();
 }
+// viewer.js buildTerrain: one tile's squares (holes left out) sorted by slot, each with its own four corners (the
+// slot's texture turned by the square's orientation, the lightmap as vertex colour) and the checkerboard diagonal.
+// Compiled into a display list: the driver keeps it, and every tile of the repeat calls it.
+static void upload_terrain(MapScene &s) {
+  MapTerrain &t = s.terrain;
+  const TBlock &b = t.block;
+  int size = b.size, unit = t.index.unit, light_step = (b.light_width - 1) / size;
+  float corners[8][4][2];  // lower-left, lower-right, upper-right, upper-left for the 3-bit orientation
+  for (int o = 0; o < 8; o++) {
+    float uv[8][2] = {};
+    uv[0][0] = 0; uv[0][1] = 1; uv[2][0] = 0; uv[2][1] = 0; uv[4][0] = 1; uv[4][1] = 0; uv[6][0] = 1; uv[6][1] = 1;
+    auto swap = [&](int a, int c) { std::swap(uv[a][0], uv[c][0]); std::swap(uv[a][1], uv[c][1]); };
+    if (o & 2) { swap(0, 6); swap(2, 4); }
+    if (o & 4) { swap(0, 2); swap(4, 6); }
+    if (o & 1) { swap(2, 4); swap(2, 6); swap(2, 0); }
+    int order[4] = {0, 6, 4, 2};
+    for (int k = 0; k < 4; k++) { corners[o][k][0] = uv[order[k]][0]; corners[o][k][1] = uv[order[k]][1]; }
+  }
+  std::vector<int> order;
+  for (int sq = 0; sq < size * size; sq++) if (!(b.pairs[sq * 2] >> 3 & 7)) order.push_back(sq);
+  std::stable_sort(order.begin(), order.end(), [&](int a, int c) { return b.pairs[a * 2 + 1] < b.pairs[c * 2 + 1]; });
+  std::vector<float> pos(order.size() * 12), uv(order.size() * 8);
+  std::vector<uint8_t> col(order.size() * 16);
+  std::vector<uint32_t> idx(order.size() * 6);
+  std::vector<std::pair<int, int>> runs;  // (slot, first square in `order`)
+  for (size_t n = 0; n < order.size(); n++) {
+    int sq = order[n], x = sq % size, y = sq / size, slot = b.pairs[sq * 2 + 1];
+    int px[4] = {x, x + 1, x + 1, x}, py[4] = {y, y, y + 1, y + 1};
+    for (int k = 0; k < 4; k++) {
+      pos[n * 12 + k * 3] = (float)(px[k] * unit);
+      pos[n * 12 + k * 3 + 1] = b.heights[(size_t)py[k] * (size + 1) + px[k]];
+      pos[n * 12 + k * 3 + 2] = (float)(-py[k] * unit);
+      uv[n * 8 + k * 2] = corners[b.pairs[sq * 2] & 7][k][0];
+      uv[n * 8 + k * 2 + 1] = corners[b.pairs[sq * 2] & 7][k][1];
+      uint16_t packed = b.light[(size_t)py[k] * light_step * b.light_width + px[k] * light_step];
+      col[n * 16 + k * 4] = (uint8_t)((packed >> 8 & 15) * 17);
+      col[n * 16 + k * 4 + 1] = (uint8_t)((packed >> 4 & 15) * 17);
+      col[n * 16 + k * 4 + 2] = (uint8_t)((packed & 15) * 17);
+      col[n * 16 + k * 4 + 3] = 255;
+    }
+    static const int split[2][6] = {{0, 1, 2, 0, 2, 3}, {0, 1, 3, 1, 2, 3}};  // ponytail: no Starsiege splitBit (T1 packs lack it)
+    for (int k = 0; k < 6; k++) idx[n * 6 + k] = (uint32_t)(n * 4 + split[(x ^ y) & 1][k]);
+    if (runs.empty() || runs.back().first != slot) runs.push_back({slot, (int)n});
+  }
+  for (auto &[slot, px] : s.terrain_px) {  // viewer.js loads terrain tiles without repeat: clamped to the edge
+    t.tex[slot] = upload_mip(px.px.data(), px.w, px.h);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, 0x812F);  // GL_CLAMP_TO_EDGE (GL 1.2; GL_CLAMP would blend the border)
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, 0x812F);
+  }
+  s.terrain_px.clear();
+  glEnableClientState(GL_VERTEX_ARRAY);
+  glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+  glVertexPointer(3, GL_FLOAT, 0, pos.data());
+  glTexCoordPointer(2, GL_FLOAT, 0, uv.data());
+  glColorPointer(4, GL_UNSIGNED_BYTE, 0, col.data());
+  t.list = glGenLists(1);
+  glNewList(t.list, GL_COMPILE);
+  for (size_t r = 0; r < runs.size(); r++) {
+    int first = runs[r].second, count = (r + 1 < runs.size() ? runs[r + 1].second : (int)order.size()) - first;
+    auto it = t.tex.find(runs[r].first);
+    if (it != t.tex.end()) {  // texture x baked light
+      glEnableClientState(GL_COLOR_ARRAY);  // client state acts now, while the draw is compiled
+      glEnable(GL_TEXTURE_2D);
+      glBindTexture(GL_TEXTURE_2D, it->second);
+    } else {  // viewer.js: a slot without a texture is plain magenta, unlit
+      glDisableClientState(GL_COLOR_ARRAY);
+      glDisable(GL_TEXTURE_2D);
+      glColor4ub(0xcc, 0, 0xcc, 255);
+    }
+    glDrawElements(GL_TRIANGLES, count * 6, GL_UNSIGNED_INT, idx.data() + first * 6);
+  }
+  glEndList();
+  glDisableClientState(GL_COLOR_ARRAY);
+  glDisableClientState(GL_VERTEX_ARRAY);
+  glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+  glDisable(GL_TEXTURE_2D);
+}
 static void upload_map(MapScene &s) {
+  if (s.terrain.ok) upload_terrain(s);
   for (auto &p : s.parts) {
     busy("Loading " + s.name + " textures", &p - s.parts.data(), s.parts.size());
     if (!p.ok) continue;
@@ -2609,7 +3009,7 @@ static void upload_map(MapScene &s) {
       if (!px) { t.missing = true; continue; }
       bool alpha = false;
       for (int i = 0; i < w * h && !alpha; i++) alpha = px[i * 4 + 3] < 255;
-      t.id = upload(px, w, h);
+      t.id = upload_mip(px, w, h);
       free(px);
       // viewer.js: a shape's TS flags draw transparent (0x1000) colour-keyed with depth and translucent (0x2000)
       // blended without; a model without flags (the interiors) is blended when its texture has alpha.
@@ -2707,8 +3107,21 @@ static void draw_map(int h) {
   glEnable(GL_DEPTH_TEST);
   glDepthFunc(GL_LEQUAL);
   glDisable(GL_CULL_FACE);  // DoubleSide
-  // A grid at the lowest object, over the objects' extent: the ground until the terrain is read.
-  if (!M.objects.empty()) {
+  if (M.terrain.ok) {  // viewer.js: rows x columns tiles of the one block (the game repeats it without end)
+    const MapTerrain &t = M.terrain;
+    double width = (double)t.block.size * t.index.unit;
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+    for (int row = 0; row < t.index.rows; row++)
+      for (int column = 0; column < t.index.columns; column++) {
+        double m[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, t.pos[0] + column * width, t.pos[2], -(t.pos[1] + row * width), 1};
+        load(m);
+        glCallList(t.list);
+      }
+    glDisable(GL_TEXTURE_2D);
+    glColor4f(1, 1, 1, 1);
+  }
+  // A grid at the lowest object, over the objects' extent: the ground when the terrain cannot be read.
+  if (!M.objects.empty() && !M.terrain.ok) {
     double id[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     load(id);
     double step = 64, x0 = floor((M.lo[0] - 512) / step) * step, x1 = ceil((M.hi[0] + 512) / step) * step;
@@ -3364,6 +3777,11 @@ static void draw_map_panel(int x, int y, int w, int h) {
   text(x, y, std::to_string(shown) + " of " + std::to_string(M.objects.size()) + " objects drawn", 0x9fb0bb, w);
   y += 18;
   text(x, y, std::to_string(M.parts.size()) + " shapes, " + std::to_string(M.triangles) + " triangles", 0x9fb0bb, w);
+  y += 18;
+  if (M.terrain.ok)
+    text(x, y, "Terrain " + std::to_string(M.terrain.index.columns) + " x " + std::to_string(M.terrain.index.rows) + " tiles of " +
+         std::to_string(M.terrain.block.size) + " x " + std::to_string(M.terrain.block.size) + " squares", 0x9fb0bb, w);
+  else text(x, y, "No terrain", 0x9fb0bb, w);
   y += 24;
   std::string where = "View " + std::to_string(M.view + 1) + " of " + std::to_string(M.views.size()) + (M.view_fallback ? " (above the objects)" : "");
   text(x, y, where, 0xe8eef2, w);
@@ -3377,7 +3795,7 @@ static void draw_map_panel(int x, int y, int w, int h) {
   y += 22;
   if (button(x, y, w, 28, "Close map", true, "Leave the map; the model open before comes back.")) { close_map(); return; }
   y += 36;
-  y = text_wrapped(x, y, w, "Drag in the view to look. W/S/A/D move, Space up, Shift down. Not drawn yet: terrain, lighting, sky.", 0x7d8a92, h - 40) + 8;
+  y = text_wrapped(x, y, w, "Drag in the view to look. W/S/A/D move, Space up, Shift down. Not drawn yet: building and shape lighting, sky, fog.", 0x7d8a92, h - 40) + 8;
   if (!M.warnings.empty()) {
     text(x, y, std::to_string(M.warnings.size()) + " warning" + (M.warnings.size() == 1 ? "" : "s"), 0xefb987, w);
     y += 20;
@@ -3669,6 +4087,17 @@ static int run(int argc, char **argv) {
       printf("O\t%d\t%s\t%s\t%c\t%d%s\n", o.entity, o.cls.c_str(), lower(o.shape).c_str(), o.interior ? 'i' : 's', o.part >= 0, mat(o.m).c_str());
     for (auto &v : M.views) printf("V%s\n", mat(v.data()).c_str());
     for (auto &w : M.warnings) printf("W\t%s\n", w.c_str());
+    if (M.terrain.ok) {  // the block's arrays as CRCs (heights float32, pairs and light as u16), for the comparison
+      const MapTerrain &t = M.terrain;
+      auto crc = [](const void *p, size_t n) { const uint8_t *b = (const uint8_t *)p; return crc32_of(std::vector<uint8_t>(b, b + n)); };
+      printf("R\t%d\t%d\t%d\t%d\t%d\t%d\t%.6f\t%.6f\t%.6f\t%08x\t%08x\t%08x\t%s\n", t.block.size, t.index.unit, t.index.rows, t.index.columns,
+             t.block.light_width, (int)t.block.wide, t.pos[0], t.pos[1], t.pos[2], crc(t.block.heights.data(), t.block.heights.size() * 4),
+             crc(t.block.pairs.data(), t.block.pairs.size() * 2), crc(t.block.light.data(), t.block.light.size() * 2), t.index.material_list.c_str());
+      std::set<int> slots;
+      for (size_t i = 1; i < t.block.pairs.size(); i += 2) if (t.block.pairs[i] != 0xffff) slots.insert(t.block.pairs[i]);
+      for (int slot : slots)
+        printf("S\t%d\t%s\t%d\n", slot, slot < (int)t.names.size() ? t.names[slot].c_str() : "", (int)M.terrain_px.count(slot));
+    }
     printf("T\t%zu objects\t%zu parts\t%zu triangles\n", M.objects.size(), M.parts.size(), M.triangles);
     return 0;
   }
@@ -3912,6 +4341,13 @@ static int run(int argc, char **argv) {
         printf("map %s: %zu objects (%d drawn), %zu parts, %zu triangles, %zu views, %zu warnings\n", M.name.c_str(), M.objects.size(), shown,
                M.parts.size(), M.triangles, M.views.size(), M.warnings.size());
         save_view_png(selftest + "/map.png", w, h);
+        {  // the terrain is built and drawn: the view's bottom differs from the background at its top
+          unsigned char top[4], bottom[4];
+          glReadPixels(V.view.cx(), h - 1 - (V.view.y + 4), 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, top);
+          glReadPixels(V.view.cx(), h - 1 - (V.view.y + V.view.h - 8), 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, bottom);
+          int diff = abs(top[0] - bottom[0]) + abs(top[1] - bottom[1]) + abs(top[2] - bottom[2]);
+          check(M.terrain.ok && M.terrain.list && diff > 24, "terrain built and drawn below the horizon (" + std::to_string(diff) + ")");
+        }
         std::vector<double> t;  // draw + glFinish; a self-test window is never in front, so this is not a measurement
         for (int i = 0; i < 21; i++) { double t0 = plat_time(); draw_scene(h); glFinish(); t.push_back((plat_time() - t0) * 1000); }
         std::sort(t.begin(), t.end());
@@ -3943,6 +4379,21 @@ static int run(int argc, char **argv) {
       } else if (frame == 12) {
         check(M.views.size() < 2 || M.view == 1, "key 2 picks the second view");
         save_view_png(selftest + "/map-view2.png", w, h);
+        if (M.terrain.ok) {  // a close look at the ground under the first view: square edges, texture joins
+          const MapTerrain &t = M.terrain;
+          const auto &v = M.views[0];
+          int size = t.block.size;
+          double col = fmod((v[12] - t.pos[0]) / t.index.unit, size), row = fmod((-v[14] - t.pos[1]) / t.index.unit, size);
+          if (col < 0) col += size;
+          if (row < 0) row += size;
+          double ground = t.pos[2] + t.block.heights[(size_t)row * (size + 1) + (size_t)col];
+          V.theta = 0;
+          V.phi = M_PI / 2 - 1.2;
+          V.dist = 1;
+          V.target[0] = v[12]; V.target[1] = ground + 30 - cos(V.phi); V.target[2] = v[14] - sin(V.phi);
+        }
+      } else if (frame == 13) {
+        if (M.terrain.ok) save_view_png(selftest + "/terrain-close.png", w, h);
         close_map();
         check(!M.on && M.parts.empty(), "Close map frees the map");
         plat_post_close();

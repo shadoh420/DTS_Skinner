@@ -50,6 +50,12 @@ typedef unsigned char GLubyte, GLboolean;
   X(void, VertexPointer, (GLint, GLenum, GLsizei, const void *)) \
   X(void, NormalPointer, (GLenum, GLsizei, const void *)) \
   X(void, TexCoordPointer, (GLint, GLenum, GLsizei, const void *)) \
+  X(void, ColorPointer, (GLint, GLenum, GLsizei, const void *)) \
+  X(GLuint, GenLists, (GLsizei)) \
+  X(void, NewList, (GLuint, GLenum)) \
+  X(void, EndList, (void)) \
+  X(void, CallList, (GLuint)) \
+  X(void, DeleteLists, (GLuint, GLsizei)) \
   X(void, DrawElements, (GLenum, GLsizei, GLenum, const void *)) \
   X(void, Lightfv, (GLenum, GLenum, const GLfloat *)) \
   X(void, LightModelfv, (GLenum, const GLfloat *)) \
@@ -86,7 +92,8 @@ enum {
   GL_TEXTURE_ENV = 0x2300, GL_TEXTURE_ENV_MODE = 0x2200, GL_MODULATE = 0x2100,
   GL_COMBINE = 0x8570, GL_COMBINE_RGB = 0x8571, GL_COMBINE_ALPHA = 0x8572, GL_RGB_SCALE = 0x8573,  // GL 1.3 texture combine
   GL_UNPACK_ALIGNMENT = 0x0CF5, GL_PACK_ALIGNMENT = 0x0D05,
-  GL_VERTEX_ARRAY = 0x8074, GL_NORMAL_ARRAY = 0x8075, GL_TEXTURE_COORD_ARRAY = 0x8078,
+  GL_VERTEX_ARRAY = 0x8074, GL_NORMAL_ARRAY = 0x8075, GL_COLOR_ARRAY = 0x8076, GL_TEXTURE_COORD_ARRAY = 0x8078,
+  GL_COMPILE = 0x1300,
   GL_POSITION = 0x1203, GL_DIFFUSE = 0x1201, GL_AMBIENT = 0x1200, GL_LIGHT_MODEL_AMBIENT = 0x0B53,
   GL_AMBIENT_AND_DIFFUSE = 0x1602, GL_SMOOTH = 0x1D01,
   GL_VENDOR = 0x1F00, GL_RENDERER = 0x1F01, GL_VERSION = 0x1F02,

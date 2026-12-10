@@ -94,12 +94,14 @@ OpenGL driver threads overflow.
     skinner.exe --selftest OUTDIR model.dts [--slot N=image]... [--view WxH]
     skinner.exe --selftest OUTDIR [--library DIR] [--settings FILE]
     skinner.exe mission.mis                             (open a Tribes 1 mission as a map)
-    skinner.exe --map-dump mission.mis [--library BASE] (no window: volumes, placed objects, views, warnings)
+    skinner.exe --map-dump mission.mis [--library BASE] (no window: volumes, placed objects, views, warnings,
+                                                         terrain size and array CRCs, terrain slots)
     skinner.exe --selftest OUTDIR mission.mis
 
 A mission (Open, a drop, or the command line) shows its objects in place, read from the mission's install: the
 nearest folder above it holding `base/`. Drag to look, W/S/A/D to move, Space/Shift up and down, the wheel for
-speed, 1-9 for the observer views, as the web Maps page. Step 1 of 4: no terrain, lighting, sky or animation yet.
+speed, 1-9 for the observer views, as the web Maps page. The terrain repeats as the page draws it, with its baked
+light; buildings and shapes are not lit yet, and there is no sky, fog or animation (steps 3 and 4 of 4).
 
 A model inside a volume is named `volume|member`, as `--list` prints it. `SKINNER_NO_MSAA=1` and
 `SKINNER_NO_SHADERS=1` turn those off; for tests, `SKINNER_NO_COMBINE=1` forces the plain GL 1.1 light and
@@ -118,7 +120,7 @@ only with `--settings`, and refuse to edit tags or families unless `SKINNER_DATA
 
 ## Not ported yet
 
-Other games' importers and catalogs, the rest of the T1 map viewer (terrain, lightmaps, sun, sky, fog, lights,
+Other games' importers and catalogs, the rest of the T1 map viewer (building lightmaps, sun, sky, fog, lights,
 item spin, power animations, RPG zones and bots), notes, and Linux/macOS windowing (the window and GL layer is Win32 only).
 Compressed `.vol` members. A classic bitmap's palette comes from its volume's world, not from the mission that uses it
 (only the map importer knows that). Against the 1.40 PNGs of the same names it gives the same colours for every
