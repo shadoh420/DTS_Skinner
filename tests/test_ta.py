@@ -123,6 +123,14 @@ class AtRestTest(unittest.TestCase):
         self.assertTrue(initially_visible(shape, obj(1, 1, 1)))
         self.assertFalse(initially_visible(shape, obj(1, 2, 1)))  # Only "visibility" counts at rest.
 
+    def test_version_7_keyframe_flags_move_down_as_the_engine_moves_them(self):
+        from dts_module.dts import v7_keyframe
+        # Bits 31-28 (visible, visibility, material, frame) become 0x8000-0x1000; the slot stays in the low bits.
+        hulk, shown, node = v7_keyframe(0, 1, 0x40000000), v7_keyframe(0, 1, 0xc0000000), v7_keyframe(0, 7, 0x90000003)
+        self.assertEqual((hulk.mat_index, shown.mat_index, node.mat_index), (0x4000, 0xc000, 0x9003))
+        self.assertEqual((node.material_slot, node.key_value), (3, 7))
+        self.assertEqual(v7_keyframe(0, 0, -0x40000000).mat_index, 0xc000)  # versions 3-6 read the word signed
+
 
 if __name__ == '__main__':
     unittest.main()
