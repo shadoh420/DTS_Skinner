@@ -35,6 +35,12 @@ typedef unsigned char GLubyte, GLboolean;
   X(void, DeleteTextures, (GLsizei, const GLuint *)) \
   X(void, BindTexture, (GLenum, GLuint)) \
   X(void, TexImage2D, (GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *)) \
+  X(void, TexSubImage2D, (GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void *)) \
+  X(void, GetTexImage, (GLenum, GLint, GLenum, GLenum, void *)) \
+  X(void, Fogi, (GLenum, GLint)) \
+  X(void, Fogf, (GLenum, GLfloat)) \
+  X(void, Fogfv, (GLenum, const GLfloat *)) \
+  X(void, PointSize, (GLfloat)) \
   X(void, TexParameteri, (GLenum, GLenum, GLint)) \
   X(void, TexEnvi, (GLenum, GLenum, GLint)) \
   X(void, PixelStorei, (GLenum, GLint)) \
@@ -91,7 +97,7 @@ enum {
   GL_TEXTURE_WRAP_T = 0x2803, GL_NEAREST = 0x2600, GL_LINEAR = 0x2601, GL_REPEAT = 0x2901, GL_CLAMP = 0x2900,
   GL_TEXTURE_ENV = 0x2300, GL_TEXTURE_ENV_MODE = 0x2200, GL_MODULATE = 0x2100,
   GL_COMBINE = 0x8570, GL_COMBINE_RGB = 0x8571, GL_COMBINE_ALPHA = 0x8572, GL_RGB_SCALE = 0x8573,  // GL 1.3 texture combine
-  GL_UNPACK_ALIGNMENT = 0x0CF5, GL_PACK_ALIGNMENT = 0x0D05,
+  GL_UNPACK_ALIGNMENT = 0x0CF5, GL_PACK_ALIGNMENT = 0x0D05, GL_UNPACK_ROW_LENGTH = 0x0CF2,
   GL_VERTEX_ARRAY = 0x8074, GL_NORMAL_ARRAY = 0x8075, GL_COLOR_ARRAY = 0x8076, GL_TEXTURE_COORD_ARRAY = 0x8078,
   GL_COMPILE = 0x1300,
   GL_POSITION = 0x1203, GL_DIFFUSE = 0x1201, GL_AMBIENT = 0x1200, GL_LIGHT_MODEL_AMBIENT = 0x0B53,
@@ -99,6 +105,8 @@ enum {
   GL_VENDOR = 0x1F00, GL_RENDERER = 0x1F01, GL_VERSION = 0x1F02,
   GL_FRAGMENT_SHADER = 0x8B30, GL_VERTEX_SHADER = 0x8B31, GL_COMPILE_STATUS = 0x8B81, GL_LINK_STATUS = 0x8B82,
   GL_TEXTURE0 = 0x84C0, GL_TEXTURE1 = 0x84C1, GL_CLAMP_TO_EDGE = 0x812F,
+  GL_FOG = 0x0B60, GL_FOG_MODE = 0x0B65, GL_FOG_START = 0x0B63, GL_FOG_END = 0x0B64, GL_FOG_COLOR = 0x0B66,
+  GL_POINTS = 0, GL_TRIANGLE_FAN = 6,
 };
 
 // GL 1.3 multitexture, optional (building lightmaps): from the driver, each null when absent.
@@ -121,5 +129,10 @@ typedef char GLchar;
   X(void, UseProgram, (GLuint)) \
   X(GLint, GetUniformLocation, (GLuint, const GLchar *)) \
   X(void, Uniform1i, (GLint, GLint)) \
-  X(void, Uniform3f, (GLint, GLfloat, GLfloat, GLfloat))
+  X(void, Uniform3f, (GLint, GLfloat, GLfloat, GLfloat)) \
+  X(void, Uniform1f, (GLint, GLfloat)) \
+  X(void, Uniform2f, (GLint, GLfloat, GLfloat)) \
+  X(void, Uniform4fv, (GLint, GLsizei, const GLfloat *)) \
+  X(void, DeleteShader, (GLuint)) \
+  X(void, DeleteProgram, (GLuint))
 #endif

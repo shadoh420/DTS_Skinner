@@ -1431,6 +1431,16 @@ static void mis_walk(const MisNode &n, std::vector<std::string> &groups, std::ve
   for (auto &k : n.kids) mis_walk(k, groups, out);
   groups.pop_back();
 }
+static bool py_number(const std::string &text, double *out, bool integer = false) {  // float() / int() of a field
+  const char *s = text.c_str();
+  while (*s && space_char(*s)) s++;
+  char *end;
+  if (integer) { long v = strtol(s, &end, 10); *out = (double)v; }
+  else *out = strtod(s, &end);
+  if (end == s || (!integer && strpbrk(s, "xX"))) return false;
+  while (*end && space_char(*end)) end++;
+  return *end == 0;
+}
 static bool mis_floats(const std::string &text, double *out, int count) {  // floats(): exactly `count` finite numbers
   int n = 0;
   for (size_t i = 0; i < text.size();) {
@@ -1539,10 +1549,11 @@ struct MapFiles {
     return !p.empty() && read_plain(p, out);
   }
 };
-// Install.datablocks' scan: `XxxData name { ... shapeFile = "file"; ... };` at a line start; a later one wins.
-// `lit` collects blocks with an ItemData light (lightType 1 or 2): a mod's such block, without a shape, replaces the
-// base entry whole in the importer's {**base, **mod}, so it hides the base shape.
-static void scan_datablocks(const std::string &text, std::map<std::string, std::string> &shapes, std::set<std::string> *lit = nullptr) {
+// Install.datablocks' scan: `XxxData name { ... shapeFile = "file"; ... };` at a line start; a later one wins, key by
+// key. light: Item::getLight's lightType 1 (constant) or 2 (pulsing), radius 3, period 1.5 s and white unless set.
+// A mod's entries replace the base's whole ({**base, **mod}), so a mod block with a light and no shape hides the shape.
+struct Datablock { std::string shape; bool light = false; int type = 0; double radius = 3, time = 1.5; std::vector<double> color; };
+static void scan_datablocks(const std::string &text, std::map<std::string, Datablock> &found) {
   size_t ls = 0;
   while (ls < text.size()) {
     size_t i = ls, next_line = text.find('\n', ls);
@@ -1569,10 +1580,36 @@ static void scan_datablocks(const std::string &text, std::map<std::string, std::
       if (j >= body.size() || body[j] != '"') continue;
       size_t q = body.find('"', j + 1);
       if (q == std::string::npos || q == j + 1) continue;
-      shapes[lower(name)] = path_stem(body.substr(j + 1, q - j - 1));
+      found[lower(name)].shape = path_stem(body.substr(j + 1, q - j - 1));
       break;
     }
-    for (size_t at = lit ? body.find("lightType") : std::string::npos; at != std::string::npos; at = body.find("lightType", at + 1)) {
+    // re.search(key + r'\s*=\s*\{?([^;}]+)', body)[1], else the default; float() of it (None: not a number, where
+    // the importer stops)
+    auto value = [&](const char *key, const char *fallback) -> std::string {
+      size_t kl = strlen(key);
+      for (size_t at = body.find(key); at != std::string::npos; at = body.find(key, at + 1)) {
+        size_t j = at + kl;
+        while (j < body.size() && space_char(body[j])) j++;
+        if (j >= body.size() || body[j] != '=') continue;
+        j++;
+        while (j < body.size() && space_char(body[j])) j++;
+        if (j < body.size() && body[j] == '{') j++;
+        size_t e = j;
+        while (e < body.size() && body[e] != ';' && body[e] != '}') e++;
+        if (e > j) return body.substr(j, e - j);
+      }
+      return fallback;
+    };
+    auto number = [](const std::string &t, double *out) {
+      char *end;
+      const char *s = t.c_str();
+      while (*s && space_char(*s)) s++;
+      *out = strtod(s, &end);
+      if (end == s || strpbrk(s, "xX")) return false;
+      while (*end && space_char(*end)) end++;
+      return *end == 0;
+    };
+    for (size_t at = body.find("lightType"); at != std::string::npos; at = body.find("lightType", at + 1)) {
       size_t j = at + 9;
       while (j < body.size() && space_char(body[j])) j++;
       if (j >= body.size() || body[j] != '=') continue;
@@ -1582,7 +1619,29 @@ static void scan_datablocks(const std::string &text, std::map<std::string, std::
       while (j < body.size() && isdigit((unsigned char)body[j])) j++;
       if (j == d) continue;
       std::string kind = body.substr(d, j - d);
-      if (kind == "1" || kind == "2") lit->insert(lower(name));
+      if (kind == "1" || kind == "2") {
+        Datablock glow;
+        bool ok = number(value("lightRadius", "3"), &glow.radius) && number(value("lightTime", "1.5"), &glow.time);
+        std::string c = value("lightColor", "1 1 1");  // re.split(r'[\s,]+', value.strip()), [:3]
+        for (size_t a = 0; ok && glow.color.size() < 3;) {
+          while (a < c.size() && (space_char(c[a]) || c[a] == ',')) a++;
+          if (a >= c.size()) break;
+          size_t b = a;
+          while (b < c.size() && !space_char(c[b]) && c[b] != ',') b++;
+          double v;
+          ok = number(c.substr(a, b - a), &v);
+          glow.color.push_back(v);
+          a = b;
+        }
+        if (ok) {
+          Datablock &f = found[lower(name)];
+          f.light = true;
+          f.type = kind[0] - '0';
+          f.radius = glow.radius;
+          f.time = glow.time;
+          f.color = glow.color;
+        }
+      }
       break;
     }
     next_line = text.find('\n', close + 2);  // a match ends mid-line; the next can only start on a later line
@@ -1955,6 +2014,7 @@ struct Baked {
   int w = 0, h = 0;
   std::vector<uint8_t> rgb;     // the importer's atlas: mission light, the lights that never change, the sun
   std::vector<float> uv;        // atlas coordinates per exported vertex, in export_interior's order
+  std::vector<uint8_t> anim;    // the importer's .anim: the lights the game animates (empty: none)
   uint32_t crc_rgb = 0, crc_uv = 0;
 };
 // bake_lightmap for one placed interior. sun (may be empty): the 4-bit channels added to a face flagged as seen from
@@ -1962,7 +2022,7 @@ struct Baked {
 // add as they change; with `first_states` each one's state at time 0 is added after the CRCs, as the page's step(0)
 // shows before any time passes.
 static Baked bake_lightmap(const dts::Dig &geo, const Lighting &base, const Lighting *mission,
-                           const std::function<std::array<int, 3>(const double *)> &sun, bool first_states) {
+                           const std::function<std::array<int, 3>(const double *)> &sun) {
   if (geo.build != base.build || (mission && mission->build != base.build) || geo.surfaces.size() != base.surfaces.size())
     throw std::runtime_error("Interior lighting does not match its geometry");
   static const std::map<int32_t, int32_t> none;
@@ -2092,37 +2152,194 @@ static Baked bake_lightmap(const dts::Dig &geo, const Lighting &base, const Ligh
   }
   out.crc_rgb = crc32_of(out.rgb);
   out.crc_uv = crc32_of(std::vector<uint8_t>((const uint8_t *)out.uv.data(), (const uint8_t *)(out.uv.data() + out.uv.size())));
-  if (!first_states) return out;
-  // ponytail: animated lights frozen at their time-0 state (viewer.js step(0)); step 4 runs them.
-  std::map<int, const Cell *> by_index;
-  for (auto &c : cells) if (c.w * c.h && (base.surfaces[c.index].width * base.surfaces[c.index].height)) by_index[c.index] = &c;
-  std::map<int, Cell> lit;
+  // The lights the game animates, as the importer packs them for the viewer (little-endian): light and cell counts
+  // (2i); each cell's atlas rectangle (4H); per light flags, duration, state count (Ifi); per state its time, 16-bit
+  // colour and entry count (f3H2xi), per entry a cell and the offset of its intensity map (2i); then the maps, a byte
+  // per texel, each distinct map once.
+  std::map<int, std::pair<int, int>> sizes;  // cells the game draws
+  for (auto &c : cells) if (base.surfaces[c.index].width * base.surfaces[c.index].height) sizes[c.index] = {c.w, c.h};
+  std::vector<int> used;  // surfaces in order of first use; the cell number is the position
+  std::map<std::vector<uint8_t>, int32_t> offsets;
+  std::vector<uint8_t> intensities, lights;
+  int light_count = 0;
+  auto put = [](std::vector<uint8_t> &v, const void *p, size_t n) { v.insert(v.end(), (const uint8_t *)p, (const uint8_t *)p + n); };
   for (auto *l : animated) {
     int64_t lo, hi;
     states_of(*l, lo, hi);
-    if (hi - lo < 2) continue;
-    const auto &s0 = base.states[lo], &s1 = base.states[lo + 1];
-    double span = s1.time - s0.time, mix = (l->flags & 4) ? 0 : span ? (0 - s0.time) / span : 1;
-    int colour[3];
-    for (int k = 0; k < 3; k++) colour[k] = (int)floor((s0.c[k] + (s1.c[k] - s0.c[k]) * mix) / 256 + .5) & 255;
-    int64_t a, b;
-    data_of(s0, a, b);
-    for (int64_t k = a; k < b; k++) {
-      const auto &e = base.data[k];
-      auto cell = by_index.find(e.surface);
-      if (e.start < 0 || cell == by_index.end()) continue;
-      size_t n = (size_t)cell->second->w * cell->second->h;
-      if ((size_t)e.start + n > base.maps.size()) continue;
-      if (*std::max_element(base.maps.begin() + e.start, base.maps.begin() + e.start + n) < 16) continue;
-      Cell &c = lit.emplace(e.surface, *cell->second).first->second;
-      for (size_t p = 0; p < n; p++) {
-        int i = base.maps[e.start + p];
-        if (i >= 16) c.c[p] = add_light(c.c[p], colour[0] * i >> 12, colour[1] * i >> 12, colour[2] * i >> 12);
+    std::vector<uint8_t> packed;
+    bool any = false;
+    for (int64_t si = lo; si < hi; si++) {
+      const auto &s = base.states[si];
+      std::vector<uint8_t> entries;
+      int32_t count = 0;
+      int64_t a, b;
+      data_of(s, a, b);
+      for (int64_t k = a; k < b; k++) {
+        const auto &e = base.data[k];
+        auto size = sizes.find(e.surface);
+        if (e.start < 0 || size == sizes.end()) continue;
+        size_t n = (size_t)size->second.first * size->second.second;
+        if ((size_t)e.start + n > base.maps.size()) continue;
+        std::vector<uint8_t> texels(base.maps.begin() + e.start, base.maps.begin() + e.start + n);
+        if (texels.empty() || *std::max_element(texels.begin(), texels.end()) < 16) continue;  // the game adds nothing under 16
+        auto off = offsets.find(texels);
+        if (off == offsets.end()) {
+          off = offsets.emplace(texels, (int32_t)intensities.size()).first;
+          intensities.insert(intensities.end(), texels.begin(), texels.end());
+        }
+        auto at = std::find(used.begin(), used.end(), (int)e.surface);
+        int32_t cell = (int32_t)(at - used.begin());
+        if (at == used.end()) used.push_back(e.surface);
+        put(entries, &cell, 4);
+        put(entries, &off->second, 4);
+        count++;
       }
+      uint16_t c3[3] = {s.c[0], s.c[1], s.c[2]}, pad = 0;
+      put(packed, &s.time, 4);
+      put(packed, c3, 6);
+      put(packed, &pad, 2);
+      put(packed, &count, 4);
+      packed.insert(packed.end(), entries.begin(), entries.end());
+      any = any || count;
     }
+    if (!any) continue;
+    int32_t states = (int32_t)(hi - lo);
+    put(lights, &l->flags, 4);
+    put(lights, &l->duration, 4);
+    put(lights, &states, 4);
+    lights.insert(lights.end(), packed.begin(), packed.end());
+    light_count++;
   }
-  for (auto &[index, c] : lit) paint(c);
+  if (light_count) {
+    int32_t head[2] = {light_count, (int32_t)used.size()};
+    put(out.anim, head, 8);
+    for (int surface : used) {
+      uint16_t r[4] = {(uint16_t)placed[surface].first, (uint16_t)placed[surface].second, (uint16_t)sizes[surface].first, (uint16_t)sizes[surface].second};
+      put(out.anim, r, 8);
+    }
+    out.anim.insert(out.anim.end(), lights.begin(), lights.end());
+    out.anim.insert(out.anim.end(), intensities.begin(), intensities.end());
+  }
   return out;
+}
+// viewer.js loadLightMap's stepping, after DarkStar's ITRInstance: each light loops through its states (a flicker
+// light, flag 4, picks a state at random every states[1].time, weighted by how long each lasts; any other blends
+// from each state's colour to the next one's), and colour x intensity is added to the 4-bit atlas, saturating.
+// Blended on the CPU as the page does; only the changed cells are uploaded (the page uploads the whole atlas, which
+// on CAMPAIGN is 7.5M texels a step).
+struct LightAnim {
+  struct Cell { int x, y, w, h; std::vector<int> lights; bool dirty = false; };
+  struct State { float time; int c[3]; std::map<int, int32_t> maps; };  // cell -> intensity map offset
+  struct Light { uint32_t flags; float duration; double time = 0; int state = -1, colour[3] = {0, 0, 0}; std::vector<State> states; };
+  std::vector<Cell> cells;
+  std::vector<Light> lights;
+  std::vector<uint8_t> intensity, base;  // base: the atlas without them, RGB
+  int width = 0;
+  uint32_t rng = 1;
+};
+static bool parse_light_anim(const std::vector<uint8_t> &d, LightAnim &a) {
+  size_t at = 0;
+  auto need = [&](size_t n) { return at + n <= d.size(); };
+  auto i32 = [&] { int32_t v; memcpy(&v, &d[at], 4); at += 4; return v; };
+  auto u16 = [&] { uint16_t v; memcpy(&v, &d[at], 2); at += 2; return v; };
+  if (!need(8)) return false;
+  int lights = i32(), cells = i32();
+  if (lights < 0 || cells < 0 || !need((size_t)cells * 8)) return false;
+  for (int i = 0; i < cells; i++) { LightAnim::Cell c; c.x = u16(); c.y = u16(); c.w = u16(); c.h = u16(); a.cells.push_back(c); }
+  for (int i = 0; i < lights; i++) {
+    if (!need(12)) return false;
+    LightAnim::Light l;
+    l.flags = (uint32_t)i32();
+    memcpy(&l.duration, &d[at], 4);
+    at += 4;
+    int states = i32();
+    for (int s = 0; s < states; s++) {
+      if (!need(16)) return false;
+      LightAnim::State st;
+      memcpy(&st.time, &d[at], 4);
+      at += 4;
+      for (int k = 0; k < 3; k++) st.c[k] = u16();
+      at += 2;
+      int entries = i32();
+      if (entries < 0 || !need((size_t)entries * 8)) return false;
+      for (int e = 0; e < entries; e++) {
+        int cell = i32();
+        int32_t offset = i32();
+        if (cell < 0 || cell >= cells) return false;
+        st.maps[cell] = offset;
+        auto &ls = a.cells[cell].lights;
+        if (std::find(ls.begin(), ls.end(), i) == ls.end()) ls.push_back(i);
+      }
+      l.states.push_back(std::move(st));
+    }
+    if (l.states.empty() || !(l.duration > 0) || ((l.flags & 4) && (l.states.size() < 2 || !(l.states[1].time > 0)))) return false;
+    a.lights.push_back(std::move(l));
+  }
+  a.intensity.assign(d.begin() + at, d.end());
+  for (auto &c : a.cells)
+    for (int li : c.lights)
+      for (auto &st : a.lights[li].states) {
+        auto m = st.maps.find((int)(&c - a.cells.data()));
+        if (m != st.maps.end() && (m->second < 0 || (size_t)m->second + (size_t)c.w * c.h > a.intensity.size())) return false;
+      }
+  return true;
+}
+// One step of `seconds`; px is the RGBA atlas (rows of a.width). True when a texel changed.
+static bool step_light_anim(LightAnim &a, double seconds, std::vector<uint8_t> &px) {
+  std::set<int> changed;
+  for (auto &l : a.lights) {
+    auto &states = l.states;
+    int last = (int)states.size() - 1, index = 0;
+    double mix = 0;
+    l.time += seconds;
+    while (l.time > l.duration) l.time -= l.duration;
+    if (l.flags & 4) {
+      if (l.state >= 0) {
+        if (l.time < states[1].time) continue;
+        l.time = fmod(l.time, states[1].time);
+        a.rng = a.rng * 1103515245u + 12345u;  // ponytail: a fixed sequence in place of Math.random, so runs repeat
+        double pick = (a.rng >> 8) / 16777216.0 * l.duration;
+        index = -1;
+        for (int n = 1; n <= last; n++) if (states[n].time > pick) { index = n - 1; break; }
+        if (index < 0) index = last;
+      }
+    } else {
+      while (index < last && l.time > states[index + 1].time) index++;
+      double span = (index < last ? states[index + 1].time : l.duration) - states[index].time;
+      mix = span ? (l.time - states[index].time) / span : 1;
+    }
+    const int *from = states[index].c, *to = states[index < last ? index + 1 : 0].c;
+    int colour[3];
+    for (int k = 0; k < 3; k++) colour[k] = (int)floor((from[k] + (to[k] - from[k]) * mix) / 256 + .5) & 255;
+    if (index == l.state && !memcmp(colour, l.colour, sizeof colour)) continue;
+    for (auto &[cell, off] : states[std::max(l.state, 0)].maps) changed.insert(cell);
+    for (auto &[cell, off] : states[index].maps) changed.insert(cell);
+    l.state = index;
+    memcpy(l.colour, colour, sizeof colour);
+  }
+  for (int ci : changed) {
+    auto &c = a.cells[ci];
+    c.dirty = true;
+    std::vector<std::pair<const int *, int32_t>> sources;
+    for (int li : c.lights) {
+      const auto &l = a.lights[li];
+      auto m = l.states[l.state].maps.find(ci);
+      if (m != l.states[l.state].maps.end() && (l.colour[0] || l.colour[1] || l.colour[2])) sources.push_back({l.colour, m->second});
+    }
+    for (int v = -1; v <= c.h; v++)  // one texel beyond each edge is the gutter, which repeats the edge
+      for (int u = -1; u <= c.w; u++) {
+        int s = std::max(0, std::min(c.w - 1, u)), t = std::max(0, std::min(c.h - 1, v));
+        size_t src = ((size_t)(c.y + t) * a.width + c.x + s) * 3, dst = ((size_t)(c.y + v) * a.width + c.x + u) * 4;
+        int rgb[3] = {a.base[src] / 17, a.base[src + 1] / 17, a.base[src + 2] / 17};
+        for (auto &[colour, start] : sources) {
+          int level = a.intensity[start + (size_t)t * c.w + s];
+          if (level < 16) continue;
+          for (int k = 0; k < 3; k++) rgb[k] += colour[k] * level >> 12;
+        }
+        for (int k = 0; k < 3; k++) px[dst + k] = (uint8_t)(std::min(15, rgb[k]) * 17);
+      }
+  }
+  return !changed.empty();
 }
 struct MapTerrain {
   bool ok = false;
@@ -2137,7 +2354,7 @@ struct MapTerrain {
 // mode: 0 opaque, 1 keyed, 2 blended. cut: three's alphaTest (texels under it are dropped; 0 none). unlit: a shape's
 // TS flags draw it without the sun (0x100 unshaded, 0x1000 transparent, 0x2000 translucent); add: translucent with an
 // additive bitmap, which adds itself.
-struct MapTex { unsigned id = 0; int mode = 0; float cut = 0; bool missing = false, blank = false, unlit = false, add = false; };
+struct MapTex { unsigned id = 0; int mode = 0; float cut = 0; bool missing = false, blank = false, unlit = false, add = false, nofog = false; };
 struct MapPart {
   std::string shape;  // lowercase stem
   bool interior = false, ok = false;
@@ -2147,17 +2364,47 @@ struct MapPart {
   std::vector<dts::Group> runs;
   std::vector<MapTex> tex;
 };
+// What a building's BSP says about seeing out (DarkStar's SimInteriorShape::renderLinks and ITRGeometry::getOutsideBits).
+struct Shell {
+  float box[6];
+  std::vector<std::array<float, 4>> planes;
+  std::vector<dts::Dig::Node> nodes;
+  int solid = 0;
+  std::vector<uint8_t> outside;  // per empty leaf: the faces of the box seen from it (0x80 >> face); 0 sees nothing out
+};
 struct MapObject {
   std::string name, cls, shape, datablock, file;  // file: an interior's placed .dis (name.N.dis: the mission's lit instance)
-  bool interior = false;
+  bool interior = false, container = true;
+  std::shared_ptr<Shell> shell;       // an unlinked building's BSP, for the camera closed inside it
+  int inside = -1;                    // the building whose box holds this object's whole box (its container), else -1
+  double lo[3] = {0, 0, 0}, hi[3] = {0, 0, 0};  // world box
   int entity = 0, part = -1;
   double m[16], rot[3] = {0, 0, 0};  // rot: the mission's DarkStar Euler rotation
   Baked lm;                           // a building's lightmap atlas (lm.w 0: none, drawn sun-lit)
   std::string light_from;             // the .dis it was baked from
   char light_mode = 0;                // m: the mission's relit instance, s: own lighting + sun, b: own lighting (linked)
   unsigned light_tex = 0;
+  bool spin = false;                  // an item that rotates: 3 rad/s about up (Item::clientProcess)
+  int clip = -1;                      // its shape's "power" sequence in MapScene::clips (StaticShape::onPower)
+  std::shared_ptr<LightAnim> anim;    // its lights the game animates, stepping lm_px (the atlas as uploaded)
+  std::vector<uint8_t> lm_px;
+  bool lm_dirty = false;
 };
 struct MapSun { double azimuth = 0, incidence = 45, intensity[3] = {.6, .6, .6}, ambient[3] = {.4, .4, .4}; };
+// import_mission's sky: sixteen panels of the sky material list's textures (slot -1: no panel) with caps coloured from
+// the first texture's corners, or a plain colour when the list cannot be read.
+struct MapImage { int w = 0, h = 0; std::vector<unsigned char> px; unsigned id = 0; };  // RGBA until uploaded
+struct MapSky {
+  bool textured = false;
+  int color[3] = {128, 140, 150}, top[3] = {0, 0, 0}, bottom[3] = {0, 0, 0};
+  double size = 600, feature = 0;
+  int slot[16];                  // index into images, -1 none
+  std::vector<MapImage> images;  // the material list's textures in order (w 0: the install lacks it)
+};
+struct MapPlanet { MapImage image; double azimuth, incidence, size, distance, intensity[3]; bool flare; };
+// A point light: a type-2 SimLight, or an item whose datablock glows (Item::getLight, pulse: its period, s). fixed:
+// isStatic, already in the bakes, so it lights shapes only.
+struct MapLight { double pos[3], range, color[3]; bool fixed = false; double pulse = 0; };
 struct MapScene {
   bool on = false;
   std::string path, name;
@@ -2170,12 +2417,25 @@ struct MapScene {
   std::vector<MapPart> parts;
   MapTerrain terrain;
   MapSun sun;
+  MapSky sky;
+  int haze[3] = {128, 140, 150};  // the palette's haze colour, else the first sky texture's bottom-left texel, else the sky colour
+  bool stars = false;
+  double star_colors[3][3] = {{1, 1, 1}, {.5, .5, .5}, {.25, .25, .25}};
+  std::vector<MapPlanet> planets;
+  std::vector<MapLight> lights;
+  // A shape's baked "power" sequence: its own geometry (animate_t1's), whose vertices step through the frames, drawn
+  // with the part's textures; IFL tracks keep the IFL keys in range of the part's slots. Placements share it.
+  struct Clip { int part; dts::Clip c; std::vector<float> v, uv, n; std::vector<uint32_t> idx; std::vector<dts::Group> groups; std::vector<int> slot; };
+  std::vector<Clip> clips;
   struct Px { int w = 0, h = 0; std::vector<unsigned char> px; };
   std::map<int, Px> terrain_px;  // decoded terrain textures by slot, until uploaded
   size_t triangles = 0;
   double ground = 0, lo[2] = {0, 0}, hi[2] = {0, 0};  // the lowest object (viewer y) and the objects' x/z bounds
   int view = 0;
   double speed = 40, fov = 90;  // the map page's start speed and field of view
+  bool fog = true, animate = true;  // the page's Fog and Lights (building lights that change) switches, both on
+  int closed = -1;                  // the building the last frame's camera was shut inside (closed_in)
+  double clock = 0, light_time = 0;  // seconds since the map opened; building light time not yet stepped
 } M;
 
 // import_t1_map.bitmap_attributes: a PBMP's head flags (BMA_*: 1 transparent, 4 translucent, 16 additive), else 0.
@@ -2237,11 +2497,14 @@ static void load_mission(MapScene &s, const std::string &path, const std::string
       s.files.mount(v);
       s.volumes.push_back(base_of(v));
     }
+  bool palette_haze = false;
   if (const MisNode *p = first("simpalette")) {  // read_palettes; an install with PNG textures ships none
     std::vector<uint8_t> b;
-    if (!p->get("filename").empty() && s.files.read(p->get("filename"), b) && read_pl98(b, s.pal.by_id) && b.size() >= 52 + 1028)
+    if (!p->get("filename").empty() && s.files.read(p->get("filename"), b) && read_pl98(b, s.pal.by_id) && b.size() >= 52 + 1028) {
       s.pal.first = le32(&b[52 + 1024]);
-    else s.pal.by_id.clear();
+      int32_t at = (int32_t)le32(&b[16]);  // read_palettes: the haze index into the first palette
+      if (at >= 0 && at < 256 && !s.pal.by_id.empty()) { for (int k = 0; k < 3; k++) s.haze[k] = b[52 + at * 4 + k]; palette_haze = true; }
+    } else s.pal.by_id.clear();
   }
   const MisNode *terrain = first("simterrain");
   std::string ted = terrain ? terrain->get("tedfilename") : "";
@@ -2284,12 +2547,12 @@ static void load_mission(MapScene &s, const std::string &path, const std::string
     }
   }
   // Datablock -> shape: every script in the base volumes, then loose under base, then a mod's beside its missions.
-  std::map<std::string, std::string> shapes, mod_shapes;
+  std::map<std::string, Datablock> blocks, mod_blocks;
   for (auto &n : s.files.all_order)
     if (ends_with_ci(n, ".cs")) {
       std::vector<uint8_t> b;
       auto &e = s.files.all[n];
-      if (read_zip_at(e.first, e.second, b)) scan_datablocks(std::string(b.begin(), b.end()), shapes);
+      if (read_zip_at(e.first, e.second, b)) scan_datablocks(std::string(b.begin(), b.end()), blocks);
     }
   std::vector<std::string> loose, scripts;
   scan_dir(base, 0, loose);
@@ -2301,7 +2564,7 @@ static void load_mission(MapScene &s, const std::string &path, const std::string
     return v;
   };
   std::sort(scripts.begin(), scripts.end(), [&](const std::string &a, const std::string &b) { return parts_of(a) < parts_of(b); });
-  for (auto &f : scripts) { std::vector<uint8_t> b; if (read_plain(f, b)) scan_datablocks(std::string(b.begin(), b.end()), shapes); }
+  for (auto &f : scripts) { std::vector<uint8_t> b; if (read_plain(f, b)) scan_datablocks(std::string(b.begin(), b.end()), blocks); }
   std::string nb = norm_path(base), nm = norm_path(mdir);
   if (nm != nb && nm.compare(0, nb.size() + 1, nb + "/") != 0) {
     std::vector<std::string> mod;
@@ -2315,11 +2578,11 @@ static void load_mission(MapScene &s, const std::string &path, const std::string
     for (auto &[k, p] : s.files.files(mdir)) if (ends_with_ci(k, ".cs")) here.push_back(p);
     std::sort(here.begin(), here.end(), [&](const std::string &a, const std::string &b) { return parts_of(a) < parts_of(b); });
     mod.insert(mod.end(), here.begin(), here.end());
-    std::set<std::string> mod_lit;
-    for (auto &f : mod) { std::vector<uint8_t> b; if (read_plain(f, b)) scan_datablocks(std::string(b.begin(), b.end()), mod_shapes, &mod_lit); }
-    for (auto &k : mod_lit) if (!mod_shapes.count(k)) shapes.erase(k);
-    for (auto &[k, v] : mod_shapes) shapes[k] = v;
+    for (auto &f : mod) { std::vector<uint8_t> b; if (read_plain(f, b)) scan_datablocks(std::string(b.begin(), b.end()), mod_blocks); }
+    for (auto &[k, v] : mod_blocks) blocks[k] = v;
   }
+  std::map<std::string, std::string> shapes;
+  for (auto &[k, v] : blocks) if (!v.shape.empty()) shapes[k] = v.shape;
   // Objects and views, as import_mission's loop (RPG zones and town bots: not yet).
   for (size_t entity = 0; entity < items.size(); entity++) {
     const MisNode &n = *items[entity].node;
@@ -2330,7 +2593,19 @@ static void load_mission(MapScene &s, const std::string &path, const std::string
       continue;
     }
     mis_placement(p, r, m);
-    if (n.cls == "simlight") continue;
+    if (n.cls == "simlight") {  // a point light (TS::Light type 2); static ones are already in the baked lightmaps
+      MapLight l;
+      char *end;
+      std::string range = n.get("range", "0");
+      l.range = strtod(range.c_str(), &end);
+      if (n.get("type") == "2" && end != range.c_str() && l.range > 0) {
+        if (!mis_floats(n.get("color", "1 1 1"), l.color, 3)) { s.warnings.push_back("Light " + n.name + ": bad colour"); continue; }  // the importer stops
+        std::copy(m + 12, m + 15, l.pos);
+        l.fixed = lower(n.get("isstatic")) == "true";
+        s.lights.push_back(l);
+      }
+      continue;
+    }
     if (n.cls == "marker") {
       const auto &g = items[entity].groups;
       if (std::find(g.begin(), g.end(), "observerdroppoints") != g.end()) { std::array<double, 16> a; std::copy(m, m + 16, a.begin()); s.views.push_back(a); }
@@ -2355,6 +2630,8 @@ static void load_mission(MapScene &s, const std::string &path, const std::string
       o.shape = f;
       o.interior = true;
       o.file = n.get("filename");
+      std::string c = lower(n.get("iscontainer"));
+      o.container = !(c == "0" || c == "false");  // SimInteriorShape: a container unless the mission says otherwise
     } else {
       auto it = shapes.find(lower(n.get("datablock")));
       o.shape = it != shapes.end() && !it->second.empty() ? it->second : path_stem(n.get("shapefile"));
@@ -2366,6 +2643,19 @@ static void load_mission(MapScene &s, const std::string &path, const std::string
     o.entity = (int)entity;
     std::copy(m, m + 16, o.m);
     std::copy(r, r + 3, o.rot);
+    if (n.cls == "item") {
+      o.spin = lower(n.get("rotates")) == "true";
+      auto it = blocks.find(lower(o.datablock));
+      if (it != blocks.end() && it->second.light) {  // Item::getLight
+        const Datablock &g = it->second;
+        MapLight l;
+        std::copy(m + 12, m + 15, l.pos);
+        l.range = g.radius;
+        for (int k = 0; k < 3; k++) l.color[k] = k < (int)g.color.size() ? g.color[k] : 0;  // ponytail: the page reads a short colour as three's hex
+        if (g.type == 2) l.pulse = g.time;
+        s.lights.push_back(l);
+      }
+    }
     s.objects.push_back(o);
   }
   // The sun, as import_mission: a shadow-casting planet, else a directional SimLight shining along its aim. Every
@@ -2444,6 +2734,44 @@ static void load_mission(MapScene &s, const std::string &path, const std::string
     if (o.part >= 0) s.triangles += s.parts[o.part].model.indices.size() / 3;
   }
   for (auto &m : missing) s.warnings.push_back("No model for " + m);
+  // import_mission power_animation: a powered shape's "power" sequence, which StaticShape::onPower plays on a powered
+  // base (Tribes datablocks only); a shape it cannot read just stays still.
+  std::map<int, int> clip_of;  // part -> clip, -1 none
+  for (auto &o : s.objects) {
+    if (o.part < 0 || o.interior || o.datablock.empty() || (o.cls != "staticshape" && o.cls != "sensor" && o.cls != "turret")) continue;
+    auto it = clip_of.find(o.part);
+    if (it == clip_of.end()) {
+      busy("Loading " + s.name + " animations", &o - s.objects.data(), s.objects.size());
+      int found = -1;
+      try {
+        std::vector<uint8_t> b;
+        const MapPart &p = s.parts[o.part];
+        if (s.files.read(o.shape + ".dts", b)) {
+          dts::Model a = dts::animated(dts::parse(b), p.model, "power");
+          if (!a.clips.empty()) {
+            MapScene::Clip c;
+            c.part = o.part;
+            c.c = std::move(a.clips[0]);
+            double slots = (double)p.model.material_textures.size();  // a remap to a slot the model lacks is dropped
+            std::vector<std::vector<std::array<double, 3>>> ifl;
+            for (auto &track : c.c.ifl) {
+              std::vector<std::array<double, 3>> keys;
+              for (auto &k : track) if (k[1] < slots && k[2] < slots) keys.push_back(k);
+              if (!keys.empty()) ifl.push_back(std::move(keys));
+            }
+            c.c.ifl = std::move(ifl);
+            c.uv.assign(a.uvs.begin(), a.uvs.end());
+            c.idx = a.indices;
+            c.groups = a.groups;
+            found = (int)s.clips.size();
+            s.clips.push_back(std::move(c));
+          }
+        }
+      } catch (const std::exception &) {}
+      it = clip_of.emplace(o.part, found).first;
+    }
+    o.clip = it->second;
+  }
   // import_mission lightmap(): the mission's lit instance (name.N.dis), else the building's own .dis with the sun on
   // faces seen from outside; any failure tries the next, and none leaves the building sun-lit like a shape.
   double turn = (s.sun.azimuth + 90) * (M_PI / 180.0), climb = std::max(-89.0, std::min(89.0, s.sun.incidence)) * (M_PI / 180.0);
@@ -2493,8 +2821,17 @@ static void load_mission(MapScene &s, const std::string &path, const std::string
           base = read_lighting(need(own));
         }
         dts::Dig geo = dts::read_dig(need(name(lod->geometry)));
+        if (!o.shell && !dis.linked && !geo.nodes.empty()) {
+          auto sh = std::make_shared<Shell>();
+          std::copy(geo.box, geo.box + 6, sh->box);
+          sh->planes = geo.planes;
+          sh->nodes = geo.nodes;
+          sh->solid = geo.solid;
+          for (auto &[count, index] : geo.empty) sh->outside.push_back(count && index < geo.bits.size() ? geo.bits[index] & 0xfc : 0);
+          o.shell = sh;
+        }
         bool sun = !relit && !dis.linked;
-        Baked b = bake_lightmap(geo, base, relit ? &mission : nullptr, sun ? std::function<std::array<int, 3>(const double *)>(sunlight) : nullptr, true);
+        Baked b = bake_lightmap(geo, base, relit ? &mission : nullptr, sun ? std::function<std::array<int, 3>(const double *)>(sunlight) : nullptr);
         if (b.uv.size() / 2 != s.parts[o.part].model.vertices.size() / 3) continue;  // the model is of other geometry
         o.lm = std::move(b);
         o.light_from = candidate;
@@ -2508,6 +2845,101 @@ static void load_mission(MapScene &s, const std::string &path, const std::string
     std::string list;
     for (auto &u : unlit) list += (list.empty() ? "" : ", ") + u;
     s.warnings.push_back("No lightmap, plain sun shading instead: " + list);
+  }
+  // Containers (SimContainer::isContained): an object whose world box lies wholly inside a container building's box
+  // is that building's; the smallest such box wins. A building's box is its BSP box, anything else its vertices'.
+  // ponytail: DarkStar's shape boxes are its bounds, here the vertices; and the building's PVS of its contents
+  // (SimInteriorShapeDatabasePVS) is left out: all of a closed building's contents draw.
+  for (auto &o : s.objects) {
+    if (o.part < 0) continue;
+    for (int k = 0; k < 3; k++) { o.lo[k] = 1e30; o.hi[k] = -1e30; }
+    auto add = [&](double x, double y, double z) {
+      double w[3];
+      for (int k = 0; k < 3; k++) w[k] = o.m[k] * x + o.m[4 + k] * y + o.m[8 + k] * z + o.m[12 + k];
+      for (int k = 0; k < 3; k++) { o.lo[k] = std::min(o.lo[k], w[k]); o.hi[k] = std::max(o.hi[k], w[k]); }
+    };
+    if (o.shell) {  // the box's corners, its z up as the drawn model's y, its y as -z
+      const float *b = o.shell->box;
+      for (int c = 0; c < 8; c++) add(b[c & 1 ? 3 : 0], b[c & 4 ? 5 : 2], -b[c & 2 ? 4 : 1]);
+    } else {
+      const auto &v = s.parts[o.part].model.vertices;
+      for (size_t i = 0; i + 2 < v.size(); i += 3) add(v[i], v[i + 1], v[i + 2]);
+    }
+  }
+  auto volume = [](const MapObject &o) { return (o.hi[0] - o.lo[0]) * (o.hi[1] - o.lo[1]) * (o.hi[2] - o.lo[2]); };
+  for (auto &o : s.objects) {
+    if (o.part < 0) continue;
+    for (size_t b = 0; b < s.objects.size(); b++) {
+      const MapObject &c = s.objects[b];
+      if (&c == &o || !c.shell || !c.container) continue;
+      bool held = true;
+      for (int k = 0; k < 3; k++) held = held && c.lo[k] <= o.lo[k] && o.hi[k] <= c.hi[k];
+      if (held && (o.inside < 0 || volume(c) < volume(s.objects[o.inside]))) o.inside = (int)b;
+    }
+  }
+  // The sky, as import_mission: the sky material list's textures on sixteen panels (textures[n], default n % 2, -1
+  // none) with caps from the first texture's corners; any failure leaves the plain sky colour. The haze: the
+  // palette's, else the first texture's bottom-left texel, else the sky colour.
+  {
+    const MisNode *sky = first("sky");
+    double c[3];
+    if (sky && mis_floats(sky->get("skycolor"), c, 3))
+      for (int k = 0; k < 3; k++) s.sky.color[k] = (int)std::nearbyint(std::max(0.0, std::min(1.0, c[k])) * 255);  // round(): half to even
+    MapSky dome = s.sky;
+    std::vector<uint8_t> b;
+    bool ok = sky && sky->fields.count("dmlname") && s.files.read(sky->get("dmlname"), b);
+    std::vector<std::string> names;
+    if (ok) try { names = dml_names(b); } catch (const std::exception &) { ok = false; }
+    ok = ok && !names.empty();
+    for (size_t i = 0; ok && i < names.size(); i++) {
+      MapImage im;
+      unsigned char *px = map_texture(s, names[i], false, &im.w, &im.h);
+      if (px) { im.px.assign(px, px + (size_t)im.w * im.h * 4); free(px); }
+      else im.w = im.h = 0;
+      dome.images.push_back(std::move(im));
+    }
+    ok = ok && dome.images[0].w > 0;
+    for (int slot = 0; ok && slot < 16; slot++) {
+      double v = slot % 2;
+      std::string key = "textures[" + std::to_string(slot) + "]";
+      if (sky->fields.count(key) && !py_number(sky->get(key.c_str()), &v, true)) ok = false;
+      int n = (int)names.size();
+      dome.slot[slot] = v < 0 ? -1 : (int)(((long)v % n + n) % n);
+    }
+    ok = ok && (!sky->fields.count("size") || py_number(sky->get("size"), &dome.size)) &&
+         (!sky->fields.count("featureposition") || py_number(sky->get("featureposition"), &dome.feature));
+    if (ok) {
+      const MapImage &im = dome.images[0];
+      auto px = [&](int x, int y, int *out) { for (int k = 0; k < 3; k++) out[k] = im.px[((size_t)y * im.w + x) * 4 + k]; };
+      px(0, 0, dome.top);
+      px(im.w - 1, im.h - 1, dome.bottom);
+      if (!palette_haze) px(0, im.h - 1, s.haze);
+      dome.textured = true;
+      s.sky = std::move(dome);
+    } else if (!palette_haze) std::copy(s.sky.color, s.sky.color + 3, s.haze);
+    // Sky objects: the last star field's three colours; each planet that has a bitmap (suns and moons).
+    for (auto &it : items) {
+      const MisNode &n = *it.node;
+      if (n.cls == "starfield") {
+        s.stars = true;
+        const char *fallback[3] = {"1 1 1", ".5 .5 .5", ".25 .25 .25"};
+        for (int k = 0; k < 3; k++)
+          if (!mis_floats(n.get(("colors[" + std::to_string(k) + "]").c_str(), fallback[k]), s.star_colors[k], 3)) mis_floats(fallback[k], s.star_colors[k], 3);
+      }
+      if (n.cls == "planet" && !n.get("filename").empty()) {
+        MapPlanet p;
+        unsigned char *px = map_texture(s, n.get("filename"), true, &p.image.w, &p.image.h);
+        if (!px) { s.warnings.push_back("Missing planet bitmap: " + n.get("filename")); continue; }
+        p.image.px.assign(px, px + (size_t)p.image.w * p.image.h * 4);
+        free(px);
+        bool good = py_number(n.get("azimuth", "0"), &p.azimuth) && py_number(n.get("incidence", "30"), &p.incidence) &&
+                    py_number(n.get("size", "2000"), &p.size) && py_number(n.get("distance", "19000"), &p.distance) &&
+                    mis_floats(n.get("intensity", "0 0 0"), p.intensity, 3);
+        if (!good) { s.warnings.push_back("Planet " + n.name + ": bad field"); continue; }  // the importer stops
+        p.flare = lower(n.get("uselensflare")) == "true";
+        s.planets.push_back(std::move(p));
+      }
+    }
   }
   if (!s.objects.empty()) {
     s.ground = INFINITY;
@@ -3347,12 +3779,96 @@ static unsigned lit_program(int *u_light) {
   return p;
 }
 
+// The map's shader (GL 2.0): three r149's materials as the page draws them, its point lights and its DarkStar haze.
+// mode 0: texel x colour, unlit. 1: the terrain, texel x min(colour (the bake) + lights, 1). 2: a lightmapped building,
+// texel x colour x min(lightmap + lights, 1) (withPointLights). 3: shapes, MeshLambert lit per vertex: texel x
+// colour x (ambient + sun + every point light, linear to its range), each face its own side's. Terrain and buildings
+// take only the lights that are not static (those are in their bakes). Haze: GridRender::getHaze by distance from the
+// eye, t = (d - start) / (1.02 (end - start)), mixed by t (2 - t). Point lights are compiled in, as the page does.
+// ponytail: every light is summed for every terrain and building pixel, as on the page; cull by distance if one stutters.
+struct MapGL {
+  unsigned prog = 0, white = 0;
+  int lights = 0, u_mode = -1, u_cut = -1, u_fog = -1, u_haze = -1, u_hazecol = -1, u_sun = -1, u_suncol = -1, u_amb = -1, u_lp = -1, u_lc = -1;
+} MG;
+static unsigned map_program(int lights) {
+  std::string head = "#define LIGHTS " + std::to_string(lights) + "\n"
+      "uniform int mode;\n"
+      "#if LIGHTS > 0\nuniform vec4 lp[LIGHTS], lc[LIGHTS];\n#endif\n"  // eye position + range; colour + 1 when static
+      "varying vec3 pos, front, back; varying vec2 uv0, uv1; varying vec4 col;\n";
+  std::string vs = head +
+      "uniform vec3 sun, suncol, amb;\n"
+      "void main() {\n"
+      "  vec4 p = gl_ModelViewMatrix * gl_Vertex;\n"
+      "  pos = p.xyz; uv0 = gl_MultiTexCoord0.xy; uv1 = gl_MultiTexCoord1.xy; col = gl_Color;\n"
+      "  front = back = vec3(0.0);\n"
+      "  if (mode == 3) {\n"
+      "    vec3 n = normalize(gl_NormalMatrix * gl_Normal);\n"
+      "    float d = dot(n, sun);\n"
+      "    front = amb + suncol * max(d, 0.0); back = amb + suncol * max(-d, 0.0);\n"
+      "#if LIGHTS > 0\n"
+      "    for (int i = 0; i < LIGHTS; i++) {\n"
+      "      vec3 l = lp[i].xyz - pos; float r = length(l);\n"
+      "      vec3 c = lc[i].rgb * clamp(1.0 - r / lp[i].w, 0.0, 1.0); float k = dot(n, l) / max(r, 1e-4);\n"
+      "      front += c * max(k, 0.0); back += c * max(-k, 0.0);\n"
+      "    }\n"
+      "#endif\n"
+      "  }\n"
+      "  gl_Position = gl_ProjectionMatrix * p;\n"
+      "}\n";
+  std::string fs = head +
+      "uniform sampler2D tex, lmap; uniform float cut; uniform bool fog; uniform vec2 haze; uniform vec3 hazecol;\n"
+      "vec3 dynamic() {\n"
+      "  vec3 s = vec3(0.0);\n"
+      "#if LIGHTS > 0\n"
+      "  for (int i = 0; i < LIGHTS; i++) if (lc[i].a < 0.5) s += lc[i].rgb * max(0.0, 1.0 - distance(pos, lp[i].xyz) / lp[i].w);\n"
+      "#endif\n"
+      "  return s;\n"
+      "}\n"
+      "void main() {\n"
+      "  vec4 t = texture2D(tex, uv0), c = mode == 1 ? t : t * col;\n"
+      "  if (c.a < cut) discard;\n"
+      "  if (mode == 1) c.rgb *= min(col.rgb + dynamic(), 1.0);\n"
+      "  else if (mode == 2) c.rgb *= min(texture2D(lmap, uv1).rgb + dynamic(), 1.0);\n"
+      "  else if (mode == 3) c.rgb *= gl_FrontFacing ? front : back;\n"
+      "  if (fog) { float h = clamp((length(pos) - haze.x) / (1.02 * (haze.y - haze.x)), 0.0, 1.0); c.rgb = mix(c.rgb, hazecol, h * (2.0 - h)); }\n"
+      "  gl_FragColor = c;\n"
+      "}\n";
+  if (!gl2_load()) return 0;
+  unsigned p = glCreateProgram(), sh[2];
+  for (int k = 0; k < 2; k++) {
+    sh[k] = glCreateShader(k ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER);
+    const char *src = k ? fs.c_str() : vs.c_str();
+    glShaderSource(sh[k], 1, &src, nullptr);
+    glCompileShader(sh[k]);
+    int ok = 0;
+    glGetShaderiv(sh[k], GL_COMPILE_STATUS, &ok);
+    if (!ok) { char log[512] = ""; glGetShaderInfoLog(sh[k], sizeof log, nullptr, log); fprintf(stderr, "map shader: %s\n", log); }
+    glAttachShader(p, sh[k]);
+  }
+  glLinkProgram(p);
+  int linked = 0;
+  glGetProgramiv(p, GL_LINK_STATUS, &linked);
+  glDeleteShader(sh[0]);
+  glDeleteShader(sh[1]);
+  if (!linked) { glDeleteProgram(p); return 0; }
+  glUseProgram(p);
+  glUniform1i(glGetUniformLocation(p, "tex"), 0);
+  glUniform1i(glGetUniformLocation(p, "lmap"), 1);
+  glUseProgram(0);
+  return p;
+}
+
 // ---- maps: GL side. Each part's vertices as loaded (not centred), one index run per material, its textures. ----
 static void free_map() {
   for (auto &p : M.parts) for (auto &t : p.tex) if (t.id) glDeleteTextures(1, &t.id);
   for (auto &[slot, id] : M.terrain.tex) if (id) glDeleteTextures(1, &id);
   for (auto &o : M.objects) if (o.light_tex) glDeleteTextures(1, &o.light_tex);
   if (M.terrain.list) glDeleteLists(M.terrain.list, 1);
+  for (auto &im : M.sky.images) if (im.id) glDeleteTextures(1, &im.id);
+  for (auto &p : M.planets) if (p.image.id) glDeleteTextures(1, &p.image.id);
+  if (MG.white) glDeleteTextures(1, &MG.white);
+  if (MG.prog) glDeleteProgram(MG.prog);
+  MG = MapGL();
   M = MapScene();
 }
 // viewer.js buildTerrain: one tile's squares (holes left out) sorted by slot, each with its own four corners (the
@@ -3419,9 +3935,10 @@ static void upload_terrain(MapScene &s) {
       glEnableClientState(GL_COLOR_ARRAY);  // client state acts now, while the draw is compiled
       glEnable(GL_TEXTURE_2D);
       glBindTexture(GL_TEXTURE_2D, it->second);
-    } else {  // viewer.js: a slot without a texture is plain magenta, unlit
+    } else {  // viewer.js: a slot without a texture is plain magenta, unlit (a white texel under it, for the shader)
       glDisableClientState(GL_COLOR_ARRAY);
-      glDisable(GL_TEXTURE_2D);
+      glEnable(GL_TEXTURE_2D);
+      glBindTexture(GL_TEXTURE_2D, MG.white);
       glColor4ub(0xcc, 0, 0xcc, 255);
     }
     glDrawElements(GL_TRIANGLES, count * 6, GL_UNSIGNED_INT, idx.data() + first * 6);
@@ -3433,6 +3950,23 @@ static void upload_terrain(MapScene &s) {
   glDisable(GL_TEXTURE_2D);
 }
 static void upload_map(MapScene &s) {
+  static const unsigned char white[4] = {255, 255, 255, 255};  // under untextured draws, so texel x colour holds
+  MG.white = upload(white, 1, 1);
+  if (!getenv("SKINNER_NO_SHADERS")) {  // the variable tests the fixed-function fallback (linear fog, no point lights)
+    int n = (int)std::min<size_t>(s.lights.size(), 64);
+    if (n < (int)s.lights.size()) s.warnings.push_back("Point lights after the first 64 not drawn (" + std::to_string(s.lights.size()) + " in the mission)");
+    MG.prog = map_program(n);
+    if (!MG.prog && n) {
+      MG.prog = map_program(n = 0);
+      s.warnings.push_back("Point lights not drawn: the driver's shader limits");
+    }
+    MG.lights = n;
+    if (MG.prog) {
+      auto at = [](const char *name) { return glGetUniformLocation(MG.prog, name); };
+      MG.u_mode = at("mode"); MG.u_cut = at("cut"); MG.u_fog = at("fog"); MG.u_haze = at("haze"); MG.u_hazecol = at("hazecol");
+      MG.u_sun = at("sun"); MG.u_suncol = at("suncol"); MG.u_amb = at("amb"); MG.u_lp = at("lp"); MG.u_lc = at("lc");
+    }
+  }
   if (s.terrain.ok) upload_terrain(s);
   for (auto &p : s.parts) {
     busy("Loading " + s.name + " textures", &p - s.parts.data(), s.parts.size());
@@ -3459,6 +3993,7 @@ static void upload_map(MapScene &s) {
       t.mode = flagged ? (flags & 0x2000 ? 2 : flags & 0x1000 ? 1 : 0) : 0;
       t.cut = flagged && (flags & 0x1000) ? .5f : 0;
       t.unlit = flagged && (flags & 0x3100);
+      t.nofog = flagged && (flags & 0x2000);  // translucent: no haze
       std::vector<uint8_t> bmp;  // import_mission marks an additive bitmap (BMA_ADDITIVE) 0x10000
       t.add = (flags & 0x2000) && !name.empty() && s.files.read(path_stem(name) + ".bmp", bmp) && (pbmp_attributes(bmp) & 16);
       if (name.empty() || name[0] == '[') { t.blank = true; continue; }
@@ -3481,13 +4016,44 @@ static void upload_map(MapScene &s) {
     while (h2 < o.lm.h) h2 *= 2;
     std::vector<unsigned char> rgba((size_t)o.lm.w * h2 * 4, 0);
     for (size_t i = 0; i < (size_t)o.lm.w * o.lm.h; i++) { memcpy(&rgba[i * 4], &o.lm.rgb[i * 3], 3); rgba[i * 4 + 3] = 255; }
+    if (!o.lm.anim.empty()) {  // its animated lights at time 0 (viewer.js step(0)), kept to step on
+      auto a = std::make_shared<LightAnim>();
+      if (parse_light_anim(o.lm.anim, *a)) {
+        a->base = o.lm.rgb;
+        a->width = o.lm.w;
+        step_light_anim(*a, 0, rgba);
+        o.anim = a;
+      } else s.warnings.push_back("Animated lights of " + o.name + " not drawn: bad animation");
+    }
     o.light_tex = upload(rgba.data(), o.lm.w, h2);
+    if (o.anim) o.lm_px = rgba;
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     for (size_t i = 1; i < o.lm.uv.size(); i += 2) o.lm.uv[i] = (float)(o.lm.uv[i] * o.lm.h / h2);
     o.lm.rgb = {};
+  }
+  // The sky's textures as the page loads them (mipmapped, clamped to the edge); planets magnified unfiltered.
+  for (auto &im : s.sky.images) {
+    if (!im.w) continue;
+    im.id = upload_mip(im.px.data(), im.w, im.h);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    im.px = {};
+  }
+  for (auto &p : s.planets) {
+    p.image.id = upload_mip(p.image.px.data(), p.image.w, p.image.h);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    p.image.px = {};
+  }
+  for (auto &c : s.clips) {  // the first frame, until the clock moves it
+    c.v.assign(c.c.frames[0].begin(), c.c.frames[0].end());
+    c.n = vertex_normals(c.v, c.idx);
+    c.slot.clear();
+    for (auto &g : c.groups) c.slot.push_back(g.material);
   }
 }
 static void map_view(int i) {  // viewer.js showViewpoint: the camera at the view, its yaw and pitch (Euler YXZ), no roll
@@ -3556,10 +4122,188 @@ static void close_map() {
   else plat_title("DTS Skinner");
   V.status = "Map closed.";
 }
+// The building the camera is closed inside, or -1. DarkStar draws the outside (terrain, sky and every object not in
+// the building) only when the camera's BSP leaf sees a face of the building's box (SimInteriorShape::renderLinks,
+// ITRGeometry::getOutsideBits); from a closed room it draws the building and its contents alone. Only an empty
+// leaf inside the box counts, so a free camera inside a rock or a wall still sees everything.
+static int closed_in(const double *eye) {
+  int best = -1;
+  double best_volume = 0;
+  for (size_t i = 0; i < M.objects.size(); i++) {
+    const MapObject &o = M.objects[i];
+    if (!o.shell || !o.container || o.part < 0) continue;
+    if (eye[0] < o.lo[0] || eye[0] > o.hi[0] || eye[1] < o.lo[1] || eye[1] > o.hi[1] || eye[2] < o.lo[2] || eye[2] > o.hi[2]) continue;
+    // Into the building's own axes: the inverse of the drawn matrix (rotation columns, then translation), z up.
+    double d[3] = {eye[0] - o.m[12], eye[1] - o.m[13], eye[2] - o.m[14]}, l[3];
+    for (int c = 0; c < 3; c++) {
+      double len2 = o.m[c * 4] * o.m[c * 4] + o.m[c * 4 + 1] * o.m[c * 4 + 1] + o.m[c * 4 + 2] * o.m[c * 4 + 2];
+      l[c] = len2 ? (d[0] * o.m[c * 4] + d[1] * o.m[c * 4 + 1] + d[2] * o.m[c * 4 + 2]) / len2 : 0;
+    }
+    const double p[3] = {l[0], -l[2], l[1]};
+    const Shell &s = *o.shell;
+    if (p[0] < s.box[0] || p[0] > s.box[3] || p[1] < s.box[1] || p[1] > s.box[4] || p[2] < s.box[2] || p[2] > s.box[5]) continue;
+    int node = 0;
+    for (size_t visits = s.nodes.size(); node >= 0 && visits; visits--) {  // ITRGeometry::findLeaf
+      if (node >= (int)s.nodes.size() || s.nodes[node].plane < 0 || s.nodes[node].plane >= (int)s.planes.size()) { node = 0; break; }
+      const auto &pl = s.planes[s.nodes[node].plane];
+      node = pl[0] * p[0] + pl[1] * p[1] + pl[2] * p[2] > -pl[3] ? s.nodes[node].front : s.nodes[node].back;
+    }
+    if (node >= 0) continue;
+    int leaf = -node - 1, empty = leaf - s.solid;
+    if (leaf < 43 + s.solid || empty < 0 || empty >= (int)s.outside.size() || s.outside[empty]) continue;  // reserved, solid, or sees out
+    double v = (o.hi[0] - o.lo[0]) * (o.hi[1] - o.lo[1]) * (o.hi[2] - o.lo[2]);
+    if (best < 0 || v < best_volume) { best = (int)i; best_volume = v; }
+  }
+  return best;
+}
+// Whether anything on the map moves by itself (power clips, spinning items, pulsing lights, building lights): the
+// page draws every frame; here the window redraws only then.
+static bool map_alive() {
+  if (!M.on) return false;
+  for (auto &c : M.clips) if (c.c.loop || M.clock < c.c.duration) return true;  // a clip held at its end is still
+  for (auto &o : M.objects) if (o.spin || (o.anim && M.animate)) return true;
+  for (int i = 0; i < MG.lights; i++) if (M.lights[i].pulse) return true;
+  return false;
+}
+// viewer.js loadAnimation's animator: the frames blended over the clip's times, looping or held at the end, normals
+// rebuilt; each IFL track's key at or before the time remaps its slot (a later track wins).
+// ponytail: frames blended and normals rebuilt on the CPU, as the page does; move to a vertex shader if many stutter.
+static void step_clips(double seconds) {
+  for (auto &c : M.clips) {
+    const dts::Clip &k = c.c;
+    double time = k.loop && k.duration ? fmod(seconds, k.duration) : std::min(seconds, k.duration);
+    int last = (int)k.times.size() - 1, i = 0;
+    while (i < last - 1 && k.times[i + 1] <= time) i++;
+    if (last > 0) {
+      double span = k.times[i + 1] - k.times[i], mix = span > 0 ? std::min(1.0, std::max(0.0, (time - k.times[i]) / span)) : 0;
+      const auto &a = k.frames[i], &b = k.frames[i + 1];
+      bool moved = false;
+      for (size_t n = 0; n < c.v.size() && n < a.size(); n++) {
+        float v = (float)((float)a[n] + ((float)b[n] - (float)a[n]) * mix);
+        moved = moved || v != c.v[n];
+        c.v[n] = v;
+      }
+      if (moved) c.n = vertex_normals(c.v, c.idx);  // a clip held at its end stops here
+    }
+    std::map<int, int> remap;
+    for (auto &track : k.ifl) {
+      const auto *found = &track[0];
+      for (auto &key : track) if (key[0] <= time) found = &key;
+      remap[(int)track[0][1]] = (int)(*found)[2];
+    }
+    for (size_t g = 0; g < c.groups.size(); g++) {
+      auto it = remap.find(c.groups[g].material);
+      c.slot[g] = it != remap.end() ? it->second : c.groups[g].material;
+    }
+  }
+}
+static void map_tick(double dt) {
+  M.clock += dt;
+  step_clips(M.clock);
+  if (M.animate)  // the game steps building lights 67 ms at a time (InteriorShape::sm_minLightUpdateMS)
+    for (M.light_time += dt; M.light_time >= .067; M.light_time -= .067)
+      for (auto &o : M.objects) if (o.anim && step_light_anim(*o.anim, .067, o.lm_px)) o.lm_dirty = true;
+  for (auto &o : M.objects)
+    if (o.lm_dirty) {  // each changed cell and its gutter
+      // ponytail: one call per cell, 4-6 ms per 67 ms tick on CAMPAIGN's 72 buildings (window not in front); merge a
+      // building's cells into one rectangle, or spread buildings over frames, if a foreground look shows a hitch.
+      glBindTexture(GL_TEXTURE_2D, o.light_tex);
+      glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+      glPixelStorei(GL_UNPACK_ROW_LENGTH, o.lm.w);
+      for (auto &c : o.anim->cells)
+        if (c.dirty) {
+          glTexSubImage2D(GL_TEXTURE_2D, 0, c.x - 1, c.y - 1, c.w + 2, c.h + 2, GL_RGBA, GL_UNSIGNED_BYTE,
+                          &o.lm_px[((size_t)(c.y - 1) * o.lm.w + c.x - 1) * 4]);
+          c.dirty = false;
+        }
+      glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+      o.lm_dirty = false;
+    }
+}
+// viewer.js buildSky and buildSkyObjects: sixteen panels and two caps, then the stars, then the planets, centred on
+// the eye and scaled into the clip range (10 / max(1.05 x visible, size)), drawn first without depth, haze or light.
+// A plain sky is the clear colour alone. Not drawn: the lens flare and the Sky list's other skies.
+template <class Load> static void draw_map_sky(const double *e, const double *rt, const double *up, Load load) {
+  const MapSky &sk = M.sky;
+  double radius = M.terrain.visible * 1.05, scale = 10 / std::max(radius, sk.textured ? sk.size : 0.0);
+  double m[16] = {scale, 0, 0, 0, 0, scale, 0, 0, 0, 0, scale, 0, e[0], e[1], e[2], 1};
+  load(m);
+  glDisable(GL_DEPTH_TEST);
+  glDepthMask(0);
+  glDisable(GL_LIGHTING);
+  glDisable(GL_BLEND);
+  if (sk.textured) {
+    auto point = [&](int index, bool upper) {
+      double a = (67.5 + sk.feature - 22.5 * index) * M_PI / 180;
+      glVertex3f((float)(cos(a) * radius), (float)((upper ? .75 : -.125) * sk.size), (float)(-sin(a) * radius));
+    };
+    glEnable(GL_TEXTURE_2D);
+    glColor4f(1, 1, 1, 1);
+    for (int slot = 0; slot < 16; slot++) {
+      if (sk.slot[slot] < 0 || !sk.images[sk.slot[slot]].id) continue;  // no texture: a gap
+      glBindTexture(GL_TEXTURE_2D, sk.images[sk.slot[slot]].id);
+      glBegin(GL_QUADS);
+      glTexCoord2f(0, 1); point(slot, false);
+      glTexCoord2f(1, 1); point(slot + 1, false);
+      glTexCoord2f(1, 0); point(slot + 1, true);
+      glTexCoord2f(0, 0); point(slot, true);
+      glEnd();
+    }
+    glDisable(GL_TEXTURE_2D);
+    for (int upper = 1; upper >= 0; upper--) {
+      const int *c = upper ? sk.top : sk.bottom;
+      glColor4ub((GLubyte)c[0], (GLubyte)c[1], (GLubyte)c[2], 255);
+      glBegin(GL_TRIANGLE_FAN);
+      glVertex3f(0, (float)(upper ? sk.size : -sk.size), 0);
+      for (int slot = 0; slot <= 16; slot++) point(slot % 16, upper);
+      glEnd();
+    }
+  }
+  if (M.stars) {  // the game's generator: 3000 points in a ball from a linear congruential sequence, those above the horizon
+    uint32_t state = 1;
+    auto next = [&] { state = state * 214013u + 2531011u; return (int)(state >> 16 & 32767); };
+    for (int wide = 0; wide < 2; wide++) {  // 9 in 30 take the first colour, 14 the second, 7 the third; 1 in 30 is two pixels
+      state = 1;
+      glPointSize((float)(wide + 1));
+      glBegin(GL_POINTS);
+      for (int star = 0; star < 3000; star++) {
+        int x, y, z;
+        double length;
+        do { x = next() % 2000 - 1000; y = next() % 2000 - 1000; z = next() % 2000 - 1000; length = std::hypot(x, y, z); } while ((!x && !y) || length > 1000);
+        int brightness = next() % 30;
+        if (z < 0 || (brightness == 0) != (wide == 1)) continue;
+        const double *c = M.star_colors[brightness < 9 ? 0 : brightness < 23 ? 1 : 2];
+        glColor4f((float)c[0], (float)c[1], (float)c[2], 1);
+        glVertex3f((float)(x / length * radius), (float)(z / length * radius), (float)(-y / length * radius));
+      }
+      glEnd();
+    }
+    glPointSize(1);
+  }
+  glEnable(GL_TEXTURE_2D);
+  glEnable(GL_ALPHA_TEST);
+  glAlphaFunc(GL_GEQUAL, .65f);  // the game keys planet bitmaps at 0.65
+  glColor4f(1, 1, 1, 1);
+  for (auto &p : M.planets) {  // a sprite facing the eye, upright on screen
+    double turn = p.azimuth * M_PI / 180, climb = std::max(-89.0, std::min(89.0, p.incidence)) * M_PI / 180, half = p.size * radius / p.distance;
+    double c[3] = {-sin(turn) * cos(climb) * radius, sin(climb) * radius, -cos(turn) * cos(climb) * radius};
+    auto corner = [&](double a, double b) { glVertex3f((float)(c[0] + rt[0] * a + up[0] * b), (float)(c[1] + rt[1] * a + up[1] * b), (float)(c[2] + rt[2] * a + up[2] * b)); };
+    glBindTexture(GL_TEXTURE_2D, p.image.id);
+    glBegin(GL_QUADS);
+    glTexCoord2f(0, 1); corner(-half, -half);
+    glTexCoord2f(1, 1); corner(half, -half);
+    glTexCoord2f(1, 0); corner(half, half);
+    glTexCoord2f(0, 0); corner(-half, half);
+    glEnd();
+  }
+  glDisable(GL_ALPHA_TEST);
+  glDisable(GL_TEXTURE_2D);
+  glDepthMask(1);
+}
 static void draw_map(int h) {
   const Rect &r = V.view;
-  // viewer.js: settings.fov (90) is horizontal; near .2, far 9000 (the haze distance once fog is drawn)
-  double aspect = (double)r.w / h, sx = 1 / tan(M.fov * M_PI / 360), n = .2, fa = 9000;
+  // viewer.js: settings.fov (90) is horizontal; near .2, far the visible distance with fog on, else 9000
+  double aspect = (double)r.w / h, sx = 1 / tan(M.fov * M_PI / 360), n = .2, fa = M.fog && M.terrain.ok ? M.terrain.visible : 9000;
   float proj[16] = {(float)sx, 0, 0, 0, 0, (float)(sx * aspect), 0, 0, 0, 0, (float)((fa + n) / (n - fa)), -1, 0, 0, (float)(2 * fa * n / (n - fa)), 0};
   glMatrixMode(GL_PROJECTION);
   glLoadMatrixf(proj);
@@ -3576,13 +4320,61 @@ static void draw_map(int h) {
     glMatrixMode(GL_MODELVIEW);
     glLoadMatrixf(mv);
   };
+  glDisable(GL_CULL_FACE);  // DoubleSide
+  glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+  const int closed = closed_in(e);  // the building the camera is shut inside: then nothing outside it draws
+  M.closed = closed;
+  if (closed < 0) draw_map_sky(e, rt, u, load);
+  const double eye_dir_rows[3][3] = {{vd[0], vd[4], vd[8]}, {vd[1], vd[5], vd[9]}, {vd[2], vd[6], vd[10]}};
+  auto to_eye = [&](const double *w, bool point, float *out) {  // a world point or direction into the view
+    for (int k = 0; k < 3; k++) out[k] = (float)(eye_dir_rows[k][0] * w[0] + eye_dir_rows[k][1] * w[1] + eye_dir_rows[k][2] * w[2] + (point ? vd[12 + k] : 0));
+  };
+  double turn = M.sun.azimuth * M_PI / 180, climb = std::max(-89.0, std::min(89.0, M.sun.incidence)) * M_PI / 180;
+  const double toward[3] = {-sin(turn) * cos(climb), sin(climb), -cos(turn) * cos(climb)};  // viewer.js toward()
+  const double visible = M.terrain.visible, haze_at = M.terrain.haze;
+  const float haze_start = (float)std::min(haze_at * haze_at / visible, visible * .75), hz[3] = {M.haze[0] / 255.f, M.haze[1] / 255.f, M.haze[2] / 255.f};
+  const bool fogged = M.fog && M.terrain.ok, sh = MG.prog != 0;
+  auto set_mode = [&](int mode, float cut, bool fog) {  // the shader's material, or GL 1.x's nearest
+    if (sh) { glUniform1i(MG.u_mode, mode); glUniform1f(MG.u_cut, cut); glUniform1i(MG.u_fog, fog && fogged); return; }
+    if (mode == 3) glEnable(GL_LIGHTING); else glDisable(GL_LIGHTING);
+    if (fog && fogged) glEnable(GL_FOG); else glDisable(GL_FOG);
+    if (cut > 0) { glEnable(GL_ALPHA_TEST); glAlphaFunc(GL_GEQUAL, cut); } else glDisable(GL_ALPHA_TEST);  // three: discard when alpha < alphaTest
+  };
+  if (sh) {
+    glUseProgram(MG.prog);
+    float sun[3];
+    to_eye(toward, false, sun);
+    glUniform3f(MG.u_sun, sun[0], sun[1], sun[2]);
+    glUniform3f(MG.u_suncol, (float)M.sun.intensity[0], (float)M.sun.intensity[1], (float)M.sun.intensity[2]);
+    glUniform3f(MG.u_amb, (float)M.sun.ambient[0], (float)M.sun.ambient[1], (float)M.sun.ambient[2]);
+    glUniform2f(MG.u_haze, haze_start, (float)visible);
+    glUniform3f(MG.u_hazecol, hz[0], hz[1], hz[2]);
+    if (MG.lights) {  // eye positions and ranges; colours x Item::getLight's pulse, 0.15 + 0.85 (0.5 + 0.5 sin(pi t / period))
+      std::vector<float> lp(MG.lights * 4), lc(MG.lights * 4);
+      for (int i = 0; i < MG.lights; i++) {
+        const MapLight &l = M.lights[i];
+        double level = l.pulse ? .15 + .85 * (.5 + .5 * sin(M_PI * M.clock / l.pulse)) : 1;
+        to_eye(l.pos, true, &lp[i * 4]);
+        lp[i * 4 + 3] = (float)l.range;
+        for (int k = 0; k < 3; k++) lc[i * 4 + k] = (float)(l.color[k] * level);
+        lc[i * 4 + 3] = l.fixed ? 1.f : 0.f;
+      }
+      glUniform4fv(MG.u_lp, MG.lights, lp.data());
+      glUniform4fv(MG.u_lc, MG.lights, lc.data());
+    }
+  } else {  // GL 1.x: linear fog by depth (the page's haze is by distance, t (2 - t)); no point lights
+    glFogi(GL_FOG_MODE, GL_LINEAR);
+    glFogf(GL_FOG_START, haze_start);
+    glFogf(GL_FOG_END, (float)visible);
+    float c[4] = {hz[0], hz[1], hz[2], 1};
+    glFogfv(GL_FOG_COLOR, c);
+  }
   glEnable(GL_DEPTH_TEST);
   glDepthFunc(GL_LEQUAL);
-  glDisable(GL_CULL_FACE);  // DoubleSide
-  if (M.terrain.ok) {  // viewer.js: rows x columns tiles of the one block (the game repeats it without end)
+  if (M.terrain.ok && closed < 0) {  // viewer.js: rows x columns tiles of the one block (the game repeats it without end)
     const MapTerrain &t = M.terrain;
     double width = (double)t.block.size * t.index.unit;
-    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+    set_mode(1, 0, true);
     for (int row = 0; row < t.index.rows; row++)
       for (int column = 0; column < t.index.columns; column++) {
         double m[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, t.pos[0] + column * width, t.pos[2], -(t.pos[1] + row * width), 1};
@@ -3593,9 +4385,12 @@ static void draw_map(int h) {
     glColor4f(1, 1, 1, 1);
   }
   // A grid at the lowest object, over the objects' extent: the ground when the terrain cannot be read.
-  if (!M.objects.empty() && !M.terrain.ok) {
+  if (!M.objects.empty() && !M.terrain.ok && closed < 0) {
     double id[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     load(id);
+    set_mode(0, 0, false);
+    glEnable(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, MG.white);
     double step = 64, x0 = floor((M.lo[0] - 512) / step) * step, x1 = ceil((M.hi[0] + 512) / step) * step;
     double z0 = floor((M.lo[1] - 512) / step) * step, z1 = ceil((M.hi[1] + 512) / step) * step;
     glColor4ub(0x2a, 0x4a, 0x3a, 255);
@@ -3608,12 +4403,12 @@ static void draw_map(int h) {
   // The sun, as the page's AmbientLight and DirectionalLight (three r149's legacy lights: texture x colour x (ambient +
   // sun x n.l)), on what has no lightmap: per vertex here, both faces lit (DoubleSide). GL_POSITION goes through the
   // modelview, so the view alone is loaded for it.
+  // GL 1.x only (the shader lights per vertex as three's MeshLambert does, and does not clamp at 1).
   // ponytail: GL clamps ambient + sun at 1 before the texture, three does not; texture combine x2 if a map passes 1.
-  {
+  if (!sh) {
     double id[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     load(id);
-    double turn = M.sun.azimuth * M_PI / 180, climb = std::max(-89.0, std::min(89.0, M.sun.incidence)) * M_PI / 180;
-    float dir[4] = {(float)(-sin(turn) * cos(climb)), (float)sin(climb), (float)(-cos(turn) * cos(climb)), 0}, none[4] = {0, 0, 0, 1}, two[1] = {1};
+    float dir[4] = {(float)toward[0], (float)toward[1], (float)toward[2], 0}, none[4] = {0, 0, 0, 1}, two[1] = {1};
     float dif[4] = {(float)M.sun.intensity[0], (float)M.sun.intensity[1], (float)M.sun.intensity[2], 1};
     float amb[4] = {(float)M.sun.ambient[0], (float)M.sun.ambient[1], (float)M.sun.ambient[2], 1};
     glLightfv(GL_LIGHT0, GL_POSITION, dir);
@@ -3636,11 +4431,13 @@ static void draw_map(int h) {
       glDepthMask(0);
     }
     for (auto &o : M.objects) {
+      if (closed >= 0 && &o - M.objects.data() != closed && o.inside != closed) continue;  // the outside, from a closed room
       if (o.part < 0) {
         if (pass) continue;
         load(o.m);  // viewer.js: a 4 x 4 x 4 magenta box standing on the object's origin, unlit
-        glDisable(GL_TEXTURE_2D);
-        glDisable(GL_LIGHTING);
+        set_mode(0, 0, true);
+        glEnable(GL_TEXTURE_2D);
+        glBindTexture(GL_TEXTURE_2D, MG.white);
         glDisableClientState(GL_VERTEX_ARRAY);
         glDisableClientState(GL_TEXTURE_COORD_ARRAY);
         glColor4ub(0xcc, 0, 0xcc, 255);
@@ -3654,13 +4451,27 @@ static void draw_map(int h) {
         continue;
       }
       MapPart &p = M.parts[o.part];
+      // A powered shape draws its power clip's geometry, its slots as the IFL tracks remap them.
+      const MapScene::Clip *clip = o.clip >= 0 ? &M.clips[o.clip] : nullptr;
+      std::vector<dts::Group> clip_runs;
+      if (clip) for (size_t g = 0; g < clip->groups.size(); g++) clip_runs.push_back({clip->groups[g].start, clip->groups[g].count, clip->slot[g]});
+      const std::vector<dts::Group> &runs = clip ? clip_runs : p.runs;
+      const uint32_t *idx = clip ? clip->idx.data() : p.idx.data();
       bool any = false;
-      for (auto &run : p.runs) any = any || (p.tex[run.material].mode == 2) == (pass == 1);
+      for (auto &run : runs) any = any || (p.tex[run.material].mode == 2) == (pass == 1);
       if (!any) continue;
-      load(o.m);
-      glVertexPointer(3, GL_FLOAT, 0, p.v.data());
-      glTexCoordPointer(2, GL_FLOAT, 0, p.uv.data());
-      glNormalPointer(GL_FLOAT, 0, p.n.data());
+      if (o.spin) {  // Item::clientProcess: 3 rad/s about up, on top of its own rotation
+        double a = 3 * M.clock, c = cos(a), s = sin(a), m[16];
+        std::copy(o.m, o.m + 16, m);
+        for (int col = 0; col < 3; col++) {
+          m[col * 4] = c * o.m[col * 4] + s * o.m[col * 4 + 2];
+          m[col * 4 + 2] = -s * o.m[col * 4] + c * o.m[col * 4 + 2];
+        }
+        load(m);
+      } else load(o.m);
+      glVertexPointer(3, GL_FLOAT, 0, clip ? clip->v.data() : p.v.data());
+      glTexCoordPointer(2, GL_FLOAT, 0, clip ? clip->uv.data() : p.uv.data());
+      glNormalPointer(GL_FLOAT, 0, clip ? clip->n.data() : p.n.data());
       bool lightmap = o.light_tex != 0;  // viewer.js: texture x lightmap, which already holds the sun; no scene lights
       if (lightmap) {
         unit(GL_TEXTURE1);
@@ -3671,18 +4482,18 @@ static void draw_map(int h) {
         glTexCoordPointer(2, GL_FLOAT, 0, o.lm.uv.data());
         unit(GL_TEXTURE0);
       }
-      for (auto &run : p.runs) {
+      for (auto &run : runs) {
         const MapTex &t = p.tex[run.material];
         if ((t.mode == 2) != (pass == 1)) continue;
-        if (!lightmap && !t.unlit) glEnable(GL_LIGHTING);
-        else glDisable(GL_LIGHTING);
-        if (t.id) { glEnable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D, t.id); glColor4f(1, 1, 1, 1); }
-        else { glDisable(GL_TEXTURE_2D); if (t.missing) glColor4ub(0xcc, 0, 0xcc, 255); else glColor4ub(0x99, 0x99, 0x99, 255); }
-        if (t.cut > 0) { glEnable(GL_ALPHA_TEST); glAlphaFunc(GL_GEQUAL, t.cut); }  // three: discard when alpha < alphaTest
+        set_mode(lightmap ? 2 : t.unlit ? 0 : 3, t.cut, !t.nofog);
+        glEnable(GL_TEXTURE_2D);
+        glBindTexture(GL_TEXTURE_2D, t.id ? t.id : MG.white);
+        if (t.id) glColor4f(1, 1, 1, 1);
+        else if (t.missing) glColor4ub(0xcc, 0, 0xcc, 255);
+        else glColor4ub(0x99, 0x99, 0x99, 255);
         if (t.add) glBlendFunc(GL_ONE, GL_ONE);
-        glDrawElements(GL_TRIANGLES, run.count, GL_UNSIGNED_INT, p.idx.data() + run.start);
+        glDrawElements(GL_TRIANGLES, run.count, GL_UNSIGNED_INT, idx + run.start);
         if (t.add) glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        glDisable(GL_ALPHA_TEST);
       }
       if (lightmap) {  // the terrain, the panels and the model view all run on unit 0 alone
         unit(GL_TEXTURE1);
@@ -3692,6 +4503,9 @@ static void draw_map(int h) {
       }
     }
   }
+  if (sh) glUseProgram(0);
+  glDisable(GL_FOG);
+  glDisable(GL_ALPHA_TEST);
   glDisable(GL_LIGHTING);
   glDisable(GL_COLOR_MATERIAL);
   glDisable(GL_BLEND);
@@ -3709,6 +4523,10 @@ static void draw_scene(int h) {
   glScissor(r.x, 0, r.w, h);
   glEnable(GL_SCISSOR_TEST);
   glClearColor((V.o.bg >> 16) / 255.f, (V.o.bg >> 8 & 255) / 255.f, (V.o.bg & 255) / 255.f, 1);  // default #182229
+  if (M.on) {  // viewer.js: the haze behind everything; a plain sky shows its own colour
+    const int *c = M.sky.textured ? M.haze : M.sky.color;
+    glClearColor(c[0] / 255.f, c[1] / 255.f, c[2] / 255.f, 1);
+  }
   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
   glDisable(GL_SCISSOR_TEST);
   if (M.on) { draw_map(h); return; }
@@ -4307,13 +5125,18 @@ static void draw_map_panel(int x, int y, int w, int h) {
   if (button(x, y, half, 28, "< View", M.views.size() > 1, "The previous observer view (keys 1-9 pick one).")) map_view(M.view - 1);
   if (button(x + half + 6, y, half, 28, "View >", M.views.size() > 1, "The next observer view (keys 1-9 pick one).")) map_view(M.view + 1);
   y += 34;
+  bool lit = false;
+  for (auto &o : M.objects) lit = lit || o.anim;
+  if (button(x, y, half, 28, M.fog ? "Fog: on" : "Fog: off", M.terrain.ok, "The mission's haze, and the far edge at its visible distance.")) M.fog = !M.fog;
+  if (button(x + half + 6, y, half, 28, M.animate ? "Lights: on" : "Lights: off", lit, "Building lights that change, as the game runs them; off holds them.")) M.animate = !M.animate;
+  y += 34;
   char sp[64];
   snprintf(sp, sizeof sp, "Speed %.4g (wheel over the view)", M.speed);
   text(x, y, sp, 0x9fb0bb, w);
   y += 22;
   if (button(x, y, w, 28, "Close map", true, "Leave the map; the model open before comes back.")) { close_map(); return; }
   y += 36;
-  y = text_wrapped(x, y, w, "Drag in the view to look. W/S/A/D move, Space up, Shift down. Not drawn yet: point lights, sky, fog, animation.", 0x7d8a92, h - 40) + 8;
+  y = text_wrapped(x, y, w, "Drag in the view to look. W/S/A/D move, Space up, Shift down. Not drawn yet: lens flare, weather, other skies.", 0x7d8a92, h - 40) + 8;
   if (!M.warnings.empty()) {
     text(x, y, std::to_string(M.warnings.size()) + " warning" + (M.warnings.size() == 1 ? "" : "s"), 0xefb987, w);
     y += 20;
@@ -4624,6 +5447,60 @@ static int run(int argc, char **argv) {
         if (!o.lm.w) printf("L\t%d\t-\n", o.entity);
         else printf("L\t%d\t%s\t%c\t%d\t%d\t%08x\t%08x\n", o.entity, o.light_from.c_str(), o.light_mode, o.lm.w, o.lm.h, o.lm.crc_rgb, o.lm.crc_uv);
       }
+    // Step 4: haze, sky (image pixels as CRCs: RGB for panels, RGBA for planets), stars, planets, point lights,
+    // spinning items, power clips (frames, times and uvs as float32, indices as u32)
+    auto pixels = [](const MapImage &im, bool alpha) {
+      std::vector<uint8_t> v;
+      for (size_t i = 0; i < im.px.size(); i += 4) v.insert(v.end(), im.px.begin() + i, im.px.begin() + i + (alpha ? 4 : 3));
+      return crc32_of(v);
+    };
+    auto f32crc = [](const auto &values) {
+      std::vector<uint8_t> v(values.size() * 4);
+      for (size_t i = 0; i < values.size(); i++) { float f = (float)values[i]; memcpy(&v[i * 4], &f, 4); }
+      return crc32_of(v);
+    };
+    for (auto &o : M.objects)  // a building's animated lights, the importer's .anim bytes as a CRC
+      if (o.lm.w) {
+        if (o.lm.anim.empty()) printf("M\t%d\t-\n", o.entity);
+        else printf("M\t%d\t%08x\n", o.entity, crc32_of(o.lm.anim));
+      }
+    printf("H\t%d\t%d\t%d\n", M.haze[0], M.haze[1], M.haze[2]);
+    const MapSky &sk = M.sky;
+    if (!sk.textured) printf("K\t0\t%d\t%d\t%d\n", sk.color[0], sk.color[1], sk.color[2]);
+    else {
+      printf("K\t1\t%.6f\t%.6f\t%d\t%d\t%d\t%d\t%d\t%d\n", sk.size, sk.feature, sk.top[0], sk.top[1], sk.top[2], sk.bottom[0], sk.bottom[1], sk.bottom[2]);
+      for (int k = 0; k < 16; k++) {
+        const MapImage *im = sk.slot[k] >= 0 && sk.images[sk.slot[k]].w ? &sk.images[sk.slot[k]] : nullptr;
+        if (!im) printf("P\t%d\t-\n", k);
+        else printf("P\t%d\t%d\t%d\t%08x\n", k, im->w, im->h, pixels(*im, false));
+      }
+    }
+    if (M.stars) {
+      printf("*");
+      for (auto &c : M.star_colors) for (double v : c) printf("\t%.6f", v);
+      printf("\n");
+    }
+    for (auto &p : M.planets)
+      printf("N\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%d\t%d\t%d\t%08x\n", p.azimuth, p.incidence, p.size, p.distance, p.intensity[0], p.intensity[1],
+             p.intensity[2], p.flare, p.image.w, p.image.h, pixels(p.image, true));
+    for (auto &l : M.lights)
+      printf("Q\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%d\t%.6f\n", l.pos[0], l.pos[1], l.pos[2], l.range, l.color[0], l.color[1], l.color[2], l.fixed, l.pulse);
+    for (auto &o : M.objects)
+      if (o.spin || o.clip >= 0) printf("A\t%d\t%d\t%d\n", o.entity, o.spin, o.clip);
+    for (auto &c : M.clips) {
+      std::vector<double> frames;
+      for (auto &f : c.c.frames) frames.insert(frames.end(), f.begin(), f.end());
+      std::vector<uint8_t> idx(c.idx.size() * 4);
+      if (!idx.empty()) memcpy(idx.data(), c.idx.data(), idx.size());
+      std::string groups, ifl;
+      for (auto &g : c.groups) groups += std::to_string(g.start) + ":" + std::to_string(g.count) + ":" + std::to_string(g.material) + ",";
+      for (auto &track : c.c.ifl) {
+        for (auto &k : track) { char b[64]; snprintf(b, sizeof b, "%.5f/%d/%d ", k[0], (int)k[1], (int)k[2]); ifl += b; }
+        ifl += "|";
+      }
+      printf("C\t%s\t%zu\t%.6f\t%d\t%08x\t%08x\t%08x\t%08x\t%s\t%s\n", M.parts[c.part].shape.c_str(), c.c.frames.size(), c.c.duration, c.c.loop,
+             f32crc(frames), f32crc(c.c.times), f32crc(c.uv), crc32_of(idx), groups.c_str(), ifl.c_str());
+    }
     printf("T\t%zu objects\t%zu parts\t%zu triangles\n", M.objects.size(), M.parts.size(), M.triangles);
     return 0;
   }
@@ -4704,7 +5581,10 @@ static int run(int argc, char **argv) {
   if (!library.empty()) set_library(library);
   else if (!setting("library", "").empty()) set_library(setting("library", ""));
   bool map_test = !selftest.empty() && ends_with_ci(model, ".mis");
-  if (ends_with_ci(model, ".mis")) open_map(model);
+  if (ends_with_ci(model, ".mis")) {
+    open_map(model);
+    if (!selftest.empty() && getenv("SKINNER_TEST_VIEW")) map_view(atoi(getenv("SKINNER_TEST_VIEW")) - 1);  // self-test from view N
+  }
   else if (!model.empty()) {
     open_model(model, texdir);
     if (selftest.empty()) for (auto &[slot, file] : slots) apply_texture(slot, file);
@@ -4728,8 +5608,8 @@ static int run(int argc, char **argv) {
   for (bool run = true; run;) {
     PlatEvent e;
     bool any = false, spinning = V.o.turn && V.loaded && !M.on, tip_due = V.tip && plat_time() - V.tip_since < .6;  // keep drawing until the tip shows
-    bool flying = M.on && !V.focus && map_moving();
-    bool animating = spinning || V.walking || tip_due || flying;
+    bool flying = M.on && !V.focus && map_moving(), alive = map_alive();
+    bool animating = spinning || V.walking || tip_due || flying || alive;
     if (animating && selftest.empty()) {  // turntable and walking redraw continuously: cap them near 60 fps on a shared PC
       double wait = last_frame + 1 / 60.0 - plat_time();
       if (wait > 0) usleep((useconds_t)(wait * 1e6));
@@ -4738,6 +5618,10 @@ static int run(int argc, char **argv) {
     if (spinning) V.o.rot[1] += dt * .4;  // skinner.js: rotation.y += delta * .4
     if (V.walking) { move_camera(dt); plat_walk(1, V.view.cx(), V.view.cy()); }  // the hold point follows a resize
     if (flying) map_move(dt);
+    if (M.on) {  // a self-test holds the clock at 30 s (clips that stop are at their end), so its captures repeat
+      if (!selftest.empty() && !M.clock) M.clock = 30;
+      map_tick(selftest.empty() ? dt : 0);
+    }
     last_frame = now;
     bool redraw = redraw_pending;  // a progress screen replaced the last frame
     redraw_pending = false;
@@ -4871,7 +5755,18 @@ static int run(int argc, char **argv) {
           glReadPixels(V.view.cx(), h - 1 - (V.view.y + 4), 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, top);
           glReadPixels(V.view.cx(), h - 1 - (V.view.y + V.view.h - 8), 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, bottom);
           int diff = abs(top[0] - bottom[0]) + abs(top[1] - bottom[1]) + abs(top[2] - bottom[2]);
-          check(M.terrain.ok && M.terrain.list && diff > 24, "terrain built and drawn below the horizon (" + std::to_string(diff) + ")");
+          if (M.closed >= 0) {
+            size_t own = M.parts[M.objects[M.closed].part].idx.size() / 3, held = 0, all = 0;
+            int contents = 0;
+            for (auto &o : M.objects) {
+              if (o.part < 0) continue;
+              all += M.parts[o.part].idx.size() / 3;
+              if (o.inside == M.closed) { contents++; held += M.parts[o.part].idx.size() / 3; }
+            }
+            printf("camera shut inside %s: only it (%zu triangles) and its %d contents (%zu) drawn, of %zu object triangles\n",
+                   M.objects[M.closed].name.c_str(), own, contents, held, all);
+          }
+          else check(M.terrain.ok && M.terrain.list && diff > 24, "terrain built and drawn below the horizon (" + std::to_string(diff) + ")");
         }
         int interiors = 0, lit = 0, baked = 0;
         for (auto &o : M.objects) if (o.interior && o.part >= 0) { interiors++; baked += o.lm.w > 0; lit += o.light_tex != 0; }
@@ -4885,6 +5780,93 @@ static int run(int argc, char **argv) {
             if (p.tex[k].add) printf("additive: %s slot %zu %s\n", p.shape.c_str(), k, p.model.material_textures[k].c_str());
           }
         printf("material slots: %d unlit, %d additive\n", unlit, additive);
+        // Step 4 (the clock is held at 30 s in a self-test): fog off for the same-camera comparison, then what moves.
+        M.fog = false;
+        draw_scene(h);
+        save_view_png(selftest + "/map-nofog.png", w, h);
+        M.fog = true;
+        if (!M.planets.empty()) {  // look at the first planet from view 1's eye, then put the camera back
+          double e[3], keep[6] = {V.theta, V.phi, V.dist, V.target[0], V.target[1], V.target[2]};
+          eye(e);
+          double t = M.planets[0].azimuth * M_PI / 180, c = M.planets[0].incidence * M_PI / 180;
+          double d[3] = {-sin(t) * cos(c), sin(c), -cos(t) * cos(c)};
+          V.theta = atan2(-d[0], -d[2]);
+          V.phi = acos(-d[1]);
+          V.dist = 1;
+          for (int k = 0; k < 3; k++) V.target[k] = e[k] + d[k];
+          draw_scene(h);
+          save_view_png(selftest + "/map-planet.png", w, h);
+          V.theta = keep[0]; V.phi = keep[1]; V.dist = keep[2];
+          for (int k = 0; k < 3; k++) V.target[k] = keep[3 + k];
+        }
+        int animated = 0, moved = 0;
+        double stepping = plat_time();
+        size_t atlas = 0;
+        for (auto &o : M.objects)
+          if (o.anim) {
+            atlas += (size_t)o.lm.w * o.lm.h;
+            animated++;
+            LightAnim copy = *o.anim;
+            std::vector<uint8_t> px = o.lm_px;
+            bool any = false;
+            for (int i = 0; i < 150; i++) any = step_light_anim(copy, .067, px) || any;  // 10 s
+            moved += any && px != o.lm_px;
+          }
+        printf("light stepping alone %.2f ms per 67 ms step; animated atlases %zu texels\n", (plat_time() - stepping) * 1000 / 150, atlas);
+        check(animated == 0 || moved > 0, "building lights change: " + std::to_string(moved) + " of " + std::to_string(animated) + " animated buildings in 10 s");
+        size_t clipped = 0, posed = 0;
+        for (auto &o : M.objects) clipped += o.clip >= 0;
+        std::vector<std::vector<float>> before;
+        for (auto &c : M.clips) before.push_back(c.v);
+        step_clips(0);
+        for (size_t i = 0; i < M.clips.size(); i++) posed += M.clips[i].v != before[i];
+        step_clips(M.clock);
+        check(M.clips.empty() || posed > 0, "power clips pose: " + std::to_string(posed) + " of " + std::to_string(M.clips.size()) + " shapes differ at 0 s and 30 s (" +
+              std::to_string(clipped) + " placed)");
+        {  // the live path: one second of the clock as the frame loop runs it (light steps, atlas uploads, spin, pulse)
+          std::vector<unsigned char> a((size_t)V.view.w * V.view.h * 4), b(a.size());
+          glPixelStorei(GL_PACK_ALIGNMENT, 1);
+          draw_scene(h);
+          glReadPixels(V.view.x, h - V.view.y - V.view.h, V.view.w, V.view.h, GL_RGBA, GL_UNSIGNED_BYTE, a.data());
+          bool alive = map_alive();
+          map_tick(.067);  // the first tick also sends the cells step(0) set at load
+          glFinish();
+          double t0 = plat_time();
+          for (int i = 0; i < 14; i++) map_tick(.067);
+          glFinish();
+          double step = (plat_time() - t0) * 1000 / 14;
+          draw_scene(h);
+          glReadPixels(V.view.x, h - V.view.y - V.view.h, V.view.w, V.view.h, GL_RGBA, GL_UNSIGNED_BYTE, b.data());
+          size_t changed = 0;
+          for (size_t i = 0; i < a.size(); i += 4) changed += a[i] != b[i] || a[i + 1] != b[i + 1] || a[i + 2] != b[i + 2];
+          save_view_png(selftest + "/map-ticked.png", w, h);
+          std::string moved = std::string("a second of the clock moves the view: ") + std::to_string(changed) + " pixels changed (" +
+                              (alive ? "something moves" : "nothing moves") + ")";
+          if (getenv("SKINNER_TEST_VIEW")) printf("%s\n", moved.c_str());  // another view may show nothing that moves
+          else check(!alive || changed > 0, moved);
+          int same = 0, animated = 0;  // the cell uploads leave each light texture equal to its stepped atlas
+          for (auto &o : M.objects)
+            if (o.anim && o.light_tex) {
+              animated++;
+              std::vector<uint8_t> got(o.lm_px.size());
+              glBindTexture(GL_TEXTURE_2D, o.light_tex);
+              glPixelStorei(GL_PACK_ALIGNMENT, 1);
+              glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, got.data());
+              same += got == o.lm_px;
+            }
+          check(same == animated, "light textures match their stepped atlases: " + std::to_string(same) + " of " + std::to_string(animated));
+          M.animate = false;
+          t0 = plat_time();
+          for (int i = 0; i < 14; i++) map_tick(.067);
+          double clips_only = (plat_time() - t0) * 1000 / 14;
+          M.animate = true;
+          printf("one 67 ms tick (clips, building lights, uploads) %.2f ms, clips alone %.2f ms (window not in front: indicative only)\n", step, clips_only);
+        }
+        int spin = 0, dynamic = 0;
+        for (auto &o : M.objects) spin += o.spin;
+        for (auto &l : M.lights) dynamic += !l.fixed;
+        printf("sky %s, %zu planets, stars %d; %zu point lights (%d not static, %d drawn by the shader: %s); %d spinning items\n",
+               M.sky.textured ? "textured" : "plain", M.planets.size(), (int)M.stars, M.lights.size(), dynamic, MG.lights, MG.prog ? "on" : "off", spin);
         std::vector<double> t;  // draw + glFinish; a self-test window is never in front, so this is not a measurement
         for (int i = 0; i < 21; i++) { double t0 = plat_time(); draw_scene(h); glFinish(); t.push_back((plat_time() - t0) * 1000); }
         std::sort(t.begin(), t.end());

@@ -57,6 +57,8 @@ struct Clip {
   std::vector<std::vector<double>> frames;  // flat xyz per frame, in the model's vertex order
   double duration;
   bool loop;
+  // IFL subsequences, when the sequence has them: per track, its cel keys as (time s, material slot, slot drawn instead)
+  std::vector<std::vector<std::array<double, 3>>> ifl;
 };
 struct Model {
   std::vector<double> vertices;   // flat xyz, Y-up
@@ -70,7 +72,8 @@ struct Model {
 };
 
 Model preview(const Shape &shape);                       // tools/export_model.py
-Model animated(const Shape &shape, const Model &preview); // tools/animate_t1.py (returns preview when no sequences)
+// tools/animate_t1.py (returns preview when no sequences); only: just the sequence of that name (case ignored)
+Model animated(const Shape &shape, const Model &preview, const std::string &only = "");
 // tools/export_interior.py: a DIS interior's best-detail DIG with its DML's textures. read_named fetches the DML/DIG
 // the DIS names; texture_size gives a slot texture's size (false: 256 x 256). Throws std::runtime_error.
 Model interior(const std::vector<uint8_t> &dis, const std::function<bool(const std::string &, std::vector<uint8_t> &)> &read_named,
@@ -95,6 +98,12 @@ struct Dig {
   std::vector<std::array<double, 2>> p2;   // float32 values
   std::vector<std::array<float, 4>> planes;
   int32_t mip = 0;
+  float box[6] = {0, 0, 0, 0, 0, 0};           // min x y z, max x y z (z up)
+  struct Node { int16_t plane, front, back; };  // a negative branch is -(leaf + 1)
+  std::vector<Node> nodes;
+  int32_t solid = 0;                           // leaves 43 .. 43 + solid - 1 are solid; under 43 the box's outside
+  std::vector<std::pair<uint16_t, uint32_t>> empty;  // per empty leaf: PVS byte count, PVS index into bits
+  std::vector<uint8_t> bits;
 };
 Dig read_dig(const std::vector<uint8_t> &dig);
 

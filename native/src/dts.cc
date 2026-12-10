@@ -475,7 +475,7 @@ std::string cp1252(const std::string &s) {  // ponytail: Latin-1 for 0x80-0x9F t
 }
 }  // namespace
 
-Model animated(const Shape &s, const Model &pre) {
+Model animated(const Shape &s, const Model &pre, const std::string &only) {
   Model out = pre;
   if (s.nodes.empty() || s.meshes.empty()) throw std::runtime_error("Invalid T1 DTS animation source");
   if (s.sequences.empty()) return out;
@@ -531,6 +531,7 @@ Model animated(const Shape &s, const Model &pre) {
   for (int si = 0; si < (int)s.sequences.size(); si++) {
     const Sequence &seq = s.sequences[si];
     std::string title = cp1252(s.name(seq.name));
+    if (!only.empty() && lower(title) != lower(only)) continue;
     double duration = seq.duration;
     if (!std::isfinite(duration) || duration < 0 || duration > 600) { out.unsupported.push_back(title + ": Invalid DTS sequence duration"); continue; }
     std::vector<Track> node_tracks;
@@ -623,6 +624,14 @@ Model animated(const Shape &s, const Model &pre) {
       for (auto &[o, vi] : bindings) for (int k = 0; k < 3; k++) frame_vertices.push_back(transformed[o][(size_t)vi * 3 + k]);
       clip.frames.push_back(std::move(frame_vertices));
     }
+    for (int sub = seq.first_ifl; sub < seq.first_ifl + seq.num_ifl; sub++) {  // shape.sub_sequences[first:first + n]
+      if (sub < 0 || sub >= (int)s.subs.size()) continue;
+      std::vector<std::array<double, 3>> keys;
+      const SubSequence &q = s.subs[sub];
+      for (int k = q.first_key; k < q.first_key + q.num_keys; k++)
+        if (k >= 0 && k < (int)s.keys.size()) keys.push_back({(double)(float)s.keys[k].position * duration, (double)s.keys[k].material_slot, (double)s.keys[k].key});
+      clip.ifl.push_back(std::move(keys));
+    }
     out.clips.push_back(std::move(clip));
   }
   if (!out.clips.empty()) {
@@ -664,7 +673,8 @@ Dig read_dig(const std::vector<uint8_t> &dig) {
   if (!g.tag("ITRGeometry")) return out;
   g.skip(11 + 1 + 4);  // name, NUL, chunk size
   out.build = g.u32();
-  g.skip(4 + 24);  // texture scale, bounds
+  g.skip(4);  // texture scale
+  for (auto &b : out.box) b = (float)g.f32();
   int32_t n[9];
   for (auto &x : n) x = g.s32();
   for (int32_t i = 0; i < n[0]; i++) {
@@ -678,7 +688,22 @@ Dig read_dig(const std::vector<uint8_t> &dig) {
     g.skip(3);
     out.surfaces.push_back(s);
   }
-  g.skip((size_t)std::max(n[1], 0) * 8 + (size_t)std::max(n[2], 0) * 12 + (size_t)std::max(n[3], 0) * 44 + (size_t)std::max(n[4], 0));
+  for (int32_t i = 0; i < n[1]; i++) {  // BSP nodes: plane, front, back, fill
+    Dig::Node node;
+    node.plane = (int16_t)g.u16(); node.front = (int16_t)g.u16(); node.back = (int16_t)g.u16();
+    g.skip(2);
+    out.nodes.push_back(node);
+  }
+  out.solid = std::max(n[2], 0);
+  g.skip((size_t)out.solid * 12);
+  for (int32_t i = 0; i < n[3]; i++) {  // empty leaves: flags:1 + PVS count:15, surface count, PVS index, ...
+    uint16_t head = g.u16();
+    g.skip(2);
+    uint32_t pvs = g.u32();
+    g.skip(36);
+    out.empty.emplace_back((uint16_t)(head >> 1), pvs);
+  }
+  for (int32_t i = 0; i < n[4]; i++) out.bits.push_back(g.u8());
   for (int32_t i = 0; i < n[5]; i++) { int a = g.u16(); out.verts.emplace_back(a, g.u16()); }
   for (int32_t i = 0; i < n[6]; i++) { std::array<double, 3> v; for (auto &x : v) x = g.f32(); out.p3.push_back(v); }
   for (int32_t i = 0; i < n[7]; i++) { std::array<double, 2> v; for (auto &x : v) x = g.f32(); out.p2.push_back(v); }
