@@ -101,16 +101,20 @@ OpenGL driver threads overflow.
                                                          spin and power clips)
     skinner.exe --selftest OUTDIR mission.mis
 
-The library's Maps button lists its loose `.mis` files as "name · type", the type being the `$MDESC::Type` of the
-`.dsc` beside it, as the web Maps page labels them (`tools/import_t1_map.py`). In a library with more than one mod
-folder (the folder that holds `missions/`: `base`, `DeltaAirForce`) the folder follows. Search by name, type or
+The library's Maps button lists its `.mis` files, loose or inside a zip (a downloaded map pack or zipped install),
+as "name · type", the type being the `$MDESC::Type` of the `.dsc` beside it, as the web Maps page labels them
+(`tools/import_t1_map.py`). In a library with more than one mod folder (the folder that holds `missions/`: `base`,
+`DeltaAirForce`; for a zip, the zip's name) the folder follows. Search by name, type or
 folder, filter by folder, and pick or step with
 Previous/Next to open one (in a map the arrow keys move the camera, so Up/Down do not step). Models switches back; each list keeps its own search and filter. `--list`
 prints them as `MIS` lines (name, folder, file, type).
 
 A mission (the Maps list, Open, a drop, or the command line) shows its objects in place, read from the mission's install: the
 nearest folder above it holding `base/` (the status says when there is none, and only the mission's own folders are
-searched). Drag to look, W/S/A/D to move, Space/Shift up and down, the wheel for
+searched). A mission inside a zip (`--map-dump "pack.zip|missions/X.mis"`; the web importer reads loose missions
+only) takes the zip's files beside it first (its own `.ted` terrain and volumes, read from the zip in memory), then
+the nearest `base/` above the zip, else the one above the library folder, else none (only the zip's own files).
+Drag to look, W/S/A/D to move, Space/Shift up and down, the wheel for
 speed, 1-9 for the observer views, as the web Maps page. The terrain repeats as the page draws it, with its baked
 light. Buildings carry lightmaps baked as the importer bakes them (the mission's relit instance, else the building's
 own lighting plus the sun); lights the game animates change as the game runs them, 67 ms at a time (the panel's

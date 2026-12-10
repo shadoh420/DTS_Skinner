@@ -354,7 +354,9 @@ unsigned char *decode_image(const std::vector<uint8_t> &bytes, int *w, int *h, c
 struct ZipEntry { std::string name; uint32_t method, csize, usize, offset; };
 // fd stays open: opening the archive per entry cost 0.1 ms, most of a texture read. Cosmopolitan opens with
 // FILE_SHARE_DELETE, so the zip can still be replaced or deleted while it is open; pread keeps threads apart.
-struct Zip { bool ok = false; int fd = -1; std::vector<ZipEntry> entries; std::map<std::string, int> by_lower; };
+// A volume inside a zip ("pack.zip|missions/X.ted", a pack's own terrain or volume) is read whole into mem.
+// ponytail: kept for the run like the fd; free them per map if packs ever hold big volumes.
+struct Zip { bool ok = false; int fd = -1; std::vector<ZipEntry> entries; std::map<std::string, int> by_lower; std::vector<uint8_t> mem; };
 static std::map<std::string, Zip> zips;
 static uint32_t u16(const uint8_t *p) { return p[0] | p[1] << 8; }
 static uint32_t u32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
@@ -395,15 +397,17 @@ static bool pvol_index(FILE *f, long size, Zip &z) {
 static const Zip &zip_index(const std::string &path) {  // central directory only; entries are read on demand
   auto it = zips.find(path);
   if (it != zips.end()) return it->second;
-  Zip &z = zips[path];
-  FILE *f = fopen(path.c_str(), "rb");
+  Zip &z = zips[path];  // std::map: the reference survives the nested read's own insert
+  bool nested = path.find('|') != std::string::npos;
+  if (nested && !read_any(path, z.mem)) return z;
+  FILE *f = nested ? (z.mem.empty() ? nullptr : fmemopen(z.mem.data(), z.mem.size(), "rb")) : fopen(path.c_str(), "rb");
   if (!f) return z;
   fseek(f, 0, SEEK_END);
   long size = ftell(f), tail = std::min(size, 65557L);
   if (pvol_index(f, size, z)) {
     fclose(f);
     z.ok = true;
-    z.fd = open(path.c_str(), O_RDONLY);
+    if (!nested) z.fd = open(path.c_str(), O_RDONLY);
     return z;
   }
   std::vector<uint8_t> t(tail > 0 ? tail : 0);
@@ -432,8 +436,21 @@ static const Zip &zip_index(const std::string &path) {  // central directory onl
     }
   }
   fclose(f);
-  if (z.ok) z.fd = open(path.c_str(), O_RDONLY);
+  if (z.ok && !nested) z.fd = open(path.c_str(), O_RDONLY);
   return z;
+}
+// n bytes at off of an indexed archive: its open fd, its memory (a volume inside a zip), else a fresh open.
+static bool zip_read(const Zip &z, const std::string &archive, uint64_t off, void *buf, size_t n) {
+  if (z.fd >= 0) return pread(z.fd, buf, n, off) == (ssize_t)n;
+  if (archive.find('|') != std::string::npos) {
+    if (off > z.mem.size() || n > z.mem.size() - off) return false;
+    memcpy(buf, z.mem.data() + off, n);
+    return true;
+  }
+  FILE *f = fopen(archive.c_str(), "rb");
+  bool ok = f && fseek(f, (long)off, SEEK_SET) == 0 && fread(buf, 1, n, f) == n;
+  if (f) fclose(f);
+  return ok;
 }
 
 static bool read_zip_at(const std::string &archive, int index, std::vector<uint8_t> &out);
@@ -449,31 +466,15 @@ static bool read_zip_at(const std::string &archive, int index, std::vector<uint8
   if (e.method >= PVOL_STORED) {  // VBLK: an 8-byte header, then the member
     if (e.method != PVOL_STORED) return false;
     std::vector<uint8_t> in(8 + (size_t)e.csize);
-    bool ok;
-    if (z.fd >= 0) ok = pread(z.fd, in.data(), in.size(), e.offset) == (ssize_t)in.size();
-    else {
-      FILE *f = fopen(archive.c_str(), "rb");
-      ok = f && fseek(f, e.offset, SEEK_SET) == 0 && fread(in.data(), 1, in.size(), f) == in.size();
-      if (f) fclose(f);
-    }
-    if (!ok || memcmp(in.data(), "VBLK", 4)) return false;
+    if (!zip_read(z, archive, e.offset, in.data(), in.size()) || memcmp(in.data(), "VBLK", 4)) return false;
     out.assign(in.begin() + 8, in.end());
     return true;
   }
   uint8_t h[30];
   std::vector<uint8_t> in(e.csize);
-  bool ok;
-  if (z.fd >= 0) {
-    ok = pread(z.fd, h, 30, e.offset) == 30 && u32(h) == 0x04034b50 &&
-         pread(z.fd, in.data(), in.size(), (off_t)e.offset + 30 + u16(h + 26) + u16(h + 28)) == (ssize_t)in.size();
-  } else {
-    FILE *f = fopen(archive.c_str(), "rb");
-    if (!f) return false;
-    ok = fseek(f, e.offset, SEEK_SET) == 0 && fread(h, 1, 30, f) == 30 && u32(h) == 0x04034b50 &&
-         fseek(f, e.offset + 30 + u16(h + 26) + u16(h + 28), SEEK_SET) == 0 && fread(in.data(), 1, in.size(), f) == in.size();
-    fclose(f);
-  }
-  if (!ok) return false;
+  if (!zip_read(z, archive, e.offset, h, 30) || u32(h) != 0x04034b50 ||
+      !zip_read(z, archive, (uint64_t)e.offset + 30 + u16(h + 26) + u16(h + 28), in.data(), in.size()))
+    return false;
   if (e.method == 0) { out = std::move(in); return true; }
   out.resize(e.usize);
   return stbi_zlib_decode_noheader_buffer((char *)out.data(), (int)out.size(), (const char *)in.data(), (int)in.size()) == (int)e.usize;
@@ -728,7 +729,7 @@ static void scan_dir(const std::string &dir, int depth, std::vector<std::string>
 // import_t1_map: the mission type, $MDESC::Type\s*=\s*"([^"]*)" in its .dsc (cp1252; 0x80-0x9F shown as '?').
 static std::string dsc_type(const std::string &path) {
   std::vector<uint8_t> b;
-  if (path.empty() || !read_plain(path, b)) return "";
+  if (path.empty() || !read_any(path, b)) return "";
   std::string s(b.begin(), b.end()), out;
   for (size_t at = s.find("$MDESC::Type"); at != std::string::npos; at = s.find("$MDESC::Type", at + 1)) {
     size_t i = at + 12;
@@ -830,10 +831,12 @@ static void scan_library(const std::string &dir) {
                                   : a != shipped.end() ? a->second : l != shipped_lower.end() ? l->second : "Complete T1 catalog";
       n.models.push_back({name, p, import_family, import_family, name});
       seen[lower(name)]++;
-    } else if (ends_with_ci(b, ".mis") && p.find('|') == std::string::npos) {  // a map opens from its file (loose only)
-      // The folder that holds missions/ names the mod (base, HaVoC); the same mission ships in several.
+    } else if (ends_with_ci(b, ".mis")) {
+      // The folder that holds missions/ names the mod (base, HaVoC); the same mission ships in several. A mission
+      // inside a zip (a downloaded pack) is named by its zip.
       std::string dir = prefix_of(p).substr(0, prefix_of(p).size() - 1), folder = base_of(dir);
       if (lower(folder) == "missions") folder = base_of(prefix_of(dir).substr(0, std::max<size_t>(prefix_of(dir).size(), 1) - 1));
+      if (p.find('|') != std::string::npos) folder = base_of(p.substr(0, p.find('|')));
       n.maps.push_back({stem_of(p), p, folder, folder});  // labelled below, once the types and folders are known
     } else if (is_texture(b) || (ends_with_ci(b, ".bmp") && from_volume.count(p))) {  // the web lists png/dds/jpg only
       TexItem t;
@@ -846,9 +849,9 @@ static void scan_library(const std::string &dir) {
     if (seen[lower(m.name)] > 1) m.label = m.name + " (" + base_of(prefix_of(m.path).substr(0, prefix_of(m.path).size() - 1)) + ")";
   std::stable_sort(n.models.begin(), n.models.end(), [](const Entry &a, const Entry &b) { return natural_less(a.label, b.label); });
   std::stable_sort(n.textures.begin(), n.textures.end(), [](const TexItem &a, const TexItem &b) { return natural_less(a.name, b.name); });
-  std::map<std::string, std::string> dscs;  // each loose .dsc by its lowercased path less the extension
+  std::map<std::string, std::string> dscs;  // each .dsc (loose or in a zip) by its lowercased path less the extension
   for (auto &p : items)
-    if (ends_with_ci(p, ".dsc") && p.find('|') == std::string::npos) dscs.emplace(lower(p.substr(0, p.size() - 4)), p);
+    if (ends_with_ci(p, ".dsc")) dscs.emplace(lower(p.substr(0, p.size() - 4)), p);
   for (auto &m : n.maps) n.map_folders.push_back(m.family);
   std::sort(n.map_folders.begin(), n.map_folders.end(), natural_less);
   n.map_folders.erase(std::unique(n.map_folders.begin(), n.map_folders.end()), n.map_folders.end());
@@ -1547,6 +1550,9 @@ struct MapFiles {
   std::map<std::string, std::map<std::string, std::string>> listed;  // folder -> lowercase name -> path
   std::map<std::string, std::pair<std::string, int>> mounted, all;   // lowercase member name -> volume, entry
   std::vector<std::string> all_order;                                // `all` keys in the order first seen
+  // A mission inside a zip: its own folder in the zip, then that folder's parent (lowercase name -> "zip|member"),
+  // searched where a loose mission's folder and its parent are, ahead of `folders`.
+  std::vector<std::map<std::string, std::string>> inner;
   const std::map<std::string, std::string> &files(const std::string &folder) {
     auto it = listed.find(folder);
     if (it != listed.end()) return it->second;
@@ -1560,13 +1566,15 @@ struct MapFiles {
     std::string n = lower(base_of(name)), suffix = n.rfind('.') == std::string::npos ? "" : n.substr(n.rfind('.')), other;
     if (suffix == ".vol") other = n.substr(0, n.size() - 4) + ".zip";
     if (suffix == ".zip") other = n.substr(0, n.size() - 4) + ".vol";
-    for (auto &f : folders) {
-      const auto &m = files(f);
+    auto in = [&](const std::map<std::string, std::string> &m) -> std::string {
       for (const std::string &c : {n, other}) {
         auto it = c.empty() ? m.end() : m.find(c);
         if (it != m.end()) return it->second;
       }
-    }
+      return "";
+    };
+    for (auto &m : inner) if (std::string p = in(m); !p.empty()) return p;
+    for (auto &f : folders) if (std::string p = in(files(f)); !p.empty()) return p;
     return "";
   }
   static std::vector<std::pair<std::string, int>> members(const std::string &volume) {  // open_volume: a later member wins
@@ -1598,7 +1606,7 @@ struct MapFiles {
     it = all.find(n);
     if (it != all.end()) return read_zip_at(it->second.first, it->second.second, out);
     std::string p = find(n);
-    return !p.empty() && read_plain(p, out);
+    return !p.empty() && read_any(p, out);
   }
 };
 // Install.datablocks' scan: `XxxData name { ... shapeFile = "file"; ... };` at a line start; a later one wins, key by
@@ -2520,7 +2528,7 @@ static unsigned char *map_texture(MapScene &s, const std::string &name, bool alp
 // The mission's objects, views and parts' geometry (no GL). Throws when the mission itself cannot be read.
 static void load_mission(MapScene &s, const std::string &path, const std::string &base_dir) {
   std::vector<uint8_t> bytes;
-  if (!read_plain(path, bytes)) throw std::runtime_error("cannot read " + path);
+  if (!read_any(path, bytes)) throw std::runtime_error("cannot read " + path);
   MisNode root = parse_mission(std::string(bytes.begin(), bytes.end()));
   std::vector<MisItem> items;
   std::vector<std::string> groups;
@@ -2529,18 +2537,38 @@ static void load_mission(MapScene &s, const std::string &path, const std::string
   s.path = path;
   s.name = stem_of(path);
   // Install: a folder holding base/ means base/. Without one given, the nearest folder above the mission that holds
-  // base/ (stock missions in base/missions, a mod's in Mod/missions), else missions/.. .
+  // base/ (stock missions in base/missions, a mod's in Mod/missions), else missions/.. . A mission inside a zip (a
+  // downloaded pack, which the importer does not read) searches above the zip, then above the library (the user's
+  // choice: a pack kept outside an install uses the library's), else the zip's folder.
+  size_t bar = path.find('|');
+  std::string archive = bar == std::string::npos ? "" : path.substr(0, bar), member = bar == std::string::npos ? "" : path.substr(bar + 1);
   struct stat st;
   auto has_base = [&](const std::string &d) { return !d.empty() && stat((d + "/base").c_str(), &st) == 0 && S_ISDIR(st.st_mode); };
   std::string base = base_dir;
-  for (std::string d = parent_of(path); base.empty() && !d.empty() && d != parent_of(d); d = parent_of(d))
-    if (has_base(d)) base = d;
-  if (base.empty()) base = parent_of(parent_of(path));
+  auto search = [&](const std::string &from) {
+    for (std::string d = from; base.empty() && !d.empty() && d != parent_of(d); d = parent_of(d))
+      if (has_base(d)) base = d;
+  };
+  search(parent_of(archive.empty() ? path : archive));
+  if (!archive.empty()) search(L.dir);
+  // A zip with no install anywhere gets none: its own folder (often a folder of other packs) is not an install.
+  if (base.empty() && archive.empty()) base = parent_of(parent_of(path));
   if (has_base(base)) base += "/base";
-  std::string mdir = parent_of(path);
+  std::string mdir = archive.empty() ? parent_of(path) : "";  // a zip's own folders are s.files.inner
   s.files.base = base;
   s.files.folders = {mdir, parent_of(mdir), base + "/missions", base};
-  s.files.index_base();
+  auto dir_of = [](const std::string &m) { size_t i = m.rfind('/'); return i == std::string::npos ? std::string() : m.substr(0, i); };
+  std::string own = lower(dir_of(member));  // the mission's folder inside its zip (case as Windows extracts it)
+  if (!archive.empty()) {
+    s.files.folders.erase(s.files.folders.begin(), s.files.folders.begin() + (base.empty() ? 4 : 2));
+    std::string up = own.empty() ? "\x01" : dir_of(own);  // a root member has no parent folder
+    s.files.inner.resize(2);
+    for (auto &e : zip_index(archive).entries) {
+      std::string d = lower(dir_of(e.name));
+      if (d == own || d == up) s.files.inner[d == own ? 0 : 1][lower(base_of(e.name))] = archive + "|" + e.name;
+    }
+  }
+  if (!base.empty()) s.files.index_base();
   auto first = [&](const char *cls) -> const MisNode * { for (auto &it : items) if (it.node->cls == cls) return it.node; return nullptr; };
   for (auto &it : items)
     if (it.node->cls == "simvolume" && !it.node->get("filename").empty()) {
@@ -2607,7 +2635,7 @@ static void load_mission(MapScene &s, const std::string &path, const std::string
       if (read_zip_at(e.first, e.second, b)) scan_datablocks(std::string(b.begin(), b.end()), blocks);
     }
   std::vector<std::string> loose, scripts;
-  scan_dir(base, 0, loose);
+  if (!base.empty()) scan_dir(base, 0, loose);
   for (auto &f : loose) if (ends_with_ci(f, ".cs")) scripts.push_back(f);
   auto parts_of = [](const std::string &p) {  // pathlib sorts by lowercase components
     std::vector<std::string> v;
@@ -2618,19 +2646,23 @@ static void load_mission(MapScene &s, const std::string &path, const std::string
   std::sort(scripts.begin(), scripts.end(), [&](const std::string &a, const std::string &b) { return parts_of(a) < parts_of(b); });
   for (auto &f : scripts) { std::vector<uint8_t> b; if (read_plain(f, b)) scan_datablocks(std::string(b.begin(), b.end()), blocks); }
   std::string nb = norm_path(base), nm = norm_path(mdir);
-  if (nm != nb && nm.compare(0, nb.size() + 1, nb + "/") != 0) {
+  if (!archive.empty() || (nm != nb && nm.compare(0, nb.size() + 1, nb + "/") != 0)) {  // a mod's (a zip is never base)
     std::vector<std::string> mod;
-    if (lower(base_of(mdir)) == "missions") {
+    if (lower(base_of(archive.empty() ? mdir : own)) == "missions") {
       std::vector<std::string> all;
-      scan_dir(parent_of(mdir) + "/scripts", 12, all);  // depth 12: this folder only
+      if (archive.empty()) scan_dir(parent_of(mdir) + "/scripts", 12, all);  // depth 12: this folder only
+      else {  // the same folder inside the zip
+        std::string scripts_dir = lower(dir_of(own).empty() ? "scripts" : dir_of(own) + "/scripts");
+        for (auto &e : zip_index(archive).entries) if (lower(dir_of(e.name)) == scripts_dir) all.push_back(archive + "|" + e.name);
+      }
       for (auto &f : all) if (ends_with_ci(f, ".cs")) mod.push_back(f);
       std::sort(mod.begin(), mod.end(), [&](const std::string &a, const std::string &b) { return parts_of(a) < parts_of(b); });
     }
     std::vector<std::string> here;
-    for (auto &[k, p] : s.files.files(mdir)) if (ends_with_ci(k, ".cs")) here.push_back(p);
+    for (auto &[k, p] : archive.empty() ? s.files.files(mdir) : s.files.inner[0]) if (ends_with_ci(k, ".cs")) here.push_back(p);
     std::sort(here.begin(), here.end(), [&](const std::string &a, const std::string &b) { return parts_of(a) < parts_of(b); });
     mod.insert(mod.end(), here.begin(), here.end());
-    for (auto &f : mod) { std::vector<uint8_t> b; if (read_plain(f, b)) scan_datablocks(std::string(b.begin(), b.end()), mod_blocks); }
+    for (auto &f : mod) { std::vector<uint8_t> b; if (read_any(f, b)) scan_datablocks(std::string(b.begin(), b.end()), mod_blocks); }
     for (auto &[k, v] : mod_blocks) blocks[k] = v;
   }
   std::map<std::string, std::string> shapes;
@@ -6483,10 +6515,14 @@ static int run(int argc, char **argv) {
           check(V.maps, "a click on Maps shows the maps list");
           std::vector<std::string> files;
           scan_dir(L.dir, 0, files);
-          size_t loose = 0;
-          for (auto &f : files) loose += ends_with_ci(f, ".mis");
+          size_t loose = 0;  // loose missions, and those inside zips and volumes
+          for (auto &f : files) {
+            loose += ends_with_ci(f, ".mis");
+            if (ends_with_ci(f, ".zip") || ends_with_ci(f, ".vol"))
+              for (auto &e : zip_index(f).entries) loose += ends_with_ci(e.name, ".mis") && e.method != PVOL_PACKED;
+          }
           refilter();
-          check(L.maps.size() == loose && V.shown_models.size() == loose, "Maps lists every loose mission: " + std::to_string(L.maps.size()) + " of " +
+          check(L.maps.size() == loose && V.shown_models.size() == loose, "Maps lists every mission (loose or in a zip): " + std::to_string(L.maps.size()) + " of " +
                                                                                std::to_string(loose) + ", in " + std::to_string(L.map_folders.size()) + " folders");
           size_t typed = 0;
           for (auto &m : L.maps) typed += !m.type.empty();
