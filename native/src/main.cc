@@ -354,8 +354,8 @@ unsigned char *decode_image(const std::vector<uint8_t> &bytes, int *w, int *h, c
 struct ZipEntry { std::string name; uint32_t method, csize, usize, offset; };
 // fd stays open: opening the archive per entry cost 0.1 ms, most of a texture read. Cosmopolitan opens with
 // FILE_SHARE_DELETE, so the zip can still be replaced or deleted while it is open; pread keeps threads apart.
-// A volume inside a zip ("pack.zip|missions/X.ted", a pack's own terrain or volume) is read whole into mem.
-// ponytail: kept for the run like the fd; free them per map if packs ever hold big volumes.
+// A volume inside a zip ("pack.zip|missions/X.ted", a pack's own terrain or volume) is read whole into mem;
+// free_map drops them when the map closes.
 struct Zip { bool ok = false; int fd = -1; std::vector<ZipEntry> entries; std::map<std::string, int> by_lower; std::vector<uint8_t> mem; };
 static std::map<std::string, Zip> zips;
 static uint32_t u16(const uint8_t *p) { return p[0] | p[1] << 8; }
@@ -3956,6 +3956,9 @@ static void free_map() {
   if (MG.prog) glDeleteProgram(MG.prog);
   MG = MapGL();
   M = MapScene();
+  // Volumes read whole from zips ("pack.zip|missions/X.ted") were this map's; the next map reads its own. Only the
+  // main thread touches `zips` here: the texture-size threads run inside ensure_meta and are joined before it returns.
+  for (auto it = zips.begin(); it != zips.end();) it = it->first.find('|') != std::string::npos ? zips.erase(it) : std::next(it);
 }
 // viewer.js buildTerrain: one tile's squares (holes left out) sorted by slot, each with its own four corners (the
 // slot's texture turned by the square's orientation, the lightmap as vertex colour) and the checkerboard diagonal.
@@ -6072,8 +6075,11 @@ static int run(int argc, char **argv) {
             break;
           }
         }
+        auto in_memory = [] { size_t n = 0, bytes = 0; for (auto &[k, z] : zips) if (k.find('|') != std::string::npos) n++, bytes += z.mem.size(); return std::make_pair(n, bytes); };
+        auto held = in_memory();
         close_map();
-        check(!M.on && M.parts.empty(), "Close map frees the map");
+        check(!M.on && M.parts.empty() && in_memory().first == 0, "Close map frees the map and its " + std::to_string(held.first) +
+                                                                       " volumes read from zips (" + std::to_string(held.second) + " bytes)");
         if (probe.empty()) plat_post_close();
         else { select_model(probe); V.o.light = true; }  // lit: its own lights over what the map's left
       } else if (frame == 15) {  // the model view draws after the map's lighting and second texture unit
