@@ -61,7 +61,7 @@ What it does today, for Tribes 1 `.dts` shapes and `.dis` interiors:
   file and a rename, in Python's layout (`json.dump` indent 2, CRLF), so edits made in the web app meanwhile survive.
   Other games' entries are kept as they are; a file that does not parse is left untouched and the edit refused.
 - **Loading:** the library scan uses the Windows directory listing's own file types (a stock Tribes folder: under
-  0.1 s; a folder of 90,000 files: about 3.5 s), and zip volumes stay open while the app runs (they can still be
+  0.1 s; an RPG install with five mods, 560 maps and 2986 models: 0.2 s; a folder of 90,000 files: about 3.5 s), and zip volumes stay open while the app runs (they can still be
   replaced or deleted). A step still running after 0.25 s, such as scanning a big folder, shows a progress screen and
   keeps the window responding; a close meanwhile takes effect when it ends.
 - **Settings** (library folder, last model, thumbnail size, background, FOV, each model's rotation and position) live
@@ -101,8 +101,14 @@ OpenGL driver threads overflow.
                                                          spin and power clips)
     skinner.exe --selftest OUTDIR mission.mis
 
-A mission (Open, a drop, or the command line) shows its objects in place, read from the mission's install: the
-nearest folder above it holding `base/`. Drag to look, W/S/A/D to move, Space/Shift up and down, the wheel for
+The library's Maps button lists its loose `.mis` files as "name · folder", the folder being the mod that holds
+`missions/` (`base`, `DeltaAirForce`); search by name or folder, filter by folder, and pick or step with
+Previous/Next to open one (in a map the arrow keys move the camera, so Up/Down do not step). Models switches back; each list keeps its own search and filter. `--list`
+prints them as `MIS` lines (name, folder, file).
+
+A mission (the Maps list, Open, a drop, or the command line) shows its objects in place, read from the mission's install: the
+nearest folder above it holding `base/` (the status says when there is none, and only the mission's own folders are
+searched). Drag to look, W/S/A/D to move, Space/Shift up and down, the wheel for
 speed, 1-9 for the observer views, as the web Maps page. The terrain repeats as the page draws it, with its baked
 light. Buildings carry lightmaps baked as the importer bakes them (the mission's relit instance, else the building's
 own lighting plus the sun); lights the game animates change as the game runs them, 67 ms at a time (the panel's

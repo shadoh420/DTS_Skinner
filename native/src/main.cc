@@ -652,6 +652,8 @@ struct TexItem {
 struct Library {
   std::string dir;
   std::vector<Entry> models;
+  std::vector<Entry> maps;                     // loose .mis files; family is the mod folder (the one holding missions/)
+  std::vector<std::string> map_folders;        // sorted, distinct
   std::vector<TexItem> textures;
   std::map<std::string, std::string> by_name;  // lowercased texture file name -> first path
   std::map<std::string, std::string> parts;    // lowercased .dig/.dml name -> first path (DIS interiors' pieces)
@@ -807,6 +809,11 @@ static void scan_library(const std::string &dir) {
                                   : a != shipped.end() ? a->second : l != shipped_lower.end() ? l->second : "Complete T1 catalog";
       n.models.push_back({name, p, import_family, import_family, name});
       seen[lower(name)]++;
+    } else if (ends_with_ci(b, ".mis") && p.find('|') == std::string::npos) {  // a map opens from its file (loose only)
+      // The folder that holds missions/ names the mod (base, HaVoC); the same mission ships in several.
+      std::string dir = prefix_of(p).substr(0, prefix_of(p).size() - 1), folder = base_of(dir);
+      if (lower(folder) == "missions") folder = base_of(prefix_of(dir).substr(0, std::max<size_t>(prefix_of(dir).size(), 1) - 1));
+      n.maps.push_back({stem_of(p), p, folder, folder, stem_of(p) + " \xc2\xb7 " + folder});
     } else if (is_texture(b) || (ends_with_ci(b, ".bmp") && from_volume.count(p))) {  // the web lists png/dds/jpg only
       TexItem t;
       t.name = b; t.path = p;
@@ -818,6 +825,10 @@ static void scan_library(const std::string &dir) {
     if (seen[lower(m.name)] > 1) m.label = m.name + " (" + base_of(prefix_of(m.path).substr(0, prefix_of(m.path).size() - 1)) + ")";
   std::stable_sort(n.models.begin(), n.models.end(), [](const Entry &a, const Entry &b) { return natural_less(a.label, b.label); });
   std::stable_sort(n.textures.begin(), n.textures.end(), [](const TexItem &a, const TexItem &b) { return natural_less(a.name, b.name); });
+  std::stable_sort(n.maps.begin(), n.maps.end(), [](const Entry &a, const Entry &b) { return natural_less(a.label, b.label); });
+  for (auto &m : n.maps) n.map_folders.push_back(m.family);
+  std::sort(n.map_folders.begin(), n.map_folders.end(), natural_less);
+  n.map_folders.erase(std::unique(n.map_folders.begin(), n.map_folders.end()), n.map_folders.end());
   std::string dd = data_dir();
   J fam = read_json_file(dd.empty() ? "" : dd + "/model-families.json", n.note), tags = read_json_file(dd.empty() ? "" : dd + "/texture-tags.json", n.note);
   int gen = L.gen;
@@ -1274,15 +1285,27 @@ struct View {
   double tip_since = 0;
   std::set<std::string> cut_labels;     // fixed labels that did not fit (the self-test fails on any)
   std::string chosen;  // library entry last picked from the list or by Previous/Next
+  bool maps = false;   // the library list shows maps (search, folder filter, Prev/Next act on them), not models
+  std::string other_query, other_family;  // the other list's search and filter, kept while this one shows
   int model_scroll = 0, model_rows = 1, slot_scroll = 0, tex_scroll = 0, thumb = 120;
   std::vector<int> shown_models, shown_tex;
   std::string shown_key;
   std::map<std::string, Thumb> thumbs;
   std::deque<std::string> thumb_queue;
-  Rect view, r_msearch, r_mrow0, r_tsearch, r_thumb0, r_apply;
+  Rect view, r_msearch, r_mrow0, r_tsearch, r_thumb0, r_apply, r_models, r_maps;
   std::string status = "Choose library: pick your Tribes folder. Or open a .dts.";
   unsigned font = 0;
 } V;
+static std::vector<Entry> &listed() { return V.maps ? L.maps : L.models; }  // what the library list shows
+static void show_maps(bool maps) {  // Models / Maps: each list keeps its own search and filter
+  if (maps == V.maps) return;
+  V.maps = maps;
+  std::swap(V.model_query, V.other_query);
+  std::swap(V.family, V.other_family);
+  V.family_open = false;
+  V.chosen.clear();
+  V.shown_key.clear();
+}
 
 static unsigned upload(const unsigned char *rgba, int w, int h) {
   unsigned id;
@@ -3327,9 +3350,11 @@ static void set_library(const std::string &dir) {
   V.shown_key.clear();
   V.model_scroll = V.tex_scroll = 0;
   V.family.clear();
+  V.other_family.clear();
   CFG.kv["library"] = dir;
-  V.status = L.models.empty() && L.textures.empty() ? "No .dts or textures found in " + dir + " (loose files or .zip volumes)."
-                                                    : std::to_string(L.models.size()) + " models, " + std::to_string(L.textures.size()) + " textures. " + L.note;
+  V.status = L.models.empty() && L.textures.empty() && L.maps.empty() ? "No .dts, maps or textures found in " + dir + " (loose files or .zip volumes)."
+                                                    : std::to_string(L.models.size()) + " models, " + std::to_string(L.maps.size()) + " maps, " +
+                                                          std::to_string(L.textures.size()) + " textures. " + L.note;
 }
 
 // skinner.js filterSkins bounds: empty is Any; otherwise a whole number above 0, and min <= max.
@@ -3379,14 +3404,14 @@ static void ensure_meta() {
 static void refilter() {  // skinner.js filterCatalog and filterSkins
   std::string key = L.dir + "\n" + V.model_query + "\n" + V.family + "\n" + V.f.query + "\n" + V.f.wmin + "," + V.f.wmax + "," + V.f.hmin + "," +
                     V.f.hmax + "," + V.f.stol + "," + V.f.htol + "," + std::to_string(V.f.size.on) + V.f.size.name + std::to_string(V.f.hue.on) + V.f.hue.name +
-                    "\n" + std::to_string(L.models.size()) + "," + std::to_string(L.gen);
+                    "\n" + std::to_string(V.maps) + "\n" + std::to_string(listed().size()) + "," + std::to_string(L.gen);
   if (key == V.shown_key) return;
   if (V.shown_key.substr(0, V.shown_key.rfind('\n')) != key.substr(0, key.rfind('\n'))) { V.model_scroll = 0; V.tex_scroll = 0; }
   V.shown_key = key;
   std::string q = ulower(V.model_query);
   V.shown_models.clear();
-  for (size_t i = 0; i < L.models.size(); i++) {
-    const Entry &e = L.models[i];
+  for (size_t i = 0; i < listed().size(); i++) {
+    const Entry &e = listed()[i];
     if ((V.family.empty() || e.family == V.family) && ulower(e.name + " " + e.family).find(q) != std::string::npos) V.shown_models.push_back((int)i);
   }
   std::vector<std::string> terms;
@@ -3631,12 +3656,12 @@ static void rename_family(bool remove, bool ask = true) {
 static void step_model(int step) {  // skinner.js Previous/Next: wraps over the filtered list
   refilter();
   if (V.shown_models.empty()) return;
-  // Step from the entry last chosen, even when it failed to open, so a broken model never traps Next.
-  const std::string &from = V.chosen.empty() && V.loaded ? V.doc.path : V.chosen;
+  // Step from the entry last chosen, even when it failed to open, so a broken model (or map) never traps Next.
+  const std::string &from = !V.chosen.empty() ? V.chosen : V.maps ? M.path : V.loaded ? V.doc.path : V.chosen;
   int at = -1;
-  for (size_t i = 0; i < V.shown_models.size(); i++) if (L.models[V.shown_models[i]].path == from) at = (int)i;
+  for (size_t i = 0; i < V.shown_models.size(); i++) if (listed()[V.shown_models[i]].path == from) at = (int)i;
   int n = (int)V.shown_models.size(), next = at < 0 ? (step > 0 ? 0 : n - 1) : ((at + step) % n + n) % n;
-  V.chosen = L.models[V.shown_models[next]].path;
+  V.chosen = listed()[V.shown_models[next]].path;
   select_model(V.chosen);
   if (next < V.model_scroll) V.model_scroll = next;  // keep the selection on screen
   else if (next >= V.model_scroll + V.model_rows) V.model_scroll = next - V.model_rows + 1;
@@ -4112,6 +4137,7 @@ static bool open_map(const std::string &path) {
   char took[32];
   snprintf(took, sizeof took, " (opened in %.1f s)", plat_time() - t0);
   V.status = M.name + ": " + std::to_string(shown) + " of " + std::to_string(M.objects.size()) + " objects drawn" + took + ".";
+  if (!ends_with_ci(M.files.base, "/base")) V.status += " No base/ folder above it, so only its own folders were searched.";
   plat_title(("DTS Skinner - " + base_of(path)).c_str());
   return true;
 }
@@ -4861,63 +4887,74 @@ static void draw_left(int h) {  // library: folder, search, family, models, prev
   y += 34;
   text(x, y, L.dir.empty() ? "(no library)" : L.dir, 0x7d8a92, w, true);
   y += 20;
-  textbox(1, x, y, w, V.model_query, "Search models (name or family)", &V.r_msearch);
-  y += 34;
   int half = (w - 6) / 2;
-  if (button(x, y, w, 28, "Family: " + (V.family.empty() ? std::string("All") : V.family), true, "Show only one family's models.", V.family_open ? 2 : 1))
+  V.r_models = {x, y, half, 28};
+  V.r_maps = {x + half + 6, y, half, 28};
+  rect(x + (V.maps ? half + 6 : 0) - 2, y - 2, half + 4, 32, 0x8fd3ff);  // the list shown, outlined as the tabs are
+  if (button(x, y, half, 28, "Models", true, "List the library's shapes and interiors.")) show_maps(false);
+  if (button(x + half + 6, y, half, 28, "Maps", true, "List the library's missions (.mis); picking one opens it as a map.")) show_maps(true);
+  y += 34;
+  textbox(1, x, y, w, V.model_query, V.maps ? "Search maps (name or folder)" : "Search models (name or family)", &V.r_msearch);
+  y += 34;
+  const std::vector<std::string> &groups = V.maps ? L.map_folders : L.families;
+  if (button(x, y, w, 28, (V.maps ? "Folder: " : "Family: ") + (V.family.empty() ? std::string("All") : V.family), true,
+             V.maps ? "Show only one folder's maps (base, or a mod)." : "Show only one family's models.", V.family_open ? 2 : 1))
     V.family_open = !V.family_open;
   y += 30;
   if (V.family_open) {  // the list drops down from its button, over the controls below; a click anywhere else closes it
     int list_h = h - y - 10;
     rect(x - 1, y - 1, w + 2, list_h + 2, 0x4a7088);
     static int fam_scroll = 0;
-    int pick = list(x, y, w, list_h, (int)L.families.size() + 1, fam_scroll, ROW, [&](int i, int rx, int ry) {
-      std::string f = i ? L.families[i - 1] : "";
+    int pick = list(x, y, w, list_h, (int)groups.size() + 1, fam_scroll, ROW, [&](int i, int rx, int ry) {
+      std::string f = i ? groups[i - 1] : "";
       if (inside(V.mouse_x, V.mouse_y, rx, ry, w - 10, ROW)) rect(rx, ry, w - 10, ROW, 0x2f4655);
-      row_text(rx, ry, w, i ? f : "All families", 0xe8eef2, f == V.family);
+      row_text(rx, ry, w, i ? f : V.maps ? "All folders" : "All families", 0xe8eef2, f == V.family);
     });
-    if (pick >= 0) { V.family = pick ? L.families[pick - 1] : ""; V.family_open = false; }
+    if (pick >= 0) { V.family = pick ? groups[pick - 1] : ""; V.family_open = false; }
     else if (V.click_x >= 0) V.family_open = false;  // left for the widget under it, if any
     return;
   }
   y += 4;
-  // Your own families: type a name, then move the open model or every listed model into it; Rename and Delete act on
-  // the family chosen above. An empty name puts models back in the family their import gave them.
-  text(x, y, "Your families", 0x8fd3ff, w);
-  y += 18;
-  textbox(F_FAMILY, x, y, w, V.family_name, "Family name (new or existing)");
-  y += 32;
-  bool in_library = false;
-  for (auto &m : L.models) in_library = in_library || (V.loaded && !M.on && m.path == V.doc.path);
-  V.r_move_sel = {x, y, half, 28};
-  if (button(x, y, half, 28, "Move open model", in_library,
-             "Put the open model in the family named above. With the name empty, it goes back to its imported family.")) {
-    for (auto &m : L.models) if (m.path == V.doc.path) { move_to_family({m.name}); break; }
-  }
-  if (button(x + half + 6, y, half, 28, "Move all listed", !V.shown_models.empty(),
-             "Put every model in the list below in the family named above (asks first). With the name empty, they go back to their imported families.")) {
-    std::vector<std::string> names;
-    for (int i : V.shown_models) names.push_back(L.models[i].name);
-    move_to_family(names);
-  }
-  y += 32;
-  if (button(x, y, half, 28, "Rename family", !V.family.empty(), "Rename the family chosen in Family to the name typed above (your own families only)."))
-    rename_family(false);
-  if (button(x + half + 6, y, half, 28, "Delete family", !V.family.empty(), "Delete the family chosen in Family (asks first); its models go back to their imported families."))
-    rename_family(true);
-  y += 34;
   refilter();
-  text(x, y, std::to_string(V.shown_models.size()) + " of " + std::to_string(L.models.size()) + " models", 0x9fb0bb, w);
+  if (!V.maps) {  // families are for models; the maps list has none to edit
+    // Your own families: type a name, then move the open model or every listed model into it; Rename and Delete act on
+    // the family chosen above. An empty name puts models back in the family their import gave them.
+    text(x, y, "Your families", 0x8fd3ff, w);
+    y += 18;
+    textbox(F_FAMILY, x, y, w, V.family_name, "Family name (new or existing)");
+    y += 32;
+    bool in_library = false;
+    for (auto &m : L.models) in_library = in_library || (V.loaded && !M.on && m.path == V.doc.path);
+    V.r_move_sel = {x, y, half, 28};
+    if (button(x, y, half, 28, "Move open model", in_library,
+               "Put the open model in the family named above. With the name empty, it goes back to its imported family.")) {
+      for (auto &m : L.models) if (m.path == V.doc.path) { move_to_family({m.name}); break; }
+    }
+    if (button(x + half + 6, y, half, 28, "Move all listed", !V.shown_models.empty(),
+               "Put every model in the list below in the family named above (asks first). With the name empty, they go back to their imported families.")) {
+      std::vector<std::string> names;
+      for (int i : V.shown_models) names.push_back(L.models[i].name);
+      move_to_family(names);
+    }
+    y += 32;
+    if (button(x, y, half, 28, "Rename family", !V.family.empty(), "Rename the family chosen in Family to the name typed above (your own families only)."))
+      rename_family(false);
+    if (button(x + half + 6, y, half, 28, "Delete family", !V.family.empty(), "Delete the family chosen in Family (asks first); its models go back to their imported families."))
+      rename_family(true);
+    y += 34;
+  }
+  refilter();  // a family edit above may have changed the list
+  text(x, y, std::to_string(V.shown_models.size()) + " of " + std::to_string(listed().size()) + (V.maps ? " maps" : " models"), 0x9fb0bb, w);
   y += 18;
   int list_h = h - y - 46;
   V.model_rows = std::max(list_h / ROW, 1);
   {
     V.r_mrow0 = {x, y, w - 10, ROW};
     int pick = list(x, y, w, list_h, (int)V.shown_models.size(), V.model_scroll, ROW, [&](int i, int rx, int ry) {
-      const Entry &e = L.models[V.shown_models[i]];
-      row_text(rx, ry, w, e.label, 0xe8eef2, V.loaded && e.path == V.doc.path);
+      const Entry &e = listed()[V.shown_models[i]];
+      row_text(rx, ry, w, e.label, 0xe8eef2, V.maps ? M.on && e.path == M.path : V.loaded && e.path == V.doc.path);
     });
-    if (pick >= 0) { V.chosen = L.models[V.shown_models[pick]].path; select_model(V.chosen); }
+    if (pick >= 0) { V.chosen = listed()[V.shown_models[pick]].path; select_model(V.chosen); }
   }
   y = h - 38;
   if (button(x, y, half, 30, "< Prev", !V.shown_models.empty())) step_model(-1);
@@ -5515,6 +5552,7 @@ static int run(int argc, char **argv) {
   if (!list_dir.empty()) {  // headless library scan, for checking the sort, families and search inputs
     scan_library(list_dir);
     for (auto &m : L.models) printf("M\t%s\t%s\t%s\n", m.label.c_str(), m.family.c_str(), m.path.c_str());
+    for (auto &m : L.maps) printf("MIS\t%s\t%s\t%s\n", m.name.c_str(), m.family.c_str(), m.path.c_str());  // missions: name, folder, file
     double t0 = plat_time();
     if (list_meta) ensure_meta();
     for (auto &t : L.textures) {
@@ -5654,7 +5692,7 @@ static int run(int argc, char **argv) {
   std::vector<uint8_t> tags_before, families_before;
   std::string tag_texture;
   std::string walk_from;
-  int walk_left = -1, fov_start = 0;
+  int walk_left = -1, fov_start = 0, map_step = 0, map_phase = 0;
   size_t steps_before = 0;
   std::vector<std::string> walk_failed;
   double last_frame = plat_time(), pace = 0;
@@ -6403,6 +6441,34 @@ static int run(int argc, char **argv) {
           struct stat st;
           check(busy_png.empty() && stat((selftest + "/busy.png").c_str(), &st) == 0 && L.models.size() == models_before,
                 "a rescan draws the progress screen (busy.png) and finds the same " + std::to_string(models_before) + " models");
+          click(V.r_maps);  // then the Maps list, clicked as a user would
+          map_step = frame + 2;
+          map_phase = 1;
+        }
+      } else if (map_step > 0 && frame == map_step) {
+        if (map_phase++ == 1) {  // the list is up: every loose .mis is in it, and a row click opens that map
+          check(V.maps, "a click on Maps shows the maps list");
+          std::vector<std::string> files;
+          scan_dir(L.dir, 0, files);
+          size_t loose = 0;
+          for (auto &f : files) loose += ends_with_ci(f, ".mis");
+          refilter();
+          check(L.maps.size() == loose && V.shown_models.size() == loose, "Maps lists every loose mission: " + std::to_string(L.maps.size()) + " of " +
+                                                                               std::to_string(loose) + ", in " + std::to_string(L.map_folders.size()) + " folders");
+          if (loose < 2) plat_post_close();
+          else { click(V.r_mrow0); map_step = frame + 3; }  // the click opens the map while the panel draws; the next frame shows it
+        } else if (map_phase == 3) {
+          std::string first = L.maps[V.shown_models[0]].path;
+          check(M.on && M.path == first, "a click on the first row opens it: " + V.status);
+          step_model(1);
+          check(M.on && M.path == L.maps[V.shown_models[1]].path, "Next opens the next map: " + V.status);
+          close_map();
+          check(!M.on && V.loaded, "Close map brings the model back");
+          click(V.r_models);
+          map_step = frame + 2;
+        } else {
+          refilter();
+          check(V.shown_models.size() == L.models.size() && V.model_query.empty(), "Models lists the models again (" + std::to_string(V.shown_models.size()) + ")");
           plat_post_close();
         }
       }
@@ -6411,6 +6477,7 @@ static int run(int argc, char **argv) {
     if (!selftest.empty() && frame == (model.empty() ? 12 : 2)) save_view_png(selftest + "/window.png", w, h, true);
     if (!selftest.empty() && !model.empty() && frame == 10) save_view_png(selftest + "/view-window.png", w, h, true);
     if (!selftest.empty() && model.empty() && frame == 25) save_view_png(selftest + "/tags-window.png", w, h, true);  // typed non-ASCII tags
+    if (!selftest.empty() && map_phase == 2 && frame == map_step - 1) save_view_png(selftest + "/maps-window.png", w, h, true);  // a row opened
     if (!selftest.empty() && model.empty() && frame == 13) {  // the family drop-down, open (drawn again over this frame)
       V.family_open = true;
       draw_ui(w, h);
