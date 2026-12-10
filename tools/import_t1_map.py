@@ -856,6 +856,13 @@ def stitch_terrain(index, read_block):
             'light': light.tobytes(), **({'wideMaterials': True} if wide else {})}
 
 
+def clip_preview(path):
+    """A placed model's preview for baking its power clip. A texture the install lacks is stored as '' (the page
+    draws it magenta), which load_model_data refuses; the clip keeps no texture names, so a slot label stands in."""
+    names = json.loads(Path(path).read_text(encoding='utf-8')).get('material_textures') or []
+    return load_model_data(path, material_overrides={str(slot): '[Slot %d: missing]' % slot for slot, name in enumerate(names) if name == ''})
+
+
 def import_mission(install, mission_path, root, model_dir=ROOT / 'static/model_json', mission=None):
     """Write one mission's pack to root/maps/<id>; returns its scene. Shared textures go to root/textures.
     `mission` is an already read node tree (tools/starsiege_mission.py); else the file is a Tribes text mission."""
@@ -983,7 +990,7 @@ def import_mission(install, mission_path, root, model_dir=ROOT / 'static/model_j
             with tempfile.TemporaryDirectory() as work:
                 (Path(work) / (stem + '.dts')).write_bytes(data)
                 try:
-                    preview = load_model_data(root / 'models' / model if source == 'pack' else model_dir / (model + '.json'))
+                    preview = clip_preview(root / 'models' / model if source == 'pack' else model_dir / (model + '.json'))
                     with contextlib.redirect_stdout(io.StringIO()):
                         baked = load_animated_model(stem, Path(work) / (stem + '.dts'), preview, only='power')
                 except Exception:  # As the shape exporter: a file it cannot read just stays still.
