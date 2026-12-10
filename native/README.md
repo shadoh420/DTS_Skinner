@@ -101,10 +101,12 @@ OpenGL driver threads overflow.
                                                          spin and power clips)
     skinner.exe --selftest OUTDIR mission.mis
 
-The library's Maps button lists its loose `.mis` files as "name · folder", the folder being the mod that holds
-`missions/` (`base`, `DeltaAirForce`); search by name or folder, filter by folder, and pick or step with
+The library's Maps button lists its loose `.mis` files as "name · type", the type being the `$MDESC::Type` of the
+`.dsc` beside it, as the web Maps page labels them (`tools/import_t1_map.py`). In a library with more than one mod
+folder (the folder that holds `missions/`: `base`, `DeltaAirForce`) the folder follows. Search by name, type or
+folder, filter by folder, and pick or step with
 Previous/Next to open one (in a map the arrow keys move the camera, so Up/Down do not step). Models switches back; each list keeps its own search and filter. `--list`
-prints them as `MIS` lines (name, folder, file).
+prints them as `MIS` lines (name, folder, file, type).
 
 A mission (the Maps list, Open, a drop, or the command line) shows its objects in place, read from the mission's install: the
 nearest folder above it holding `base/` (the status says when there is none, and only the mission's own folders are

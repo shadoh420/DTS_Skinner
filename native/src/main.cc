@@ -642,7 +642,7 @@ static bool natural_less(const std::string &a, const std::string &b) {
 }
 
 // ---- library ----
-struct Entry { std::string name, path, family, import_family, label; };
+struct Entry { std::string name, path, family, import_family, label, type; };  // type: a map's $MDESC::Type
 struct TexItem {
   std::string name, path, search;
   std::vector<std::string> tags;  // texture-tags.json["t1"][name]
@@ -723,6 +723,27 @@ static void scan_dir(const std::string &dir, int depth, std::vector<std::string>
     if (is_dir) scan_dir(p, depth + 1, files);
     else if (is_file) files.push_back(p);
   }
+}
+
+// import_t1_map: the mission type, $MDESC::Type\s*=\s*"([^"]*)" in its .dsc (cp1252; 0x80-0x9F shown as '?').
+static std::string dsc_type(const std::string &path) {
+  std::vector<uint8_t> b;
+  if (path.empty() || !read_plain(path, b)) return "";
+  std::string s(b.begin(), b.end()), out;
+  for (size_t at = s.find("$MDESC::Type"); at != std::string::npos; at = s.find("$MDESC::Type", at + 1)) {
+    size_t i = at + 12;
+    while (i < s.size() && isspace((unsigned char)s[i])) i++;
+    if (i >= s.size() || s[i++] != '=') continue;
+    while (i < s.size() && isspace((unsigned char)s[i])) i++;
+    size_t end = i < s.size() && s[i] == '"' ? s.find('"', i + 1) : std::string::npos;
+    if (end == std::string::npos) continue;
+    for (unsigned char c : s.substr(i + 1, end - i - 1))
+      if (c < 0x80) out += (char)c;
+      else if (c < 0xa0) out += '?';
+      else { out += (char)(0xc0 | c >> 6); out += (char)(0x80 | (c & 0x3f)); }
+    return out;
+  }
+  return "";
 }
 
 static void scan_library(const std::string &dir) {
@@ -813,7 +834,7 @@ static void scan_library(const std::string &dir) {
       // The folder that holds missions/ names the mod (base, HaVoC); the same mission ships in several.
       std::string dir = prefix_of(p).substr(0, prefix_of(p).size() - 1), folder = base_of(dir);
       if (lower(folder) == "missions") folder = base_of(prefix_of(dir).substr(0, std::max<size_t>(prefix_of(dir).size(), 1) - 1));
-      n.maps.push_back({stem_of(p), p, folder, folder, stem_of(p) + " \xc2\xb7 " + folder});
+      n.maps.push_back({stem_of(p), p, folder, folder});  // labelled below, once the types and folders are known
     } else if (is_texture(b) || (ends_with_ci(b, ".bmp") && from_volume.count(p))) {  // the web lists png/dds/jpg only
       TexItem t;
       t.name = b; t.path = p;
@@ -825,10 +846,18 @@ static void scan_library(const std::string &dir) {
     if (seen[lower(m.name)] > 1) m.label = m.name + " (" + base_of(prefix_of(m.path).substr(0, prefix_of(m.path).size() - 1)) + ")";
   std::stable_sort(n.models.begin(), n.models.end(), [](const Entry &a, const Entry &b) { return natural_less(a.label, b.label); });
   std::stable_sort(n.textures.begin(), n.textures.end(), [](const TexItem &a, const TexItem &b) { return natural_less(a.name, b.name); });
-  std::stable_sort(n.maps.begin(), n.maps.end(), [](const Entry &a, const Entry &b) { return natural_less(a.label, b.label); });
+  std::map<std::string, std::string> dscs;  // each loose .dsc by its lowercased path less the extension
+  for (auto &p : items)
+    if (ends_with_ci(p, ".dsc") && p.find('|') == std::string::npos) dscs.emplace(lower(p.substr(0, p.size() - 4)), p);
   for (auto &m : n.maps) n.map_folders.push_back(m.family);
   std::sort(n.map_folders.begin(), n.map_folders.end(), natural_less);
   n.map_folders.erase(std::unique(n.map_folders.begin(), n.map_folders.end()), n.map_folders.end());
+  for (auto &m : n.maps) {  // the web Maps page lists "name · type"; with several folders the folder follows, as the same name ships in several
+    auto d = dscs.find(lower(m.path.substr(0, m.path.size() - 4)));
+    m.type = dsc_type(d == dscs.end() ? "" : d->second);
+    m.label = m.name + (m.type.empty() ? "" : " \xc2\xb7 " + m.type) + (n.map_folders.size() > 1 ? " \xc2\xb7 " + m.family : "");
+  }
+  std::stable_sort(n.maps.begin(), n.maps.end(), [](const Entry &a, const Entry &b) { return natural_less(a.label, b.label); });
   std::string dd = data_dir();
   J fam = read_json_file(dd.empty() ? "" : dd + "/model-families.json", n.note), tags = read_json_file(dd.empty() ? "" : dd + "/texture-tags.json", n.note);
   int gen = L.gen;
@@ -3412,7 +3441,7 @@ static void refilter() {  // skinner.js filterCatalog and filterSkins
   V.shown_models.clear();
   for (size_t i = 0; i < listed().size(); i++) {
     const Entry &e = listed()[i];
-    if ((V.family.empty() || e.family == V.family) && ulower(e.name + " " + e.family).find(q) != std::string::npos) V.shown_models.push_back((int)i);
+    if ((V.family.empty() || e.family == V.family) && ulower(e.name + " " + e.family + " " + e.type).find(q) != std::string::npos) V.shown_models.push_back((int)i);
   }
   std::vector<std::string> terms;
   std::string t;
@@ -4894,7 +4923,7 @@ static void draw_left(int h) {  // library: folder, search, family, models, prev
   if (button(x, y, half, 28, "Models", true, "List the library's shapes and interiors.")) show_maps(false);
   if (button(x + half + 6, y, half, 28, "Maps", true, "List the library's missions (.mis); picking one opens it as a map.")) show_maps(true);
   y += 34;
-  textbox(1, x, y, w, V.model_query, V.maps ? "Search maps (name or folder)" : "Search models (name or family)", &V.r_msearch);
+  textbox(1, x, y, w, V.model_query, V.maps ? "Search maps (name, type, folder)" : "Search models (name or family)", &V.r_msearch);
   y += 34;
   const std::vector<std::string> &groups = V.maps ? L.map_folders : L.families;
   if (button(x, y, w, 28, (V.maps ? "Folder: " : "Family: ") + (V.family.empty() ? std::string("All") : V.family), true,
@@ -5552,7 +5581,8 @@ static int run(int argc, char **argv) {
   if (!list_dir.empty()) {  // headless library scan, for checking the sort, families and search inputs
     scan_library(list_dir);
     for (auto &m : L.models) printf("M\t%s\t%s\t%s\n", m.label.c_str(), m.family.c_str(), m.path.c_str());
-    for (auto &m : L.maps) printf("MIS\t%s\t%s\t%s\n", m.name.c_str(), m.family.c_str(), m.path.c_str());  // missions: name, folder, file
+    for (auto &m : L.maps)  // missions: name, folder, file, type
+      printf("MIS\t%s\t%s\t%s\t%s\n", m.name.c_str(), m.family.c_str(), m.path.c_str(), m.type.c_str());
     double t0 = plat_time();
     if (list_meta) ensure_meta();
     for (auto &t : L.textures) {
@@ -6455,6 +6485,18 @@ static int run(int argc, char **argv) {
           refilter();
           check(L.maps.size() == loose && V.shown_models.size() == loose, "Maps lists every loose mission: " + std::to_string(L.maps.size()) + " of " +
                                                                                std::to_string(loose) + ", in " + std::to_string(L.map_folders.size()) + " folders");
+          size_t typed = 0;
+          for (auto &m : L.maps) typed += !m.type.empty();
+          std::string kind;
+          for (auto &m : L.maps) if (kind.empty()) kind = m.type;
+          V.model_query = kind;  // the type is searched as the name and folder are
+          refilter();
+          bool only = !V.shown_models.empty();
+          for (int i : V.shown_models) only = only && ulower(L.maps[i].name + " " + L.maps[i].family + " " + L.maps[i].type).find(ulower(kind)) != std::string::npos;
+          check(typed > 0 && only && L.maps[V.shown_models[0]].label.find(kind) != std::string::npos,
+                std::to_string(typed) + " maps have a .dsc type; a search for \"" + kind + "\" lists " + std::to_string(V.shown_models.size()));
+          V.model_query.clear();
+          refilter();
           if (loose < 2) plat_post_close();
           else { click(V.r_mrow0); map_step = frame + 3; }  // the click opens the map while the panel draws; the next frame shows it
         } else if (map_phase == 3) {
