@@ -15,7 +15,7 @@ from unittest.mock import patch
 from PIL import Image
 
 from app import app
-from tools.import_t1_map import (Install, bake_lightmap, bitmap_attributes, bitmap_png, import_maps, interior_dml, light_colours, lzh_expand, map_id,
+from tools.import_t1_map import (Install, bake_lightmap, bitmap_attributes, bitmap_png, clip_preview, import_maps, interior_dml, light_colours, lzh_expand, map_id,
                                  open_volume, pack_shelter, parse_mission, placement, read_lighting, read_palettes,
                                  read_terrain_block, read_terrain_index, rpg_places, walk)
 
@@ -124,6 +124,16 @@ class T1MapTests(unittest.TestCase):
                                  ('RGBA', alphas, (0, 255, 0)))
             self.assertEqual(bitmap_attributes(sprite), flags)
         self.assertEqual(bitmap_attributes(b'BM' + bytes(60)), 0)
+
+    def test_a_converted_model_missing_a_texture_still_bakes_its_power_clip(self):
+        # A pack's own shape whose texture the install lacks keeps '' in that slot (drawn magenta), which the model
+        # loader refuses; Ultra_Warfare's turret_laser lost its power clip that way.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'turret.json'
+            path.write_text(json.dumps({'vertices': [0, 0, 0, 1, 0, 0, 0, 1, 0], 'uvs': [0, 0, 1, 0, 0, 1], 'indices': [0, 1, 2],
+                                        'material_textures': ['a.png', '', '[Slot 2: No Texture Specified]'],
+                                        'groups': [{'start': 0, 'count': 3, 'materialIndex': 1}]}), encoding='utf-8')
+            self.assertEqual(clip_preview(path)['material_textures'], ['a.png', '[Slot 1: missing]', '[Slot 2: No Texture Specified]'])
 
     def test_catalog_material_flags_line_up_with_the_slots(self):
         # tools/t1_material_flags.py added them to the shipped shapes with unshaded, transparent or translucent slots.
