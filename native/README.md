@@ -94,7 +94,8 @@ OpenGL driver threads overflow.
     skinner.exe --selftest OUTDIR model.dts [--slot N=image]... [--view WxH]
     skinner.exe --selftest OUTDIR [--library DIR] [--settings FILE]
     skinner.exe mission.mis                             (open a Tribes 1 mission as a map)
-    skinner.exe --map-dump mission.mis [--library BASE] (no window: volumes, placed objects, views, warnings,
+    skinner.exe --map-dump mission.mis [--library BASE] [--lists LIBRARY] [--tiles OUTDIR]
+                                                        (no window: volumes, placed objects, views, warnings,
                                                          terrain size and array CRCs, terrain slots, the sun,
                                                          each building's lightmap size and CRCs, its light
                                                          animation, the haze, sky, stars, planets, lens flare
@@ -134,8 +135,24 @@ the view's centre and a wash of the sun's colour, fading as the sun leaves the c
 the terrain stands in front. The mission's rain or snow (its first `Snowfall`, when it shows) falls in a box around
 the camera as on the page: rain 2048 grey streaks x intensity, snow 1024 white flakes, drifting with its wind and
 taking the haze. Buildings keep it out as in the game: inside one, nothing falls in a room that sees none of the
-building's box faces, and elsewhere only from the way out the camera looks toward. The page's Weather list (other
-maps' and games' weather, storms, live intensity and wind) is not here.
+building's box faces, and elsewhere only from the way out the camera looks toward.
+
+The panel's Sky, Weather and Terrain lists are the page's, from Tribes 1 alone and from the library's own files (no
+pack is read). Sky lists each distinct textured sky among the library's loose missions, named by its first map; picked,
+it shows on its own mission's dome shape, without this map's stars, planets and flare, its haze measured from it as
+the page measures it. Weather lists each distinct rain or snow ("Snow 100% · wind 20 20"), and None. Terrain lists
+the T1 worlds (lush, desert, ice, mars, mud, alien) other than this map's: each square's stock tile becomes that
+world's tile whose corners play the same roles, turned or mirrored when only that fits, else a blend of that world's
+ground, as `tools/t1_terrain_sets.py` makes them (matched tiles are the same pixels; blends are within a few levels of
+its PIL ones). A pick is kept for the next maps. With no library open there is only the map's own and None; zipped
+missions are not scanned. The scan reads every mission once per library: 0.2 s for the stock maps, 1.1 s for a
+523-mission install. Not here: other games' skies, weathers and terrains, Skinner Sky presets, weather layers and the
+Weather settings panel. A sky entry takes its dome shape from its first map in the list (the page's from the first
+its scan met, which may be another map with the sky). `--map-dump` prints the map's slots as stock tiles (`J`);
+`--lists LIBRARY` adds the lists (`D` skies, `I` weathers), and `--tiles OUTDIR` writes every set's every tile
+(`tiles.tsv`, and each blend as a PNG). On a classic install another world's bitmap tiles take that world's own
+palette (its day or night one, as the map's); `tools/t1_terrain_sets.py` builds no sets there, so only a PNG install
+is compared with it.
 
 An RPG mod's mission places its town bots as the importer does: each `TownBots` group with a marker and a `RACE` is a
 `RACE` + `TownBot` shape at the marker, from the mod's scripts: every `.cs` inside the mod folder's volumes and zips
@@ -175,7 +192,7 @@ only with `--settings`, and refuse to edit tags or families unless `SKINNER_DATA
 
 ## Not ported yet
 
-Other games' importers and catalogs, the rest of the T1 map viewer (the Sky, Weather and Terrain lists), notes, and
+Other games' importers and catalogs, the Sky, Weather and Terrain lists' other games (and weather layers), notes, and
 Linux/macOS windowing (the window and GL layer is Win32 only).
 Compressed `.vol` members. A classic bitmap's palette comes from its volume's world, not from the mission that uses it
 (only the map importer knows that). Against the 1.40 PNGs of the same names it gives the same colours for every

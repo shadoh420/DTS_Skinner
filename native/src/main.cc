@@ -1340,9 +1340,9 @@ static void show_maps(bool maps) {  // Models / Maps: each list keeps its own se
   V.shown_key.clear();
 }
 
-static unsigned upload(const unsigned char *rgba, int w, int h) {
-  unsigned id;
-  glGenTextures(1, &id);
+static unsigned upload(const unsigned char *rgba, int w, int h, unsigned into = 0) {  // into: replace that texture's pixels
+  unsigned id = into;
+  if (!id) glGenTextures(1, &id);
   glBindTexture(GL_TEXTURE_2D, id);
   glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
@@ -1354,8 +1354,8 @@ static unsigned upload(const unsigned char *rgba, int w, int h) {
 }
 // Map textures as the map page's loader makes them: linear, mipmapped (box-filtered levels; GL 1.1 has no
 // generator), anisotropy 8 where the driver offers it.
-static unsigned upload_mip(const unsigned char *rgba, int w, int h) {
-  unsigned id = upload(rgba, w, h);
+static unsigned upload_mip(const unsigned char *rgba, int w, int h, unsigned into = 0) {
+  unsigned id = upload(rgba, w, h, into);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, 0x2703);  // GL_LINEAR_MIPMAP_LINEAR
   static int aniso = -1;
@@ -1377,6 +1377,13 @@ static unsigned upload_mip(const unsigned char *rgba, int w, int h) {
     w = nw;
     h = nh;
   }
+  return id;
+}
+// viewer.js loads terrain tiles without repeat: clamped to the edge (GL 1.2's; GL_CLAMP would blend the border).
+static unsigned terrain_upload(const unsigned char *rgba, int w, int h, unsigned into = 0) {
+  unsigned id = upload_mip(rgba, w, h, into);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, 0x812F);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, 0x812F);
   return id;
 }
 static unsigned char *load_image(const std::string &path, int *w, int *h, bool keep_alpha) {
@@ -1586,21 +1593,34 @@ static std::string norm_path(std::string p) {  // for comparing folders: forward
 }
 static std::string parent_of(const std::string &p) { std::string d = prefix_of(p); return d.empty() ? "" : d.substr(0, d.size() - 1); }
 
+struct BaseIndex { std::map<std::string, std::pair<std::string, int>> all; std::vector<std::string> order; };  // order: as first seen
+// While the lists' scan opens every mission of a library (scan_lists): folder listings, volumes' members and base
+// indexes and files' CRCs, kept for that scan only (nothing changes in its second). A 523-mission library took 9.8 s
+// to scan without, 1.1 s with. ponytail: each mission still mounts its volumes afresh (0.7 s of it).
+struct ScanCache {
+  std::map<std::string, std::map<std::string, std::string>> listed;
+  std::map<std::string, std::vector<std::pair<std::string, int>>> members;
+  std::map<std::string, std::shared_ptr<const BaseIndex>> index;
+  std::map<std::string, std::string> ids;  // a file's place -> MapFiles::bytes_id
+};
+static ScanCache *SCAN = nullptr;
 // Install + mission_resources: loose files by case-insensitive name, the mission's mounted volumes (later win), then
 // every volume directly in the base folder (first wins), then loose files in the mission's folders.
 struct MapFiles {
   std::string base;
   std::vector<std::string> folders;
   std::map<std::string, std::map<std::string, std::string>> listed;  // folder -> lowercase name -> path
-  std::map<std::string, std::pair<std::string, int>> mounted, all;   // lowercase member name -> volume, entry
-  std::vector<std::string> all_order;                                // `all` keys in the order first seen
+  std::map<std::string, std::pair<std::string, int>> mounted;        // lowercase member name -> volume, entry
+  using Index = BaseIndex;
+  std::shared_ptr<const Index> index = std::make_shared<Index>();    // the base folder's volumes (index_base)
   // A mission inside a zip: its own folder in the zip, then that folder's parent (lowercase name -> "zip|member"),
   // searched where a loose mission's folder and its parent are, ahead of `folders`.
   std::vector<std::map<std::string, std::string>> inner;
   const std::map<std::string, std::string> &files(const std::string &folder) {
-    auto it = listed.find(folder);
-    if (it != listed.end()) return it->second;
-    auto &m = listed[folder];
+    auto &listing = SCAN ? SCAN->listed : listed;
+    auto it = listing.find(folder);
+    if (it != listing.end()) return it->second;
+    auto &m = listing[folder];
     std::vector<std::string> found;
     scan_dir(folder, 12, found);  // depth 12: this folder's files only
     for (auto &p : found) m[lower(base_of(p))] = p;
@@ -1622,6 +1642,10 @@ struct MapFiles {
     return "";
   }
   static std::vector<std::pair<std::string, int>> members(const std::string &volume) {  // open_volume: a later member wins
+    if (SCAN) {
+      auto it = SCAN->members.find(volume);
+      if (it != SCAN->members.end()) return it->second;
+    }
     std::map<std::string, int> last;
     std::vector<std::string> order;
     const Zip &z = zip_index(volume);
@@ -1632,23 +1656,40 @@ struct MapFiles {
     }
     std::vector<std::pair<std::string, int>> out;
     for (auto &k : order) out.push_back({k, last[k]});
+    if (SCAN) SCAN->members[volume] = out;
     return out;
   }
   void mount(const std::string &volume) { for (auto &[k, i] : members(volume)) mounted[k] = {volume, i}; }
   void index_base() {  // Install.everything
-    std::vector<std::pair<std::string, std::string>> vols;
-    for (auto &[k, p] : files(base)) if (ends_with_ci(k, ".vol") || ends_with_ci(k, ".zip")) vols.push_back({k, p});
-    for (auto &[k, p] : vols)  // already by lowercase name, as sorted(folder.iterdir()) on Windows
-      if (zip_index(p).ok)
+    if (SCAN)
+      if (auto it = SCAN->index.find(base); it != SCAN->index.end()) { index = it->second; return; }
+    auto n = std::make_shared<Index>();
+    for (auto &[k, p] : files(base))  // by lowercase name, as sorted(folder.iterdir()) on Windows
+      if ((ends_with_ci(k, ".vol") || ends_with_ci(k, ".zip")) && zip_index(p).ok)
         for (auto &[name, i] : members(p))
-          if (all.emplace(name, std::make_pair(p, i)).second) all_order.push_back(name);
+          if (n->all.emplace(name, std::make_pair(p, i)).second) n->order.push_back(name);
+    if (SCAN) SCAN->index[base] = n;
+    index = n;
+  }
+  std::string bytes_id(const std::string &name) {  // "|size:crc" of the bytes read() reads ("" none); kept per place while scanning
+    std::string n = lower(base_of(name)), at;
+    if (auto it = mounted.find(n); it != mounted.end()) at = it->second.first + "#" + std::to_string(it->second.second);
+    else if (auto a = index->all.find(n); a != index->all.end()) at = a->second.first + "#" + std::to_string(a->second.second);
+    else at = find(n);
+    if (at.empty()) return "";
+    if (SCAN)
+      if (auto c = SCAN->ids.find(at); c != SCAN->ids.end()) return c->second;
+    std::vector<uint8_t> b;
+    char id[32] = "";
+    if (read(name, b)) snprintf(id, sizeof id, "|%zu:%08x", b.size(), crc32_of(b));
+    if (SCAN) SCAN->ids[at] = id;
+    return id;
   }
   bool read(const std::string &name, std::vector<uint8_t> &out) {
     std::string n = lower(base_of(name));
     auto it = mounted.find(n);
     if (it != mounted.end()) return read_zip_at(it->second.first, it->second.second, out);
-    it = all.find(n);
-    if (it != all.end()) return read_zip_at(it->second.first, it->second.second, out);
+    if (auto at = index->all.find(n); at != index->all.end()) return read_zip_at(at->second.first, at->second.second, out);
     std::string p = find(n);
     return !p.empty() && read_any(p, out);
   }
@@ -2515,6 +2556,8 @@ struct MapSky {
   bool textured = false;
   int color[3] = {128, 140, 150}, top[3] = {0, 0, 0}, bottom[3] = {0, 0, 0};
   double size = 600, feature = 0;
+  double visible = 0;            // another mission's sky: that mission's visible distance (0: the open map's)
+  std::string key;               // tells the Sky list's skies apart (load_mission)
   int slot[16];                  // index into images, -1 none
   std::vector<MapImage> images;  // the material list's textures in order (w 0: the install lacks it)
 };
@@ -2527,6 +2570,7 @@ struct MapScene {
   std::string path, name;
   MapFiles files;
   MisPal pal;
+  bool night = false;  // its palette is a world's night one (lush.night.ppl): the Terrain list's other worlds take theirs
   std::vector<std::string> volumes, warnings;
   std::vector<MapObject> objects;
   std::vector<std::array<double, 16>> views;
@@ -2549,6 +2593,24 @@ struct MapScene {
   std::vector<Zone> zones;
   int zone = -1;
   bool npcs = true;  // the page's NPCs switch, on
+  // The Sky, Weather and Terrain lists' choices (scan_lists, show_sky...): -1 the map's own, weather -2 none, terrain
+  // a T1 world (0-5). list_open: the list dropped down in the panel (1 sky, 2 weather, 3 terrain).
+  int sky_pick = -1, weather_pick = -1, terrain_pick = -1, list_open = 0;
+  MapSky own_sky;  // the map's own while another shows
+  int own_haze[3] = {0, 0, 0};
+  bool probe = false;  // a swapped sky's haze to measure before the next frame (probe_haze)
+  Weather own_weather;  // without drops
+  struct TileSets {
+    bool built = false;
+    std::vector<std::string> file[6];          // each world's tile files in .dml order (none: the install lacks the world)
+    std::vector<std::array<int, 4>> corners[6];
+    std::map<int, std::pair<int, int>> stock;  // terrain slot -> (world, tile)
+    std::map<int, std::vector<std::array<float, 3>>> palette[6];  // type_palettes, per world once needed
+    bool paletted[6] = {};
+    MisPal pal[6];                             // each world's own palette, for its classic bitmaps (world_texture)
+    bool pal_read[6] = {};
+    std::set<int> swapped;                     // slots showing another world (same texture id: the terrain's draw is compiled)
+  } tiles;
   double flare_eye[3] = {NAN, NAN, NAN};  // where the flare's line of sight was last tested, and whether it was blocked
   bool flare_blocked = false;
   std::vector<MapLight> lights;
@@ -2594,8 +2656,18 @@ static unsigned char *map_texture(MapScene &s, const std::string &name, bool alp
   mission_pal = was;
   return px;
 }
-// The mission's objects, views and parts' geometry (no GL). Throws when the mission itself cannot be read.
-static void load_mission(MapScene &s, const std::string &path, const std::string &base_dir) {
+// Each drop anywhere in the box (the page's Math.random; a fixed sequence here, so captures repeat); none when off.
+static void seed_drops(MapScene::Weather &w) {
+  uint32_t state = 1;
+  w.drops.resize(w.on ? (size_t)std::floor(w.intensity * (w.rain ? 2048 : 1024)) * 3 : 0);
+  for (float &d : w.drops) {
+    state ^= state << 13; state ^= state >> 17; state ^= state << 5;
+    d = (float)((state >> 8) / 16777216.0 * (w.rain ? 220 : 400));
+  }
+}
+// The mission's objects, views and parts' geometry (no GL). Throws when the mission itself cannot be read. mode 1:
+// only its sky (first texture decoded) and weather, for the lists' scan; 2: its sky decoded whole, for showing it.
+static void load_mission(MapScene &s, const std::string &path, const std::string &base_dir, int mode = 0) {
   std::vector<uint8_t> bytes;
   if (!read_any(path, bytes)) throw std::runtime_error("cannot read " + path);
   MisNode root = parse_mission(loose_text(std::string(bytes.begin(), bytes.end())));  // read_text's newlines
@@ -2648,6 +2720,7 @@ static void load_mission(MapScene &s, const std::string &path, const std::string
     }
   bool palette_haze = false;
   if (const MisNode *p = first("simpalette")) {  // read_palettes; an install with PNG textures ships none
+    s.night = lower(p->get("filename")).find(".night.") != std::string::npos;
     std::vector<uint8_t> b;
     if (!p->get("filename").empty() && s.files.read(p->get("filename"), b) && read_pl98(b, s.pal.by_id) && b.size() >= 52 + 1028) {
       s.pal.first = le32(&b[52 + 1024]);
@@ -2661,6 +2734,74 @@ static void load_mission(MapScene &s, const std::string &path, const std::string
   else if (!s.files.mounted.count(lower(base_of(ted)))) {  // missions mount their terrain volume by convention
     std::string v = s.files.find(path_stem(ted) + ".ted");
     if (!v.empty()) { s.files.mount(v); s.volumes.push_back(base_of(v)); }
+  }
+  // The sky, as import_mission: the sky material list's textures on sixteen panels (textures[n], default n % 2, -1
+  // none) with caps from the first texture's corners; any failure leaves the plain sky colour. The haze: the
+  // palette's, else the first texture's bottom-left texel, else the sky colour. key: where its files come from and
+  // its fields, telling the Sky list's skies apart (the list's scan decodes the first texture only).
+  {
+    const MisNode *sky = first("sky");
+    double c[3];
+    if (sky && mis_floats(sky->get("skycolor"), c, 3))
+      for (int k = 0; k < 3; k++) s.sky.color[k] = (int)std::nearbyint(std::max(0.0, std::min(1.0, c[k])) * 255);  // round(): half to even
+    MapSky dome = s.sky;
+    std::vector<uint8_t> b;
+    bool ok = sky && sky->fields.count("dmlname") && s.files.read(sky->get("dmlname"), b);
+    std::vector<std::string> names;
+    if (ok) try { names = dml_names(b); } catch (const std::exception &) { ok = false; }
+    ok = ok && !names.empty();
+    // key: the bytes of its files (the page's key is its stored images), as CRCs and sizes; the palette's only when a
+    // texture is a bitmap, which it may colour
+    bool bitmap = false;
+    if (ok) dome.key = s.files.bytes_id(sky->get("dmlname"));
+    for (size_t i = 0; ok && i < names.size(); i++) {
+      MapImage im;
+      std::string id = s.files.bytes_id(path_stem(names[i]) + ".png");
+      if (id.empty() && !(id = s.files.bytes_id(path_stem(names[i]) + ".bmp")).empty()) bitmap = true;
+      dome.key += id.empty() ? "|" : id;
+      unsigned char *px = mode == 1 && i ? nullptr : map_texture(s, names[i], false, &im.w, &im.h);
+      if (px) { im.px.assign(px, px + (size_t)im.w * im.h * 4); free(px); }
+      else im.w = im.h = 0;
+      dome.images.push_back(std::move(im));
+    }
+    ok = ok && dome.images[0].w > 0;
+    for (int slot = 0; ok && slot < 16; slot++) {
+      double v = slot % 2;
+      std::string key = "textures[" + std::to_string(slot) + "]";
+      if (sky->fields.count(key) && !py_number(sky->get(key.c_str()), &v, true)) ok = false;
+      int n = (int)names.size();
+      dome.slot[slot] = v < 0 ? -1 : (int)(((long)v % n + n) % n);
+      dome.key += "|" + std::to_string(dome.slot[slot]);
+    }
+    ok = ok && (!sky->fields.count("size") || py_number(sky->get("size"), &dome.size)) &&
+         (!sky->fields.count("featureposition") || py_number(sky->get("featureposition"), &dome.feature));
+    if (ok) {
+      const MapImage &im = dome.images[0];
+      auto px = [&](int x, int y, int *out) { for (int k = 0; k < 3; k++) out[k] = im.px[((size_t)y * im.w + x) * 4 + k]; };
+      px(0, 0, dome.top);
+      px(im.w - 1, im.h - 1, dome.bottom);
+      if (!palette_haze) px(0, im.h - 1, s.haze);
+      dome.textured = true;
+      char f[96];
+      snprintf(f, sizeof f, "|%.17g|%.17g", dome.size, dome.feature);
+      dome.key += f;
+      const MisNode *pal = first("simpalette");
+      if (bitmap && pal) dome.key += s.files.bytes_id(pal->get("filename"));
+      s.sky = std::move(dome);
+    } else if (!palette_haze) std::copy(s.sky.color, s.sky.color + 3, s.haze);
+  }
+  // Rain or snow: the first Snowfall, shown only when the mission says suspendRendering "false".
+  if (const MisNode *fall = first("snowfall"); fall && lower(fall->get("suspendrendering")) == "false" && fall->fields.count("intensity")) {
+    auto &w = s.weather;
+    w.on = py_number(fall->get("intensity"), &w.intensity) && mis_floats(fall->get("wind", "0 0 0"), w.wind, 3);
+    w.intensity = std::max(0.0, std::min(1.0, w.intensity));
+    w.rain = lower(fall->get("rain")) == "true";
+    seed_drops(w);
+  }
+  if (mode) {  // the Sky list's scan or a chosen sky: the dome and weather are all it needs, and the dome's shape
+    if (terrain) s.terrain.visible = atof(terrain->get("visibledistance", "500").c_str());
+    else s.terrain.visible = 0;  // no terrain: the open map's visible distance
+    return;
   }
   if (!ted.empty()) {  // the index, its block (or a stitched grid of blocks), the material list, each used slot's texture
     MapTerrain &t = s.terrain;
@@ -2697,10 +2838,10 @@ static void load_mission(MapScene &s, const std::string &path, const std::string
   }
   // Datablock -> shape: every script in the base volumes, then loose under base, then a mod's beside its missions.
   std::map<std::string, Datablock> blocks, mod_blocks;
-  for (auto &n : s.files.all_order)
+  for (auto &n : s.files.index->order)
     if (ends_with_ci(n, ".cs")) {
       std::vector<uint8_t> b;
-      auto &e = s.files.all[n];
+      auto &e = s.files.index->all.at(n);
       if (read_zip_at(e.first, e.second, b)) scan_datablocks(std::string(b.begin(), b.end()), blocks);
     }
   std::vector<std::string> loose, scripts;
@@ -3127,46 +3268,7 @@ static void load_mission(MapScene &s, const std::string &path, const std::string
       if (held && (o.inside < 0 || volume(c) < volume(s.objects[o.inside]))) o.inside = (int)b;
     }
   }
-  // The sky, as import_mission: the sky material list's textures on sixteen panels (textures[n], default n % 2, -1
-  // none) with caps from the first texture's corners; any failure leaves the plain sky colour. The haze: the
-  // palette's, else the first texture's bottom-left texel, else the sky colour.
   {
-    const MisNode *sky = first("sky");
-    double c[3];
-    if (sky && mis_floats(sky->get("skycolor"), c, 3))
-      for (int k = 0; k < 3; k++) s.sky.color[k] = (int)std::nearbyint(std::max(0.0, std::min(1.0, c[k])) * 255);  // round(): half to even
-    MapSky dome = s.sky;
-    std::vector<uint8_t> b;
-    bool ok = sky && sky->fields.count("dmlname") && s.files.read(sky->get("dmlname"), b);
-    std::vector<std::string> names;
-    if (ok) try { names = dml_names(b); } catch (const std::exception &) { ok = false; }
-    ok = ok && !names.empty();
-    for (size_t i = 0; ok && i < names.size(); i++) {
-      MapImage im;
-      unsigned char *px = map_texture(s, names[i], false, &im.w, &im.h);
-      if (px) { im.px.assign(px, px + (size_t)im.w * im.h * 4); free(px); }
-      else im.w = im.h = 0;
-      dome.images.push_back(std::move(im));
-    }
-    ok = ok && dome.images[0].w > 0;
-    for (int slot = 0; ok && slot < 16; slot++) {
-      double v = slot % 2;
-      std::string key = "textures[" + std::to_string(slot) + "]";
-      if (sky->fields.count(key) && !py_number(sky->get(key.c_str()), &v, true)) ok = false;
-      int n = (int)names.size();
-      dome.slot[slot] = v < 0 ? -1 : (int)(((long)v % n + n) % n);
-    }
-    ok = ok && (!sky->fields.count("size") || py_number(sky->get("size"), &dome.size)) &&
-         (!sky->fields.count("featureposition") || py_number(sky->get("featureposition"), &dome.feature));
-    if (ok) {
-      const MapImage &im = dome.images[0];
-      auto px = [&](int x, int y, int *out) { for (int k = 0; k < 3; k++) out[k] = im.px[((size_t)y * im.w + x) * 4 + k]; };
-      px(0, 0, dome.top);
-      px(im.w - 1, im.h - 1, dome.bottom);
-      if (!palette_haze) px(0, im.h - 1, s.haze);
-      dome.textured = true;
-      s.sky = std::move(dome);
-    } else if (!palette_haze) std::copy(s.sky.color, s.sky.color + 3, s.haze);
     // Sky objects: the last star field's three colours; each planet that has a bitmap (suns and moons).
     for (auto &it : items) {
       const MisNode &n = *it.node;
@@ -3204,20 +3306,6 @@ static void load_mission(MapScene &s, const std::string &path, const std::string
         s.flare.push_back(std::move(im));
       }
       if (s.flare.size() < 6) { s.flare.clear(); s.warnings.push_back("Lens flare bitmaps not found"); }
-    }
-  }
-  // Rain or snow: the first Snowfall, shown only when the mission says suspendRendering "false".
-  if (const MisNode *fall = first("snowfall"); fall && lower(fall->get("suspendrendering")) == "false" && fall->fields.count("intensity")) {
-    auto &w = s.weather;
-    w.on = py_number(fall->get("intensity"), &w.intensity) && mis_floats(fall->get("wind", "0 0 0"), w.wind, 3);
-    w.intensity = std::max(0.0, std::min(1.0, w.intensity));
-    w.rain = lower(fall->get("rain")) == "true";
-    // Each drop anywhere in the box (the page's Math.random; a fixed sequence here, so captures repeat).
-    uint32_t state = 1;
-    w.drops.resize(w.on ? (size_t)std::floor(w.intensity * (w.rain ? 2048 : 1024)) * 3 : 0);  // none when a field is bad
-    for (float &d : w.drops) {
-      state ^= state << 13; state ^= state >> 17; state ^= state << 5;
-      d = (float)((state >> 8) / 16777216.0 * (w.rain ? 220 : 400));
     }
   }
   if (!s.objects.empty()) {
@@ -4146,6 +4234,7 @@ static void free_map() {
   for (auto &o : M.objects) if (o.light_tex) glDeleteTextures(1, &o.light_tex);
   if (M.terrain.list) glDeleteLists(M.terrain.list, 1);
   for (auto &im : M.sky.images) if (im.id) glDeleteTextures(1, &im.id);
+  for (auto &im : M.own_sky.images) if (im.id) glDeleteTextures(1, &im.id);  // the map's own, while another sky shows
   for (auto &p : M.planets) if (p.image.id) glDeleteTextures(1, &p.image.id);
   for (auto &im : M.flare) if (im.id) glDeleteTextures(1, &im.id);
   if (MG.white) glDeleteTextures(1, &MG.white);
@@ -4200,11 +4289,7 @@ static void upload_terrain(MapScene &s) {
     for (int k = 0; k < 6; k++) idx[n * 6 + k] = (uint32_t)(n * 4 + split[(x ^ y) & 1][k]);
     if (runs.empty() || runs.back().first != slot) runs.push_back({slot, (int)n});
   }
-  for (auto &[slot, px] : s.terrain_px) {  // viewer.js loads terrain tiles without repeat: clamped to the edge
-    t.tex[slot] = upload_mip(px.px.data(), px.w, px.h);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, 0x812F);  // GL_CLAMP_TO_EDGE (GL 1.2; GL_CLAMP would blend the border)
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, 0x812F);
-  }
+  for (auto &[slot, px] : s.terrain_px) t.tex[slot] = terrain_upload(px.px.data(), px.w, px.h);
   s.terrain_px.clear();
   glEnableClientState(GL_VERTEX_ARRAY);
   glEnableClientState(GL_TEXTURE_COORD_ARRAY);
@@ -4233,6 +4318,15 @@ static void upload_terrain(MapScene &s) {
   glDisableClientState(GL_VERTEX_ARRAY);
   glDisableClientState(GL_TEXTURE_COORD_ARRAY);
   glDisable(GL_TEXTURE_2D);
+}
+static void upload_sky(MapSky &sky) {  // its textures as the page loads them: mipmapped, clamped to the edge
+  for (auto &im : sky.images) {
+    if (!im.w) continue;
+    im.id = upload_mip(im.px.data(), im.w, im.h);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    im.px = {};
+  }
 }
 static void upload_map(MapScene &s) {
   static const unsigned char white[4] = {255, 255, 255, 255};  // under untextured draws, so texel x colour holds
@@ -4319,14 +4413,7 @@ static void upload_map(MapScene &s) {
     for (size_t i = 1; i < o.lm.uv.size(); i += 2) o.lm.uv[i] = (float)(o.lm.uv[i] * o.lm.h / h2);
     o.lm.rgb = {};
   }
-  // The sky's textures as the page loads them (mipmapped, clamped to the edge); planets magnified unfiltered.
-  for (auto &im : s.sky.images) {
-    if (!im.w) continue;
-    im.id = upload_mip(im.px.data(), im.w, im.h);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    im.px = {};
-  }
+  upload_sky(s.sky);  // planets magnified unfiltered
   for (auto &p : s.planets) {
     p.image.id = upload_mip(p.image.px.data(), p.image.w, p.image.h);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
@@ -4346,6 +4433,415 @@ static void upload_map(MapScene &s) {
     c.slot.clear();
     for (auto &g : c.groups) c.slot.push_back(g.material);
   }
+}
+// ---- the Sky, Weather and Terrain lists (viewer.js; Tribes 1 only, from the library's own files) ----
+// Sky and Weather: one entry per distinct textured sky or weather among the library's loose missions (the page lists
+// its imported packs, which come from loose missions too), labelled as viewer.js listText. Scanned when a map opens
+// and the library has changed since.
+struct SkyEntry { std::string id, section, path; std::vector<std::string> maps; double visible = 0; };
+struct WeatherEntry { std::string id, section, name; std::vector<std::string> maps; MapScene::Weather w; };
+struct MapLists { std::string stamp; std::vector<SkyEntry> skies; std::vector<WeatherEntry> weathers; double took = 0; } ML;
+static std::string list_text(const std::string &section, const std::string &name, const std::vector<std::string> &maps) {
+  std::string s;
+  for (const std::string &p : {section, name, maps[0] + (maps.size() > 1 ? " +" + std::to_string(maps.size() - 1) : "")})
+    if (!p.empty()) s += (s.empty() ? "" : " \xc2\xb7 ") + p;
+  return s;
+}
+static std::string short_id(const std::vector<uint8_t> &b) { char s[16]; snprintf(s, sizeof s, "%08x", crc32_of(b)); return s; }
+static std::string short_id(const std::string &k) { return short_id(std::vector<uint8_t>(k.begin(), k.end())); }
+static void scan_lists() {
+  std::string stamp = L.dir + "|" + std::to_string(L.maps.size());
+  if (ML.stamp == stamp) return;
+  double t0 = plat_time();
+  ML = MapLists();
+  ML.stamp = stamp;
+  std::map<std::string, size_t> skies, weathers;
+  ScanCache cache;
+  SCAN = &cache;
+  for (auto &e : L.maps) {
+    if (e.path.find('|') != std::string::npos) continue;  // ponytail: zipped missions are left out, as the page's packs
+    MapScene t;
+    try { load_mission(t, e.path, "", 1); } catch (const std::exception &) { continue; }
+    std::string section = lower(e.family) == "base" ? "" : e.family;
+    auto note = [&](auto &list, std::map<std::string, size_t> &seen, const std::string &key, auto fill) {
+      auto [it, fresh] = seen.emplace(key, list.size());
+      if (fresh) { list.emplace_back(); list.back().id = short_id(key); list.back().section = section; fill(list.back()); }
+      else if (list[it->second].section != section) list[it->second].section.clear();  // noted while every map with it shares it
+      list[it->second].maps.push_back(e.name);
+    };
+    if (t.sky.textured) note(ML.skies, skies, t.sky.key, [&](SkyEntry &s) { s.path = e.path; s.visible = t.terrain.visible; });
+    if (const auto &w = t.weather; w.on) {
+      char key[160];
+      snprintf(key, sizeof key, "%d %.17g %.17g %.17g %.17g", w.rain, w.intensity, w.wind[0], w.wind[1], w.wind[2]);
+      note(ML.weathers, weathers, key, [&](WeatherEntry &x) {  // app.py scene_weather's name
+        char n[96];
+        int at = snprintf(n, sizeof n, "%s %d%%", w.rain ? "Rain" : "Snow", (int)std::nearbyint(100 * w.intensity));
+        if (w.wind[0] || w.wind[1]) snprintf(n + at, sizeof n - at, " \xc2\xb7 wind %g %g", std::nearbyint(w.wind[0] * 100) / 100, std::nearbyint(w.wind[1] * 100) / 100);
+        x.name = n;
+        x.w = w;
+        x.w.drops.clear();
+      });
+    }
+  }
+  SCAN = nullptr;
+  std::stable_sort(ML.skies.begin(), ML.skies.end(), [](const SkyEntry &a, const SkyEntry &b) { return natural_less(list_text(a.section, "", a.maps), list_text(b.section, "", b.maps)); });
+  std::stable_sort(ML.weathers.begin(), ML.weathers.end(), [](const WeatherEntry &a, const WeatherEntry &b) { return natural_less(list_text(a.section, a.name, a.maps), list_text(b.section, b.name, b.maps)); });
+  ML.took = plat_time() - t0;
+}
+// viewer.js showSky: another mission's sky on its own dome (shaped by that mission's visible distance), without the
+// map's stars, planets and flare; its haze measured from it (probe_haze). -1: the map's own back.
+static void show_sky(int i) {
+  if (M.sky_pick >= 0) {
+    for (auto &im : M.sky.images) if (im.id) glDeleteTextures(1, &im.id);
+    M.sky = std::move(M.own_sky);
+    M.own_sky = MapSky();
+    std::copy(M.own_haze, M.own_haze + 3, M.haze);
+    M.sky_pick = -1;
+  }
+  if (i < 0 || i >= (int)ML.skies.size()) return;
+  MapScene t;
+  try { load_mission(t, ML.skies[i].path, "", 2); } catch (const std::exception &) {}
+  if (!t.sky.textured) { V.status = "Could not read the sky of " + ML.skies[i].maps[0] + "."; return; }
+  upload_sky(t.sky);
+  M.own_sky = std::move(M.sky);
+  std::copy(M.haze, M.haze + 3, M.own_haze);
+  M.sky = std::move(t.sky);
+  M.sky.visible = ML.skies[i].visible;
+  M.sky_pick = i;
+  M.probe = true;
+}
+// viewer.js showWeather: another map's rain or snow (-1 the map's own, -2 none), its drops seeded afresh.
+static void show_weather(int i) {
+  M.weather_pick = i >= 0 && i < (int)ML.weathers.size() ? i : i == -2 ? -2 : -1;
+  M.weather = M.weather_pick >= 0 ? ML.weathers[i].w : M.weather_pick == -2 ? MapScene::Weather() : M.own_weather;
+  seed_drops(M.weather);
+}
+// The Terrain list (tools/t1_terrain_sets.py, its T1 worlds): <world>.terrain.dat lists each tile's file and corner
+// types (top left, top right, bottom right, bottom left). A terrain slot is a stock tile when its file's bytes are a
+// listed tile's (the first such, world by world: the pack's 'stock'). A world chosen puts on each square that world's
+// tile whose corners have the same roles, turned or mirrored when only that fits, else a blend of its ground.
+static const char *const T1_WORLDS[6] = {"lush", "desert", "ice", "mars", "mud", "alien"};
+static const std::vector<std::string> T1_ROLES[6] = {  // each world's types in Terrain.dat order, by role
+    {"ground3", "ground2", "ground", "rock", "ground4", "path", "pad", "road", "rockmix"},
+    {"ground", "ground2", "rock", "ground3", "rockmix", "road", "pad", "pad"},
+    {"ground", "ground2", "ground3", "rock", "rockmix", "path"},
+    {"ground", "ground2", "rockmix", "rock", "ground3", "ground4"},
+    {"ground", "ground2", "rock", "ground3", "rockmix"},
+    {"ground", "ground2", "ground4", "moss", "pathmoss", "path"}};  // alien's moss is its own, not other worlds' grass
+static int wanted_type(int target, int type, int source) {  // role_type of the target type's role: -1 the map keeps its own
+  static const std::map<std::string, std::string> fallback = {{"ground4", "ground3"}, {"ground3", "ground2"}, {"ground2", "ground"},
+      {"rockmix", "rock"}, {"rock", "ground3"}, {"path", "ground2"}, {"moss", "ground3"}, {"pathmoss", "path"}};
+  std::string role = type < (int)T1_ROLES[target].size() ? T1_ROLES[target][type] : "";
+  if (role == "pad" || role == "road") return -1;  // man-made
+  const auto &roles = T1_ROLES[source];
+  while (!role.empty() && std::find(roles.begin(), roles.end(), role) == roles.end()) {
+    auto f = fallback.find(role);
+    role = f == fallback.end() ? "" : f->second;
+  }
+  return role.empty() ? -1 : (int)(std::find(roles.begin(), roles.end(), role) - roles.begin());
+}
+static std::array<int, 4> turn_corners(std::array<int, 4> c, int k) {  // turned(): k >= 4 mirrors, then k % 4 quarter turns clockwise
+  if (k >= 4) c = {c[1], c[0], c[3], c[2]};
+  for (int i = 0; i < k % 4; i++) c = {c[3], c[0], c[1], c[2]};
+  return c;
+}
+static std::vector<std::pair<int, int>> match_tiles(int target, int source) {  // match_t1: per target tile (source tile, turn) or (-1, 0)
+  const auto &T = M.tiles;
+  std::map<std::array<int, 4>, std::vector<std::pair<int, int>>> found;  // corners -> tiles, from the first turn that makes them only
+  for (int k = 0; k < 8; k++)
+    for (int i = 0; i < (int)T.corners[source].size(); i++) {
+      auto &f = found[turn_corners(T.corners[source][i], k)];
+      if (f.empty() || f[0].second == k) f.push_back({i, k});
+    }
+  std::vector<std::pair<int, int>> out;
+  std::map<std::array<int, 4>, int> seen;  // variants(): the tile's ordinal among those with its corners
+  for (auto &c : T.corners[target]) {
+    int ordinal = seen[c]++;
+    std::array<int, 4> want;
+    bool own = false;
+    for (int k = 0; k < 4; k++) own = (want[k] = wanted_type(target, c[k], source)) < 0 || own;
+    auto it = own ? found.end() : found.find(want);
+    out.push_back(it == found.end() ? std::make_pair(-1, 0) : it->second[ordinal % it->second.size()]);
+  }
+  return out;
+}
+static bool tile_bytes(const std::string &name, std::vector<uint8_t> &b) {  // its .png, else its .bmp (tile_png)
+  return M.files.read(path_stem(name) + ".png", b) || M.files.read(path_stem(name) + ".bmp", b);
+}
+static void build_tiles() {
+  auto &T = M.tiles;
+  if (T.built) return;
+  T.built = true;
+  std::map<std::string, std::pair<int, int>> stock;  // a tile file's bytes -> the first (world, tile) with them
+  auto key = [](const std::vector<uint8_t> &b) { return std::to_string(b.size()) + ":" + short_id(b); };
+  for (int w = 0; w < 6; w++) {
+    std::vector<uint8_t> d;
+    if (!M.files.read(std::string(T1_WORLDS[w]) + ".terrain.dat", d) || d.size() < 8) continue;
+    int32_t types = (int32_t)le32(&d[0]), tiles = (int32_t)le32(&d[4]);
+    size_t at = 8 + (size_t)std::max(types, 0) * 32;
+    if (types < 0 || tiles < 0 || d.size() < at + (size_t)tiles * 276) continue;  // read_tile_table: a short table
+    for (int i = 0; i < tiles; i++) {
+      const uint8_t *r = &d[at + (size_t)i * 276];
+      T.file[w].push_back(std::string((const char *)r, strnlen((const char *)r, 256)));
+      T.corners[w].push_back({r[256], r[257], r[258], r[259]});
+      std::vector<uint8_t> b;
+      if (tile_bytes(T.file[w].back(), b)) stock.emplace(key(b), std::make_pair(w, i));
+    }
+  }
+  for (int slot = 0; slot < (int)M.terrain.names.size(); slot++) {  // each slot with a texture (uploaded, or decoded headless)
+    std::vector<uint8_t> b;
+    if ((M.terrain.tex.count(slot) || M.terrain_px.count(slot)) && tile_bytes(M.terrain.names[slot], b))
+      if (auto it = stock.find(key(b)); it != stock.end()) T.stock[slot] = it->second;
+  }
+}
+// Another world's tile: a classic bitmap in that world's own palette (day or night, as the map's), as the game colours
+// a world's bitmaps; with the map's palette it came out speckled. A PNG install has no palettes: as the map's.
+// ponytail: the Python tool decodes no PBMP tile without a mission palette, so classic installs have no oracle.
+static unsigned char *world_texture(int world, const std::string &name, int *w, int *h) {
+  auto &T = M.tiles;
+  if (!T.pal_read[world]) {
+    T.pal_read[world] = true;
+    std::vector<uint8_t> b;
+    MisPal &p = T.pal[world];
+    if (M.files.read(std::string(T1_WORLDS[world]) + (M.night ? ".night.ppl" : ".day.ppl"), b) && read_pl98(b, p.by_id) && b.size() >= 52 + 1028)
+      p.first = le32(&b[52 + 1024]);
+    else p.by_id.clear();
+  }
+  if (T.pal[world].by_id.empty() || M.pal.by_id.empty()) return map_texture(M, name, false, w, h);
+  std::swap(M.pal, T.pal[world]);
+  unsigned char *px = map_texture(M, name, false, w, h);
+  std::swap(M.pal, T.pal[world]);
+  return px;
+}
+struct Rgb { int w = 0, h = 0; std::vector<float> px; };  // float RGB, as the tools' numpy arrays
+static Rgb tile_rgb(const std::string &name, int world = -1) {  // world: another world's tile (world_texture)
+  Rgb im;
+  unsigned char *p = world < 0 ? map_texture(M, name, false, &im.w, &im.h) : world_texture(world, name, &im.w, &im.h);
+  if (!p) return Rgb();
+  im.px.resize((size_t)im.w * im.h * 3);
+  for (size_t i = 0; i < (size_t)im.w * im.h; i++) for (int c = 0; c < 3; c++) im.px[i * 3 + c] = p[i * 4 + c];
+  free(p);
+  return im;
+}
+// PIL's GaussianBlur(radius), as a true gaussian of that deviation with the edge pixels repeated.
+static std::vector<float> blur(const std::vector<float> &in, int w, int h, double sigma) {
+  int r = (int)std::ceil(sigma * 3);
+  std::vector<float> k(2 * r + 1), tmp(in.size()), out(in.size());
+  double sum = 0;
+  for (int i = -r; i <= r; i++) sum += (k[i + r] = (float)std::exp(-i * i / (2 * sigma * sigma)));
+  for (auto &v : k) v = (float)(v / sum);
+  for (int pass = 0; pass < 2; pass++) {
+    const std::vector<float> &a = pass ? tmp : in;
+    std::vector<float> &b = pass ? out : tmp;
+    for (int y = 0; y < h; y++)
+      for (int x = 0; x < w; x++)
+        for (int c = 0; c < 3; c++) {
+          float s = 0;
+          for (int i = -r; i <= r; i++) {
+            int xx = pass ? x : std::max(0, std::min(w - 1, x + i)), yy = pass ? std::max(0, std::min(h - 1, y + i)) : y;
+            s += k[i + r] * a[((size_t)yy * w + xx) * 3 + c];
+          }
+          b[((size_t)y * w + x) * 3 + c] = s;
+        }
+  }
+  return out;
+}
+// type_palettes: per type, four colours of the world's blurred solid tiles (PIL's quantize(4): median cut, here the
+// fullest box split at the median of its widest channel, each box's mean).
+static void tile_palettes(int world) {
+  auto &T = M.tiles;
+  if (T.paletted[world]) return;
+  T.paletted[world] = true;
+  std::map<int, std::vector<std::array<float, 3>>> solid;
+  for (size_t i = 0; i < T.corners[world].size(); i++) {
+    const auto &c = T.corners[world][i];
+    if (c[0] != c[1] || c[0] != c[2] || c[0] != c[3]) continue;
+    Rgb im = tile_rgb(T.file[world][i]);
+    if (!im.w) continue;
+    std::vector<float> b = blur(im.px, im.w, im.h, im.w / 16.0);
+    auto &px = solid[c[0]];
+    for (size_t p = 0; p < b.size(); p += 3) px.push_back({std::nearbyint(b[p]), std::nearbyint(b[p + 1]), std::nearbyint(b[p + 2])});
+  }
+  for (auto &[type, px] : solid) {
+    std::vector<std::pair<size_t, size_t>> boxes = {{0, px.size()}};
+    while (boxes.size() < 4) {
+      auto big = std::max_element(boxes.begin(), boxes.end(), [](auto &a, auto &b) { return a.second - a.first < b.second - b.first; });
+      auto [lo, hi] = *big;
+      if (hi - lo < 2) break;
+      int axis = 0;
+      float widest = -1;
+      for (int c = 0; c < 3; c++) {
+        auto [mn, mx] = std::minmax_element(px.begin() + lo, px.begin() + hi, [c](auto &a, auto &b) { return a[c] < b[c]; });
+        if ((*mx)[c] - (*mn)[c] > widest) { widest = (*mx)[c] - (*mn)[c]; axis = c; }
+      }
+      size_t mid = (lo + hi) / 2;
+      std::nth_element(px.begin() + lo, px.begin() + mid, px.begin() + hi, [axis](auto &a, auto &b) { return a[axis] < b[axis]; });
+      *big = {lo, mid};
+      boxes.push_back({mid, hi});
+    }
+    for (auto [lo, hi] : boxes) {
+      std::array<double, 3> s = {0, 0, 0};
+      for (size_t i = lo; i < hi; i++) for (int c = 0; c < 3; c++) s[c] += px[i][c];
+      T.palette[world][type].push_back({(float)std::nearbyint(s[0] / (hi - lo)), (float)std::nearbyint(s[1] / (hi - lo)), (float)std::nearbyint(s[2] / (hi - lo))});
+    }
+  }
+}
+// blend_tile: a transition tile from its corners' grounds (materials: the source's type, -1 the map's own tile).
+// Inside, each pixel leans to the type whose colours are nearest the blurred own tile there, so paths keep the stock
+// shapes; toward the edges the corners' bilinear weights take over, so neighbours meet.
+static std::vector<unsigned char> blend_tile(const std::array<int, 4> &types, const std::array<int, 4> &materials,
+                                             const std::map<int, Rgb> &images, const Rgb &own, int world) {
+  const int size = own.w;
+  const auto &pal = M.tiles.palette[world];
+  bool shaped = std::all_of(types.begin(), types.end(), [&](int t) { return pal.count(t); });
+  std::vector<float> blurred = shaped ? blur(own.px, size, size, size / 16.0) : std::vector<float>();
+  std::map<int, int> material;  // dict(zip(types, materials)): a later corner of a type wins
+  for (int k = 0; k < 4; k++) material[types[k]] = materials[k];
+  std::vector<unsigned char> out((size_t)size * size * 4, 255);
+  for (int y = 0; y < size; y++)
+    for (int x = 0; x < size; x++) {
+      double u = x / (size - 1.0), v = y / (size - 1.0), corner[4] = {(1 - u) * (1 - v), u * (1 - v), u * v, (1 - u) * v};
+      double edge = std::max(0.0, std::min(1.0, std::min(std::min(u, 1 - u), std::min(v, 1 - v)) * 16));
+      std::map<int, double> weight;
+      for (int k = 0; k < 4; k++) weight[types[k]] += corner[k];
+      size_t at = (size_t)y * size + x;
+      if (shaped) {
+        std::map<int, double> distance, near;
+        double nearest = 1e30, total = 0;
+        for (auto &[type, w] : weight) {
+          double d = 1e30;
+          for (auto &c : pal.at(type)) d = std::min(d, std::sqrt(std::pow(blurred[at * 3] - c[0], 2) + std::pow(blurred[at * 3 + 1] - c[1], 2) + std::pow(blurred[at * 3 + 2] - c[2], 2)));
+          nearest = std::min(nearest, distance[type] = d);
+        }
+        for (auto &[type, w] : weight) total += (near[type] = std::exp((nearest - distance[type]) / 8) * (w + .05) * (w + .05));
+        for (auto &[type, w] : weight) w = (1 - edge) * w + edge * near[type] / total;
+      }
+      std::map<int, double> by;
+      for (auto &[type, m] : material) by[m] += weight[type];
+      double total = 0, rgb[3] = {0, 0, 0};
+      for (auto &[m, w] : by) total += (w = w * w);
+      for (auto &[m, w] : by) {
+        const Rgb &im = m < 0 ? own : images.at(m);
+        for (int c = 0; c < 3; c++) rgb[c] += w * im.px[at * 3 + c];
+      }
+      for (int c = 0; c < 3; c++) out[at * 4 + c] = (unsigned char)std::nearbyint(std::max(0.0, std::min(255.0, rgb[c] / total)));
+    }
+  return out;
+}
+// One T1 set (a world chosen): per target world its match_tiles row, and the world's first solid tile of each type.
+struct TileSet { int world; std::map<int, std::vector<std::pair<int, int>>> rows; std::map<int, Rgb> solids; };
+static TileSet tile_set(int world) {
+  TileSet s{world, {}, {}};
+  const auto &T = M.tiles;
+  for (size_t i = 0; i < T.corners[world].size(); i++) {
+    const auto &c = T.corners[world][i];
+    if (c[0] == c[1] && c[0] == c[2] && c[0] == c[3] && !s.solids.count(c[0]))
+      if (Rgb im = tile_rgb(T.file[world][i], world); im.w) s.solids[c[0]] = std::move(im);
+  }
+  return s;
+}
+// The set's tile for the target world's tile `index`, RGBA: the world's tile turned (kind 'm') or a blend ('b');
+// empty (kind 'o') where the map keeps its own. The own tile is the stock tile (a slot's file has its bytes).
+static std::vector<unsigned char> set_tile(TileSet &s, int target, int index, int &w, int &h, char &kind) {
+  const auto &T = M.tiles;
+  const int world = s.world;
+  if (!s.rows.count(target)) s.rows[target] = match_tiles(target, world);
+  auto [j, k] = s.rows[target][index];
+  std::vector<unsigned char> out;
+  kind = 'o';
+  if (j >= 0) {  // mirrored left-right when k >= 4, then k % 4 quarter turns clockwise
+    unsigned char *p = world_texture(world, T.file[world][j], &w, &h);
+    if (!p) return out;
+    out.assign(p, p + (size_t)w * h * 4);
+    free(p);
+    if (k >= 4)
+      for (int y = 0; y < h; y++) for (int x = 0; x < w / 2; x++) for (int c = 0; c < 4; c++) std::swap(out[((size_t)y * w + x) * 4 + c], out[((size_t)y * w + w - 1 - x) * 4 + c]);
+    for (int q = 0; q < k % 4; q++) {  // np.rot90(image, -1): out(x, y) = in(y, h - 1 - x)
+      std::vector<unsigned char> r(out.size());
+      for (int y = 0; y < w; y++) for (int x = 0; x < h; x++) memcpy(&r[((size_t)y * h + x) * 4], &out[((size_t)(h - 1 - x) * w + y) * 4], 4);
+      out.swap(r);
+      std::swap(w, h);
+    }
+    kind = 'm';
+    return out;
+  }
+  // build_sets blended(): none when it would be all the map's own, or a ground lacks a tile
+  const auto &corners = T.corners[target][index];
+  std::array<int, 4> want;
+  bool any = false, missing = false;
+  for (int c = 0; c < 4; c++) {
+    want[c] = wanted_type(target, corners[c], world);
+    any = any || want[c] >= 0;
+    missing = missing || (want[c] >= 0 && !s.solids.count(want[c]));
+  }
+  if (!any || missing) return out;
+  Rgb own = tile_rgb(T.file[target][index]);
+  if (!own.w || own.w != own.h || own.w != s.solids.begin()->second.w) return out;  // ponytail: no bicubic resize (stock tiles share one size)
+  tile_palettes(target);
+  w = h = own.w;
+  kind = 'b';
+  return blend_tile(corners, want, s.solids, own, target);
+}
+// viewer.js showTerrain with a T1 set: each stock slot of another world takes the chosen world's tile (-1: own back).
+static void show_terrain(int world) {
+  auto &T = M.tiles;
+  for (int slot : T.swapped) {  // the own tile back into the same texture
+    int w, h;
+    if (unsigned char *px = map_texture(M, M.terrain.names[slot], false, &w, &h)) { terrain_upload(px, w, h, M.terrain.tex[slot]); free(px); }
+  }
+  T.swapped.clear();
+  M.terrain_pick = -1;
+  build_tiles();
+  // Offered as the page offers a set: the map has tiles of another world (a world's own set is not offered on its maps).
+  if (world < 0 || world >= 6 || T.corners[world].empty() ||
+      std::none_of(T.stock.begin(), T.stock.end(), [&](auto &s) { return s.second.first != world; })) return;
+  M.terrain_pick = world;
+  TileSet set = tile_set(world);
+  for (auto &[slot, at] : T.stock) {
+    if (at.first == world) continue;
+    int w = 0, h = 0;
+    char kind;
+    std::vector<unsigned char> out = set_tile(set, at.first, at.second, w, h, kind);
+    if (out.empty()) continue;
+    terrain_upload(out.data(), w, h, M.terrain.tex[slot]);
+    T.swapped.insert(slot);
+  }
+}
+// viewer.js horizonHaze: a swapped sky's haze is the mean colour of its band from the horizon to 10 degrees up all
+// the way round, from four 96 x 8 renders of the sky alone (10 degrees tall, 93 wide, tipped up 5).
+template <class Load> static void draw_map_sky(const double *e, const double *rt, const double *up, Load load);
+static void probe_haze(int x0) {
+  glViewport(x0, 0, 96, 8);
+  glScissor(x0, 0, 96, 8);
+  glEnable(GL_SCISSOR_TEST);
+  glClearColor(0, 0, 0, 1);
+  const double f = 1 / tan(5 * M_PI / 180), n = .01, fa = 100, pitch = 5 * M_PI / 180, e[3] = {0, 0, 0};
+  float proj[16] = {(float)(f / 12), 0, 0, 0, 0, (float)f, 0, 0, 0, 0, (float)((fa + n) / (n - fa)), -1, 0, 0, (float)(2 * fa * n / (n - fa)), 0};
+  glMatrixMode(GL_PROJECTION);
+  glLoadMatrixf(proj);
+  glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+  double sum[3] = {0, 0, 0};
+  std::vector<unsigned char> px(96 * 8 * 4);
+  for (int q = 0; q < 4; q++) {
+    double yaw = q * M_PI / 2, fw[3] = {-sin(yaw) * cos(pitch), sin(pitch), -cos(yaw) * cos(pitch)}, rt[3] = {cos(yaw), 0, -sin(yaw)};
+    double up[3] = {rt[1] * fw[2] - rt[2] * fw[1], rt[2] * fw[0] - rt[0] * fw[2], rt[0] * fw[1] - rt[1] * fw[0]};
+    auto load = [&](const double *md) {  // view (rows right, up, back; the eye at 0) x model
+      const double vd[3][3] = {{rt[0], rt[1], rt[2]}, {up[0], up[1], up[2]}, {-fw[0], -fw[1], -fw[2]}};
+      float mv[16] = {};
+      for (int c = 0; c < 4; c++) {
+        for (int row = 0; row < 3; row++) mv[c * 4 + row] = (float)(vd[row][0] * md[c * 4] + vd[row][1] * md[c * 4 + 1] + vd[row][2] * md[c * 4 + 2]);
+        mv[c * 4 + 3] = (float)md[c * 4 + 3];
+      }
+      glMatrixMode(GL_MODELVIEW);
+      glLoadMatrixf(mv);
+    };
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    draw_map_sky(e, rt, up, load);
+    glReadPixels(x0, 0, 96, 8, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+    for (size_t i = 0; i < px.size(); i++) if (i % 4 < 3) sum[i % 4] += px[i];
+  }
+  glDisable(GL_SCISSOR_TEST);
+  for (int k = 0; k < 3; k++) M.haze[k] = (int)std::nearbyint(sum[k] / (4 * 96 * 8));
 }
 static void map_view(int i) {  // viewer.js showViewpoint: the camera at the view, its yaw and pitch (Euler YXZ), no roll
   if (M.views.empty()) return;
@@ -4405,14 +4901,24 @@ static bool open_map(const std::string &path) {
     return false;
   }
   upload_map(M);
+  M.own_weather = M.weather;
+  M.own_weather.drops.clear();
+  bool scanned = ML.stamp != L.dir + "|" + std::to_string(L.maps.size());
+  scan_lists();
+  // The lists' choices are kept across maps (the page's settings): a saved one this library still has.
+  for (size_t i = 0; i < ML.skies.size(); i++) if (ML.skies[i].id == setting("map_sky", "")) show_sky((int)i);
+  std::string weather = setting("map_weather", ""), terrain = setting("map_terrain", "");
+  if (weather == "none") show_weather(-2);
+  for (size_t i = 0; i < ML.weathers.size(); i++) if (ML.weathers[i].id == weather) show_weather((int)i);
+  for (int w = 0; w < 6; w++) if (terrain == T1_WORLDS[w]) show_terrain(w);
   busy_end();
   M.on = true;
   V.focus = 0;
   map_view(0);
   int shown = 0;
   for (auto &o : M.objects) shown += o.part >= 0;
-  char took[32];
-  snprintf(took, sizeof took, " (opened in %.1f s)", plat_time() - t0);
+  char took[80];
+  snprintf(took, sizeof took, scanned ? " (opened in %.1f s, %.1f of it listing skies)" : " (opened in %.1f s)", plat_time() - t0, ML.took);
   V.status = M.name + ": " + std::to_string(shown) + " of " + std::to_string(M.objects.size()) + " objects drawn" + took + ".";
   if (!ends_with_ci(M.files.base, "/base")) V.status += " No base/ folder above it, so only its own folders were searched.";
   plat_title(("DTS Skinner - " + base_of(path)).c_str());
@@ -4540,10 +5046,11 @@ static void map_tick(double dt) {
 }
 // viewer.js buildSky and buildSkyObjects: sixteen panels and two caps, then the stars, then the planets, centred on
 // the eye and scaled into the clip range (10 / max(1.05 x visible, size)), drawn first without depth, haze or light.
-// A plain sky is the clear colour alone. Not drawn: the Sky list's other skies (the flare is draw_map_flare).
+// A plain sky is the clear colour alone; another map's sky (show_sky) has its own visible distance and none of the
+// map's stars or planets (the flare is draw_map_flare).
 template <class Load> static void draw_map_sky(const double *e, const double *rt, const double *up, Load load) {
   const MapSky &sk = M.sky;
-  double radius = M.terrain.visible * 1.05, scale = 10 / std::max(radius, sk.textured ? sk.size : 0.0);
+  double radius = (sk.visible > 0 ? sk.visible : M.terrain.visible) * 1.05, scale = 10 / std::max(radius, sk.textured ? sk.size : 0.0);
   double m[16] = {scale, 0, 0, 0, 0, scale, 0, 0, 0, 0, scale, 0, e[0], e[1], e[2], 1};
   load(m);
   glDisable(GL_DEPTH_TEST);
@@ -4577,7 +5084,7 @@ template <class Load> static void draw_map_sky(const double *e, const double *rt
       glEnd();
     }
   }
-  if (M.stars) {  // the game's generator: 3000 points in a ball from a linear congruential sequence, those above the horizon
+  if (M.stars && M.sky_pick < 0) {  // the game's generator: 3000 points in a ball from a linear congruential sequence, those above the horizon
     uint32_t state = 1;
     auto next = [&] { state = state * 214013u + 2531011u; return (int)(state >> 16 & 32767); };
     for (int wide = 0; wide < 2; wide++) {  // 9 in 30 take the first colour, 14 the second, 7 the third; 1 in 30 is two pixels
@@ -4603,6 +5110,7 @@ template <class Load> static void draw_map_sky(const double *e, const double *rt
   glAlphaFunc(GL_GEQUAL, .65f);  // the game keys planet bitmaps at 0.65
   glColor4f(1, 1, 1, 1);
   for (auto &p : M.planets) {  // a sprite facing the eye, upright on screen
+    if (M.sky_pick >= 0) break;
     double turn = p.azimuth * M_PI / 180, climb = std::max(-89.0, std::min(89.0, p.incidence)) * M_PI / 180, half = p.size * radius / p.distance;
     double c[3] = {-sin(turn) * cos(climb) * radius, sin(climb) * radius, -cos(turn) * cos(climb) * radius};
     auto corner = [&](double a, double b) { glVertex3f((float)(c[0] + rt[0] * a + up[0] * b), (float)(c[1] + rt[1] * a + up[1] * b), (float)(c[2] + rt[2] * a + up[2] * b)); };
@@ -4799,8 +5307,8 @@ static double shelter_near(const double *e, const double *fw) {
 // viewer.js t1Box and buildBox: drops in a box around the eye that wrap as they or the eye leave it, with
 // ArenaPrototype's counts, box sizes and fall speeds: rain 2048 x intensity, a grey streak 0.03 s of its fall long,
 // in 110 units; snow 1024 x intensity white flakes in 200. A drop nearer than shelter_near along the view is not drawn.
-// Both take three's linear fog (smoothstep over depth), here per vertex. ponytail: the page's Weather list, its
-// layers and settings panel (other maps' and games' weather, storms, live intensity and wind) are not here.
+// Both take three's linear fog (smoothstep over depth), here per vertex. ponytail: the Weather list has Tribes 1's
+// own (show_weather); the page's layers and settings panel (other games' weather, storms, live intensity and wind) are not here.
 static void weather_step(const MapScene::Weather &w, double out[3]) {
   double k = w.rain ? 2 : 1;
   out[0] = w.wind[0] * k; out[1] = w.rain ? -150 : -35; out[2] = -w.wind[1] * k;
@@ -5074,12 +5582,13 @@ static void draw_map(int h) {
     load(id);
     draw_map_weather(e, rt, u, fw, sx, aspect, h);
   }
-  if (closed < 0) draw_map_flare(e, rt, u, fw, sx, aspect, r.w, h);  // over everything, as the page's overlay
+  if (closed < 0 && M.sky_pick < 0) draw_map_flare(e, rt, u, fw, sx, aspect, r.w, h);  // over everything, as the page's overlay
   glDisable(GL_DEPTH_TEST);
 }
 
 static void draw_scene(int h) {
   const Rect &r = V.view;
+  if (M.on && M.probe) { M.probe = false; probe_haze(r.x); }  // in the view's corner, cleared next
   glViewport(r.x, 0, r.w, h);
   glScissor(r.x, 0, r.w, h);
   glEnable(GL_SCISSOR_TEST);
@@ -5713,6 +6222,58 @@ static void draw_map_panel(int x, int y, int w, int h) {
              npcs ? "Show or hide NPCs: RPG town bots, players and AI players." : "No NPCs on this map."))
     M.npcs = !M.npcs;
   y += 34;
+  // The Sky, Weather and Terrain lists (viewer.js, Tribes 1's own): each button drops its list down over what follows;
+  // a pick is kept for the next maps too. Row 0 is the map's own (weather: row 1 none).
+  std::vector<int> worlds;  // the T1 worlds offered: any but the one all this map's stock tiles come from
+  if (M.list_open == 3) {
+    build_tiles();
+    for (int wd = 0; wd < 6; wd++)
+      if (!M.tiles.corners[wd].empty() && std::any_of(M.tiles.stock.begin(), M.tiles.stock.end(), [&](auto &s) { return s.second.first != wd; })) worlds.push_back(wd);
+  }
+  const char *own_weather = M.own_weather.on ? M.own_weather.rain ? "rain" : "snow" : "none";
+  auto sky_text = [&](int i) { return i < 0 ? M.name + "'s own" : list_text(ML.skies[i].section, "", ML.skies[i].maps); };
+  auto weather_text = [&](int i) {
+    return i == -1 ? M.name + "'s own (" + own_weather + ")" : i == -2 ? std::string("None") : list_text(ML.weathers[i].section, ML.weathers[i].name, ML.weathers[i].maps);
+  };
+  auto world_name = [](int wd) { std::string n = T1_WORLDS[wd]; n[0] = (char)toupper(n[0]); return n; };
+  struct Row { std::string label; const char *tip; bool on; };
+  const Row rows[3] = {
+      {"Sky: " + sky_text(M.sky_pick), "Show another Tribes map's sky over this map.", !ML.skies.empty()},
+      {"Weather: " + weather_text(M.weather_pick), "Show another Tribes map's rain or snow, or none.", true},
+      {"Terrain: " + (M.terrain_pick < 0 ? M.name + "'s own" : world_name(M.terrain_pick)), "Show another Tribes world's terrain textures on this map.", M.terrain.ok}};
+  for (int which = 1; which <= 3; which++) {
+    const Row &row = rows[which - 1];
+    if (button(x, y, w, 28, row.label, row.on, row.tip, M.list_open == which ? 2 : 1)) M.list_open = M.list_open == which ? 0 : which;
+    y += 30;
+    if (M.list_open != which) continue;
+    int count = which == 1 ? (int)ML.skies.size() + 1 : which == 2 ? (int)ML.weathers.size() + 2 : (int)worlds.size() + 1;
+    int current = which == 1 ? M.sky_pick + 1 : which == 2 ? (M.weather_pick == -2 ? 1 : M.weather_pick + (M.weather_pick < 0 ? 1 : 2)) : 0;
+    if (which == 3) for (size_t k = 0; k < worlds.size(); k++) if (worlds[k] == M.terrain_pick) current = (int)k + 1;
+    auto label = [&](int i) {
+      return which == 1 ? sky_text(i - 1) + (i ? "" : " (default)") : which == 2 ? weather_text(i == 0 ? -1 : i == 1 ? -2 : i - 2)
+                                                                                 : i ? world_name(worlds[i - 1]) : M.name + "'s own (default)";
+    };
+    int list_h = h - y - 10;
+    rect(x - 1, y - 1, w + 2, list_h + 2, 0x4a7088);
+    static int scroll[4];
+    int pick = list(x, y, w, list_h, count, scroll[which], ROW, [&](int i, int rx, int ry) {
+      if (inside(V.mouse_x, V.mouse_y, rx, ry, w - 10, ROW)) rect(rx, ry, w - 10, ROW, 0x2f4655);
+      row_text(rx, ry, w, label(i), 0xe8eef2, i == current);
+      V.buttons["row: " + label(i)] = {rx, ry, w - 10, ROW};  // for the self-test's clicks
+    });
+    if (pick >= 0) {
+      M.list_open = 0;
+      if (which == 1) { show_sky(pick - 1); CFG.kv["map_sky"] = M.sky_pick < 0 ? "" : ML.skies[M.sky_pick].id; }
+      if (which == 2) {
+        show_weather(pick == 0 ? -1 : pick == 1 ? -2 : pick - 2);
+        CFG.kv["map_weather"] = M.weather_pick == -2 ? "none" : M.weather_pick < 0 ? "" : ML.weathers[M.weather_pick].id;
+      }
+      if (which == 3) { show_terrain(pick ? worlds[pick - 1] : -1); CFG.kv["map_terrain"] = M.terrain_pick < 0 ? "" : T1_WORLDS[M.terrain_pick]; }
+      save_settings();
+    } else if (V.click_x >= 0) M.list_open = 0;  // left for the widget under it, if any
+    return;
+  }
+  y += 4;
   bool lit = false;
   for (auto &o : M.objects) lit = lit || o.anim;
   if (button(x, y, half, 28, M.fog ? "Fog: on" : "Fog: off", M.terrain.ok, "The mission's haze, and the far edge at its visible distance.")) M.fog = !M.fog;
@@ -5724,7 +6285,7 @@ static void draw_map_panel(int x, int y, int w, int h) {
   y += 22;
   if (button(x, y, w, 28, "Close map", true, "Leave the map; the model open before comes back.")) { close_map(); return; }
   y += 36;
-  y = text_wrapped(x, y, w, "Drag in the view to look. W/S/A/D move, Space up, Shift down. Not drawn yet: other skies and weathers.", 0x7d8a92, h - 40) + 8;
+  y = text_wrapped(x, y, w, "Drag in the view to look. W/S/A/D move, Space up, Shift down.", 0x7d8a92, h - 40) + 8;
   if (!M.warnings.empty()) {
     text(x, y, std::to_string(M.warnings.size()) + " warning" + (M.warnings.size() == 1 ? "" : "s"), 0xefb987, w);
     y += 20;
@@ -5967,7 +6528,7 @@ static void apply_view_settings() {
 }
 
 static int run(int argc, char **argv) {
-  std::string model, texdir, export_out, selftest, library, list_dir, settings_file, map_dump;
+  std::string model, texdir, export_out, selftest, library, list_dir, settings_file, map_dump, lists_dir, tiles_out;
   bool settings_given = false, list_meta = false;
   std::string obj_out;
   int view_w = 704, view_h = 700;
@@ -5982,6 +6543,8 @@ static int run(int argc, char **argv) {
     else if (a == "--library" && i + 1 < argc) library = argv[++i];
     else if (a == "--list" && i + 1 < argc) list_dir = argv[++i];
     else if (a == "--map-dump" && i + 1 < argc) map_dump = argv[++i];
+    else if (a == "--lists" && i + 1 < argc) lists_dir = argv[++i];  // --map-dump: that library's Sky and Weather lists
+    else if (a == "--tiles" && i + 1 < argc) tiles_out = argv[++i];  // --map-dump: every T1 set's tiles into that folder
     else if (a == "--meta") list_meta = true;  // --list: each texture's size and hue too
     else if (a == "--export-obj" && i + 1 < argc) obj_out = argv[++i];
     else if (a == "--settings" && i + 1 < argc) { settings_file = argv[++i]; settings_given = true; }
@@ -6000,7 +6563,7 @@ static int run(int argc, char **argv) {
     else {
       fprintf(stderr, "usage: skinner [model.dts | mission.mis] [--library DIR] [--textures DIR] [--slot N=image]... [--view WxH] [--settings FILE]\n"
                       "       [--export-glb OUT.glb | --export-obj OUT.zip] [--xform N=90xy]... | --selftest OUTDIR | --list DIR [--meta]]\n"
-                      "       skinner --map-dump mission.mis [--library BASE]\n");
+                      "       skinner --map-dump mission.mis [--library BASE] [--lists LIBRARY] [--tiles OUTDIR]\n");
       return 2;
     }
   }
@@ -6109,6 +6672,47 @@ static int run(int argc, char **argv) {
              f32crc(frames), f32crc(c.c.times), f32crc(c.uv), crc32_of(idx), groups.c_str(), ifl.c_str());
     }
     printf("T\t%zu objects\t%zu parts\t%zu triangles\n", M.objects.size(), M.parts.size(), M.triangles);
+    if (!lists_dir.empty()) {  // the Sky and Weather lists of that library, and this map's slots as stock tiles
+      scan_library(lists_dir);
+      scan_lists();
+      for (auto &e : ML.skies) {
+        std::string maps;
+        for (auto &m : e.maps) maps += (maps.empty() ? "" : ",") + m;
+        printf("D\t%s\t%s\t%g\t%s\n", e.id.c_str(), list_text(e.section, "", e.maps).c_str(), e.visible, maps.c_str());
+      }
+      for (auto &e : ML.weathers) {
+        std::string maps;
+        for (auto &m : e.maps) maps += (maps.empty() ? "" : ",") + m;
+        printf("I\t%s\t%s\t%s\n", e.id.c_str(), list_text(e.section, e.name, e.maps).c_str(), maps.c_str());
+      }
+      fprintf(stderr, "lists scanned in %.2f s\n", ML.took);    }
+    if (M.terrain.ok) {
+      double t0 = plat_time();
+      build_tiles();
+      for (auto &[slot, at] : M.tiles.stock) printf("J\t%d\t%s\t%d\n", slot, T1_WORLDS[at.first], at.second);
+      fprintf(stderr, "tiles read in %.2f s\n", plat_time() - t0);
+    }
+    if (!tiles_out.empty() && M.terrain.ok) {  // every T1 set's every tile: tiles.tsv, and each blend as a PNG
+      double t0 = plat_time();
+      std::string tsv;
+      for (int source = 0; source < 6; source++) {
+        if (M.tiles.corners[source].empty()) continue;
+        TileSet set = tile_set(source);
+        for (int target = 0; target < 6; target++)
+          for (int i = 0; target != source && i < (int)M.tiles.corners[target].size(); i++) {
+            int w = 0, h = 0;
+            char kind;
+            std::vector<unsigned char> px = set_tile(set, target, i, w, h, kind);
+            auto [j, k] = set.rows[target][i];
+            char line[160];
+            snprintf(line, sizeof line, "%s\t%s\t%d\t%c\t%d\t%d\t%08x\n", T1_WORLDS[source], T1_WORLDS[target], i, kind, j, k, px.empty() ? 0u : crc32_of(std::vector<uint8_t>(px.begin(), px.end())));
+            tsv += line;
+            if (kind == 'b') stbi_write_png((tiles_out + "/" + T1_WORLDS[source] + "_" + T1_WORLDS[target] + "_" + std::to_string(i) + ".png").c_str(), w, h, 4, px.data(), w * 4);
+          }
+      }
+      write_file(tiles_out + "/tiles.tsv", std::vector<uint8_t>(tsv.begin(), tsv.end()));
+      fprintf(stderr, "sets built in %.2f s\n", plat_time() - t0);
+    }
     return 0;
   }
   if (!list_dir.empty()) {  // headless library scan, for checking the sort, families and search inputs
@@ -6381,7 +6985,7 @@ static int run(int argc, char **argv) {
             else if (e.key == 'E' && V.loaded) export_dialog();
             else if (e.key == 'Z') undo(e.mods & MOD_SHIFT);
             else if (e.key == 'Y') undo(true);
-          } else if (e.key == KEY_ESCAPE) { V.focus = 0; V.family_open = V.preset_open = false; if (!typing) set_fullscreen(false); }
+          } else if (e.key == KEY_ESCAPE) { V.focus = 0; V.family_open = V.preset_open = false; M.list_open = 0; if (!typing) set_fullscreen(false); }
           else if (e.key == KEY_F11) set_fullscreen(!V.full);
           else if (typing) {}
           else if (toggle) start_walk();
@@ -6414,6 +7018,14 @@ static int run(int argc, char **argv) {
         int shown = 0;
         for (auto &o : M.objects) shown += o.part >= 0;
         check(M.on && shown > 0, "map opened: " + V.status);
+        if (std::string sky = setting("map_sky", ""), weather = setting("map_weather", ""), terrain = setting("map_terrain", ""); !(sky + weather + terrain).empty()) {
+          check((sky.empty() || (M.sky_pick >= 0 && ML.skies[M.sky_pick].id == sky)) && (weather != "none" || M.weather_pick == -2) &&
+                    (terrain.empty() || (M.terrain_pick >= 0 && T1_WORLDS[M.terrain_pick] == terrain && !M.tiles.swapped.empty())),
+                "the saved Sky, Weather and Terrain picks come back as the map opens (" + sky + ", " + weather + ", " + terrain + ")");
+          show_sky(-1);  // the rest of the test starts from the map's own
+          show_weather(-1);
+          show_terrain(-1);
+        }
         printf("map %s: %zu objects (%d drawn), %zu parts, %zu triangles, %zu views, %zu warnings\n", M.name.c_str(), M.objects.size(), shown,
                M.parts.size(), M.triangles, M.views.size(), M.warnings.size());
         save_view_png(selftest + "/map.png", w, h);
@@ -6687,6 +7299,81 @@ static int run(int argc, char **argv) {
           save_view_png(selftest + "/map-npcs-off.png", w, h);
           M.npcs = true;
         }
+        // The lists (as their rows call them): another map's sky, a T1 world's terrain, then each back to the map's own;
+        // another weather, none, and own. From the first view, the same frame each time.
+        printf("lists: %zu skies, %zu weathers (scanned in %.2f s)\n", ML.skies.size(), ML.weathers.size(), ML.took);
+        map_view(0);
+        V.phi = M_PI / 2 - .15;  // a little above level: sky and ground both
+        auto diff = [](const std::vector<unsigned char> &a, const std::vector<unsigned char> &b) {
+          int n = 0;
+          for (size_t i = 0; i + 2 < a.size() && a.size() == b.size(); i += 4) n += abs(a[i] - b[i]) + abs(a[i + 1] - b[i + 1]) + abs(a[i + 2] - b[i + 2]) > 24;
+          return n;
+        };
+        draw_scene(h);
+        std::vector<unsigned char> own = view_pixels();
+        int other = -1;
+        for (size_t i = 0; i < ML.skies.size() && other < 0; i++)
+          if (std::find(ML.skies[i].maps.begin(), ML.skies[i].maps.end(), M.name) == ML.skies[i].maps.end()) other = (int)i;
+        if (other >= 0) {
+          int haze[3] = {M.haze[0], M.haze[1], M.haze[2]};
+          show_sky(other);
+          draw_scene(h);  // measures the haze first
+          int changed = diff(own, view_pixels());
+          save_view_png(selftest + "/map-sky.png", w, h);
+          check(M.sky_pick == other && changed > 200, "the Sky list shows " + list_text(ML.skies[other].section, "", ML.skies[other].maps) + "'s sky (" +
+                                                          std::to_string(changed) + " pixels change, haze " + std::to_string(M.haze[0]) + " " + std::to_string(M.haze[1]) + " " + std::to_string(M.haze[2]) + ")");
+          show_sky(-1);
+          draw_scene(h);
+          check(M.sky_pick < 0 && !memcmp(haze, M.haze, sizeof haze) && diff(own, view_pixels()) == 0, "the map's own sky and haze come back");
+        }
+        if (M.terrain.ok) {
+          build_tiles();
+          int world = -1;
+          for (int wd = 0; wd < 6 && world < 0; wd++)
+            if (std::any_of(M.tiles.stock.begin(), M.tiles.stock.end(), [&](auto &s) { return s.second.first != wd; }) && !M.tiles.corners[wd].empty()) world = wd;
+          if (world >= 0) {
+            int tw = 0, th = 0;  // the own tile's size (stock tiles share one)
+            auto texels = [&](int slot) {  // a slot's texture as uploaded (level 0)
+              glBindTexture(GL_TEXTURE_2D, M.terrain.tex[slot]);
+              std::vector<uint8_t> got((size_t)tw * th * 4);
+              glPixelStorei(GL_PACK_ALIGNMENT, 1);
+              glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, got.data());
+              return got;
+            };
+            double t0 = plat_time();
+            show_terrain(world);
+            double took = plat_time() - t0;
+            int first = M.tiles.swapped.empty() ? M.tiles.stock.begin()->first : *M.tiles.swapped.begin();
+            std::vector<uint8_t> before;  // its own tile, as loaded
+            if (unsigned char *p = map_texture(M, M.terrain.names[first], false, &tw, &th)) { before.assign(p, p + (size_t)tw * th * 4); free(p); }
+            draw_scene(h);
+            int changed = diff(own, view_pixels());  // none when no terrain is in view (FunBall's arena)
+            save_view_png(selftest + "/map-terrain.png", w, h);
+            check(M.terrain_pick == world && M.tiles.swapped.count(first) && texels(first) != before,
+                  std::string("the Terrain list puts ") + T1_WORLDS[world] + " on " + std::to_string(M.tiles.swapped.size()) + " of " + std::to_string(M.tiles.stock.size()) +
+                      " stock slots in " + std::to_string((int)(took * 1000)) + " ms (" + std::to_string(changed) + " pixels change)");
+            show_terrain(-1);
+            draw_scene(h);
+            check(M.terrain_pick < 0 && M.tiles.swapped.empty() && diff(own, view_pixels()) == 0 && texels(first) == before, "the map's own terrain comes back");
+          } else printf("no T1 stock terrain tiles on this map: Terrain list not checked\n");
+        }
+        if (!ML.weathers.empty()) {
+          show_weather(0);
+          check(M.weather.on && M.weather.drops.size() == (size_t)std::floor(M.weather.intensity * (M.weather.rain ? 2048 : 1024)) * 3,
+                "the Weather list shows " + ML.weathers[0].name + " (" + std::to_string(M.weather.drops.size() / 3) + " drops)");
+          show_weather(-2);
+          check(!M.weather.on && M.weather.drops.empty(), "Weather None shows none");
+          show_weather(-1);
+          check(M.weather.on == M.own_weather.on && M.weather.rain == M.own_weather.rain && M.weather.intensity == M.own_weather.intensity, "the map's own weather comes back");
+        }
+        M.list_open = 1;  // drawn open in the next frame, for the capture
+      } else if (frame == 19) {
+        check(M.list_open == 1, "the Sky list drops down");
+        click_label("row: " + (ML.skies.empty() ? M.name + "'s own (default)" : list_text(ML.skies[0].section, "", ML.skies[0].maps)));  // picked in the next draw
+      } else if (frame == 21) {
+        check(M.list_open == 0 && (ML.skies.empty() ? M.sky_pick < 0 && setting("map_sky", "x").empty() : M.sky_pick == 0 && setting("map_sky", "") == ML.skies[0].id),
+              "a click on a Sky list row shows that sky, closes the list and keeps the pick");
+        show_sky(-1);
         std::string probe;  // one of the map's shapes, written out: a model to open once the map is closed
         for (auto &p : M.parts) {
           std::vector<uint8_t> b;
@@ -6703,7 +7390,7 @@ static int run(int argc, char **argv) {
                                                                        " volumes read from zips (" + std::to_string(held.second) + " bytes)");
         if (probe.empty()) plat_post_close();
         else { select_model(probe); V.o.light = true; }  // lit: its own lights over what the map's left
-      } else if (frame == 19) {  // the model view draws after the map's lighting and second texture unit
+      } else if (frame == 23) {  // the model view draws after the map's lighting and second texture unit
         std::vector<unsigned char> px((size_t)V.view.w * V.view.h * 4);
         glPixelStorei(GL_PACK_ALIGNMENT, 1);
         glReadPixels(V.view.x, h - V.view.y - V.view.h, V.view.w, V.view.h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
@@ -7186,6 +7873,7 @@ static int run(int argc, char **argv) {
     if (!selftest.empty() && !model.empty() && frame == 10) save_view_png(selftest + "/view-window.png", w, h, true);
     if (!selftest.empty() && model.empty() && frame == 25) save_view_png(selftest + "/tags-window.png", w, h, true);  // typed non-ASCII tags
     if (!selftest.empty() && map_phase == 2 && frame == map_step - 1) save_view_png(selftest + "/maps-window.png", w, h, true);  // a row opened
+    if (!selftest.empty() && M.on && M.list_open == 1 && frame == 18) save_view_png(selftest + "/map-sky-list.png", w, h, true);  // the Sky list, open
     if (!selftest.empty() && model.empty() && frame == 13) {  // the family drop-down, open (drawn again over this frame)
       V.family_open = true;
       draw_ui(w, h);
@@ -7198,7 +7886,8 @@ static int run(int argc, char **argv) {
   set_fullscreen(false);
   if (!selftest.empty()) {  // every tab this run drew: no fixed label was cut (a family name may be)
     std::string cut;
-    for (auto &l : V.cut_labels) if (l.rfind("Family: ", 0) != 0) cut += " [" + l + "]";
+    for (auto &l : V.cut_labels)  // the names a family or list button shows may be long: cut, as the page's selects
+      if (l.rfind("Family: ", 0) && l.rfind("Sky: ", 0) && l.rfind("Weather: ", 0) && l.rfind("Terrain: ", 0)) cut += " [" + l + "]";
     check(cut.empty(), "every fixed label fits its button or box" + cut);
   }
   if (!selftest.empty()) printf("frames %d mouse moves %d wheel %d; %s\n", frame, moves, wheels, fails ? "FAILED" : "all checks passed");
