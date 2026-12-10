@@ -6446,7 +6446,10 @@ static int run(int argc, char **argv) {
           read_plain(data_dir() + "/model-families.json", f0);
           V.family_name.clear();
           test_confirm = 0;
-          move_to_family({L.models[0].name, L.models[1].name});
+          size_t other = 1;  // two different names: the same model in two volumes (1caven) is one move, which does not ask
+          while (other < L.models.size() && L.models[other].name == L.models[0].name) other++;
+          check(other < L.models.size(), "the library has two differently named models for the bulk move");
+          move_to_family({L.models[0].name, L.models[std::min(other, L.models.size() - 1)].name});
           test_confirm = -1;
           read_plain(data_dir() + "/model-families.json", f1);
           check(f0 == f1 && V.status == "Nothing moved.", "a bulk move asks first; Cancel leaves model-families.json as it was: " + V.status);
