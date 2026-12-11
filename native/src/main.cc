@@ -34,6 +34,7 @@
 #include "plat.h"
 #include "third_party/stb/stb_image.h"  // Cosmopolitan's own stb (build.sh compiles it from the Cosmopolitan tree)
 #include "third_party/stb/stb_image_write.h"
+#include "third_party/zlib/zlib.h"  // in cosmocc's libcosmo (stb's PNG writer uses it too)
 // Cosmopolitan's VGA console font (libc/vga/vga-font-default.c, in libcosmo): ASCII 32-126, 8x13, MSB = left.
 extern "C" const uint8_t _vga_font_default_direct[95][13];
 
@@ -1073,8 +1074,22 @@ static uint32_t crc32_of(const std::vector<uint8_t> &d) {
   for (uint8_t b : d) c = table[(c ^ b) & 255] ^ (c >> 8);
   return c ^ 0xFFFFFFFF;
 }
-// ponytail: stored (uncompressed) entries; the server deflates. Readers take either.
-static std::vector<uint8_t> zip_stored(const std::vector<std::pair<std::string, std::vector<uint8_t>>> &files) {
+static std::vector<uint8_t> raw_deflate(const std::vector<uint8_t> &in) {  // zipfile's ZIP_DEFLATED: zlib level 6, no header
+  z_stream z{};
+  std::vector<uint8_t> out(compressBound((uLong)in.size()) + 64);
+  if (deflateInit2(&z, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK) throw std::runtime_error("deflate init");
+  z.next_in = (Bytef *)in.data();
+  z.avail_in = (uInt)in.size();
+  z.next_out = out.data();
+  z.avail_out = (uInt)out.size();
+  int r = deflate(&z, Z_FINISH);
+  out.resize(z.total_out);
+  deflateEnd(&z);
+  if (r != Z_STREAM_END) throw std::runtime_error("deflate");
+  return out;
+}
+// tools/obj_exporter.py json_to_obj_zip: zipfile.ZipFile(..., ZIP_DEFLATED), every entry deflated.
+static std::vector<uint8_t> zip_deflated(const std::vector<std::pair<std::string, std::vector<uint8_t>>> &files) {
   std::vector<uint8_t> out, cd;
   auto put16 = [](std::vector<uint8_t> &v, uint32_t x) { v.push_back(x & 255); v.push_back(x >> 8 & 255); };
   auto put32 = [&](std::vector<uint8_t> &v, uint32_t x) { put16(v, x & 0xffff); put16(v, x >> 16); };
@@ -1085,16 +1100,17 @@ static std::vector<uint8_t> zip_stored(const std::vector<std::pair<std::string, 
   for (auto &[name, data] : files) {
     uint32_t crc = crc32_of(data), off = (uint32_t)out.size(), utf8 = 0;
     for (char c : name) if ((unsigned char)c >= 0x80) utf8 = 0x800;
+    std::vector<uint8_t> packed = raw_deflate(data);
     for (int central = 0; central < 2; central++) {
       std::vector<uint8_t> &v = central ? cd : out;
       put32(v, central ? 0x02014b50 : 0x04034b50);
       if (central) put16(v, 20);
-      put16(v, 20); put16(v, utf8); put16(v, 0); put16(v, dtime); put16(v, ddate);
-      put32(v, crc); put32(v, (uint32_t)data.size()); put32(v, (uint32_t)data.size()); put16(v, (uint32_t)name.size()); put16(v, 0);
+      put16(v, 20); put16(v, utf8); put16(v, 8); put16(v, dtime); put16(v, ddate);  // method 8: deflate
+      put32(v, crc); put32(v, (uint32_t)packed.size()); put32(v, (uint32_t)data.size()); put16(v, (uint32_t)name.size()); put16(v, 0);
       if (central) { put16(v, 0); put16(v, 0); put16(v, 0); put32(v, 0); put32(v, off); }
       v.insert(v.end(), name.begin(), name.end());
     }
-    out.insert(out.end(), data.begin(), data.end());
+    out.insert(out.end(), packed.begin(), packed.end());
   }
   uint32_t cd_off = (uint32_t)out.size();
   out.insert(out.end(), cd.begin(), cd.end());
@@ -1281,7 +1297,7 @@ static std::vector<uint8_t> export_obj_zip(const Doc &d, const std::string &mode
     copied++;
   }
   if (texture_count) *texture_count = copied;
-  return zip_stored(files);
+  return zip_deflated(files);
 }
 
 // ---- view state ----
@@ -6044,7 +6060,9 @@ static void export_dialog() {
 }
 static bool save_obj(const std::string &out) {  // skinner.js exportObjBtn: <model>_export.zip
   int copied = 0;
-  std::vector<uint8_t> zip = export_obj_zip(V.doc, stem_of(V.doc.path), &copied);
+  std::vector<uint8_t> zip;
+  try { zip = export_obj_zip(V.doc, stem_of(V.doc.path), &copied); }
+  catch (const std::exception &e) { V.status = std::string("Could not export: ") + e.what(); return false; }
   if (!write_file(out, zip)) { V.status = "Could not write " + out; return false; }
   V.status = "Exported " + base_of(out) + " (OBJ, MTL and " + std::to_string(copied) + " texture" + (copied == 1 ? "" : "s") + ").";
   return true;
