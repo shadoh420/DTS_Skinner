@@ -5864,9 +5864,17 @@ static void draw_scene(int h) {
         else glDisable(GL_TEXTURE_2D);
         if (t.missing) glColor4ub(0xcc, 0, 0xcc, 255); else glColor4ub(0x99, 0x99, 0x99, 255);
       }
-      glDrawElements(GL_TRIANGLES, g.count, GL_UNSIGNED_INT, V.doc.pose.indices.data() + g.start);
+      if (!pass) { glDrawElements(GL_TRIANGLES, g.count, GL_UNSIGNED_INT, V.doc.pose.indices.data() + g.start); continue; }
+      // three.js r149 renderObject: a transparent DoubleSide material draws its back faces, then its front faces
+      glEnable(GL_CULL_FACE);
+      for (GLenum cull : {GL_FRONT, GL_BACK}) {
+        glCullFace(cull);
+        glDrawElements(GL_TRIANGLES, g.count, GL_UNSIGNED_INT, V.doc.pose.indices.data() + g.start);
+      }
+      glDisable(GL_CULL_FACE);
     }
   }
+  glCullFace(GL_BACK);
   glDisable(GL_BLEND);
   glDisable(GL_ALPHA_TEST);
   glDepthMask(1);
