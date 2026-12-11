@@ -9,10 +9,13 @@ Browse, reskin and export models from Tribes, Quake, Unreal, Wolfenstein and a d
 ## What it does
 
 - **Models:** pick a game, import it from your own install, and swap any material's texture for one from any game's library. Export as GLB (with animations where the game has them) or OBJ.
+- **Tribes 1 animations and sounds:** play a shape's sequences (pick one, play, pause, scrub, change speed). Each weapon sequence plays the sound the game's scripts give it, such as the disc launcher's spin loop. **Import weapon sounds** copies just those sound files from your own Tribes folder; none ship with Skinner.
 - **Maps:** free-flight previews of each game's levels with their lightmaps, skies, placed props and pickups. Each page's **Preview notes** say what is not drawn. The Quake, Quake 2, SiN, Daikatana, Anachronox, Unreal, Deus Ex, Azrael's Tear, E.Y.E. and Bloodlines pages export the shown map as OBJ.
 - **Reflex editing:** walk Reflex Arena maps with Quake-style movement and edit their brushes with the game's editor keys, then save the `.map`.
 - **Texture workshop:** a large gallery with your own tags, size and hue search, and rotate/flip copies.
 - **Your own families and notes:** sort models into families per game, and keep a note on any model or map (`local-data/notes.json`, readable by scripts and agents). Tribes 1's catalog comes sorted the way the game's files group it (Armors, Weapons, InteriorShapes and so on).
+
+**DTS Skinner native** (`DTS-Skinner-native-vN-Windows.exe` on each release) is a single Windows program for Tribes 1 that needs no install, browser or data ZIP: run it and choose a Tribes folder. It opens models (from loose files, `.vol` volumes or zips) and maps, plays sequences with their weapon sounds, swaps textures, and exports GLB and OBJ. It shares families, tags and notes with the web app. See [native/README.md](native/README.md).
 
 Nothing is shipped from the games except the stock Tribes 1 and 2 content in the data ZIP: every other game is imported from your install with its page's **Import** box.
 
