@@ -1312,7 +1312,7 @@ static const char *PRESETS[7] = {"Perspective", "Front", "Back", "Left", "Right"
 static const double PRESET_DIRS[7][3] = {{0, .25, 1}, {0, 0, 1}, {0, 0, -1}, {-1, 0, 0}, {1, 0, 0}, {0, 1, .0001}, {0, -1, .0001}};
 // Text boxes. Below F_FOV the text is live (searches, filter fields, tags, family name); from F_FOV on a box edits a
 // copy in V.edit that Enter or leaving the box commits. F_POSX + 0..2 are the position fields.
-enum { F_MODEL = 1, F_TEX, F_WMIN, F_WMAX, F_HMIN, F_HMAX, F_STOL, F_HTOL, F_TAGS, F_FAMILY, F_FOV, F_BG, F_STEP, F_SPEED, F_POSX };
+enum { F_MODEL = 1, F_TEX, F_WMIN, F_WMAX, F_HMIN, F_HMAX, F_STOL, F_HTOL, F_TAGS, F_FAMILY, F_FOV, F_BG, F_STEP, F_SPEED, F_MAPFOV, F_POSX };
 
 struct View {
   Doc doc;
@@ -3644,6 +3644,7 @@ static std::string field_value(int id) {
   if (id == F_BG) { snprintf(s, sizeof s, "#%06x", V.o.bg); return s; }
   if (id == F_STEP) return number(V.o.step);
   if (id == F_SPEED) return number(V.o.speed);
+  if (id == F_MAPFOV) return number(M.fov);
   if (id >= F_POSX && id < F_POSX + 3) return number(V.o.pos[id - F_POSX]);
   return "";
 }
@@ -3687,6 +3688,10 @@ static void commit_field(int id, const std::string &s) {
   } else if (id == F_SPEED) {  // moveCamera: Math.max(.01, Math.min(100000, Number(value) || 5))
     o.speed = std::max(.01, std::min(100000.0, ok && v ? v : 5));
     set_opts("Preview settings", o);
+  } else if (id == F_MAPFOV) {  // the map page's FOV box: Number(value) || 90, held to 30-110, kept for the next maps
+    M.fov = std::max(30.0, std::min(110.0, ok && v ? v : 90));
+    CFG.kv["map_fov"] = number(M.fov);
+    save_settings();
   } else if (id >= F_POSX && id < F_POSX + 3 && V.loaded) {
     if (!ok) { V.status = "Position must be a number."; return; }
     o.pos[id - F_POSX] = v;
@@ -6332,16 +6337,15 @@ static void draw_map_panel(int x, int y, int w, int h) {
     keep("map_invert_y", M.invert_y ? "1" : "0");
   }
   y += 34;
-  char fv[24];  // the page's FOV box (30-110, horizontal degrees); ponytail: steps of 5 here, not typed
-  snprintf(fv, sizeof fv, "FOV %g", M.fov);
-  text(x, y + 7, fv, 0xd8e2e8, half - 86);
+  text(x, y + 7, "FOV", 0xd8e2e8, 30);  // the page's FOV box (30-110, horizontal degrees), typed or stepped by 5
+  field(F_MAPFOV, x + 32, y, half - 102);
   for (int s : {-1, 1}) {
-    int bx = x + half - (s < 0 ? 80 : 38);
-    if (button(bx, y, 38, 28, s < 0 ? "-" : "+", s < 0 ? M.fov > 30 : M.fov < 110, "Horizontal field of view, 30 to 110 degrees.")) {
+    int bx = x + half - (s < 0 ? 64 : 30);
+    if (button(bx, y, 30, 28, s < 0 ? "-" : "+", s < 0 ? M.fov > 30 : M.fov < 110, "Horizontal field of view, 30 to 110 degrees.")) {
       M.fov = std::max(30.0, std::min(110.0, M.fov + 5 * s));
-      keep("map_fov", std::to_string((int)M.fov));
+      keep("map_fov", number(M.fov));
     }
-    V.buttons[s < 0 ? "FOV -" : "FOV +"] = {bx, y, 38, 28};  // the thumbnail size has a - and + too: for the self-test's clicks
+    V.buttons[s < 0 ? "FOV -" : "FOV +"] = {bx, y, 30, 28};  // the thumbnail size has a - and + too: for the self-test's clicks
   }
   if (button(x + half + 6, y, half, 28, "Reset view", true, "Back to the first observer view at speed 40.")) {
     M.speed = 40;  // viewer.js reset: speed 40, viewpoint 0
@@ -7514,6 +7518,10 @@ static int run(int argc, char **argv) {
         check(M.fov == 95 && setting("map_fov", "") == "95", "FOV + widens the view by 5 degrees and is kept");
         M.speed = 300;
         V.theta += 1;
+        click(V.boxes[F_MAPFOV]);  // a typed FOV: the box shows 95; two backspaces, 72.5 and Enter
+        plat_post_char(8);
+        plat_post_char(8);
+        type("72.5\r");
         click_label("Reset view");
       } else if (frame == 31) {
         double e[3];
@@ -7521,6 +7529,11 @@ static int run(int argc, char **argv) {
         const auto &v = M.views.empty() ? std::array<double, 16>{} : M.views[0];
         check(M.views.empty() || (M.speed == 40 && M.view == 0 && fabs(e[0] - v[12]) + fabs(e[1] - v[13]) + fabs(e[2] - v[14]) < 1e-6),
               "Reset view goes back to the first view at speed 40");
+        check(M.fov == 72.5 && setting("map_fov", "") == "72.5" && V.focus == 0, "a typed FOV of 72.5 is taken on Enter and kept");
+        commit_field(F_MAPFOV, "500");
+        double high = M.fov;
+        commit_field(F_MAPFOV, "");
+        check(high == 110 && M.fov == 90, "a typed FOV is held to 30-110, and an empty one is 90, as the page's");
         M.fov = 90;  // the rest as it was
         M.invert_x = false;
         CFG.kv.erase("map_fov");
