@@ -299,6 +299,7 @@ window.addEventListener('DOMContentLoaded', () => {
     return !/unsupported|failed|error|no.visible|no.geometry/i.test(entry.status || '');
   }
   function disposeModel() {
+    resetPlayback();
     if (group) {
       scene.remove(group);
       group.traverse(obj => { if (obj.geometry) obj.geometry.dispose(); });
@@ -629,7 +630,7 @@ window.addEventListener('DOMContentLoaded', () => {
       else geometry.addGroup(0, model.indices ? model.indices.length : model.vertices.length / 3, 0);
       geometry.computeBoundingSphere();
       radius = Math.max(geometry.boundingSphere.radius, 0.001);
-      const center = geometry.boundingSphere.center;
+      const center = geometry.boundingSphere.center.clone();  // translate recomputes the sphere; playback offsets clips by this
       geometry.translate(-center.x, -center.y, -center.z);
       group = new THREE.Group();
       const mesh = new THREE.Mesh(geometry, newMaterials);
@@ -661,6 +662,7 @@ window.addEventListener('DOMContentLoaded', () => {
         if (failures.has(filename)) li.style.color = '#efb987'; return li;
       }));
       updateMaterialInspector();
+      setupPlayback(name, gameId, center);
     } catch (error) {
       disposeMaterials(newMaterials);
       if (serial !== loadSerial || error.name === 'AbortError') return;
@@ -1049,6 +1051,173 @@ window.addEventListener('DOMContentLoaded', () => {
     } catch (error) { $('exportStatus').textContent = `GLB export failed: ${error.message}`; }
     finally { $('exportGlbBtn').disabled = loading || !group; }
   });
+  // Playback (T1 family): a baked clip from the GLB export's cache, drawn in the preview's place and sampled each frame
+  // only while it plays. The state's sound plays with it, as the game's scripts wire it (tools/import_t1_sounds.py,
+  // native read_weapon_sounds): from the user's own Tribes folder, imported once; none ship with Skinner.
+  const playback = {model: null, clips: [], cache: null, clip: null, geometry: null, still: null, center: null, t: 0, playing: false};
+  let soundIndex, audio = null, gain = null, voices = [];
+  const soundBuffers = new Map();
+  const T1_FAMILY = ['t1', 'ta', 'tv', 'ss', 'trpg', 'sw', 'rm'];
+  function stopSounds() { voices.forEach(v => { try { v.stop(); } catch (_) { /* Already ended. */ } }); voices = []; }
+  function clipSound() {
+    const clip = playback.clip, wired = soundIndex && playback.model && soundIndex[playback.model.toLowerCase()];
+    return clip && wired && wired[clip.name.toLowerCase()] && wired[clip.name.toLowerCase()].url ? wired[clip.name.toLowerCase()] : null;
+  }
+  async function playClipSound(loopOnly = false) {  // entering the state plays its sound
+    stopSounds();
+    const sound = clipSound(), clip = playback.clip;
+    if (!sound || (loopOnly && !sound.loop)) return;
+    audio = audio || new AudioContext();
+    if (!gain) { gain = audio.createGain(); gain.connect(audio.destination); }
+    gain.gain.value = $('clipSound').checked ? Number($('clipVolume').value) : 0;
+    if (!soundBuffers.has(sound.url)) soundBuffers.set(sound.url, fetch(`/t1-sound-data/${sound.url}`).then(r => r.arrayBuffer()).then(b => audio.decodeAudioData(b)));
+    let buffer;
+    try { buffer = await soundBuffers.get(sound.url); } catch (_) { soundBuffers.delete(sound.url); return; }
+    if (playback.clip !== clip || !playback.playing) return;  // picked or paused while it decoded
+    const source = audio.createBufferSource();
+    source.buffer = buffer; source.loop = sound.loop;  // the file looped end to start, gapless, as the game loops it
+    source.connect(gain); source.start(); voices.push(source);
+  }
+  function sampleClip() {
+    const clip = playback.clip, times = clip.times, frames = clip.frames, position = playback.geometry.attributes.position;
+    let b = times.findIndex(time => time > playback.t);
+    if (b < 0) b = times.length - 1;
+    const a = Math.max(b - 1, 0), span = times[b] - times[a];
+    const u = span > 0 ? Math.min(Math.max((playback.t - times[a]) / span, 0), 1) : 0;
+    const fa = frames[a].vertices, fb = frames[b].vertices, out = position.array, c = playback.center;
+    for (let i = 0; i < out.length; i += 3) {
+      out[i] = fa[i] + (fb[i] - fa[i]) * u - c.x; out[i + 1] = fa[i + 1] + (fb[i + 1] - fa[i + 1]) * u - c.y; out[i + 2] = fa[i + 2] + (fb[i + 2] - fa[i + 2]) * u - c.z;
+    }
+    position.needsUpdate = true;
+    if ($('lighting').checked) playback.geometry.computeVertexNormals();
+    // Any text or input change restyles this whole page (~25 ms, measured): while playing only the bar moves, by a
+    // transform (0.01 ms); the timeline and clock follow at each stop, pause or scrub.
+    const f = clip.duration ? playback.t / clip.duration : 0;
+    $('clipBar').style.transform = `scaleX(${f})`;
+    if (playback.playing) return;
+    $('clipTime').value = f;
+    $('clipClock').textContent = `${playback.t.toFixed(3)} / ${clip.duration.toFixed(3)} s`;
+  }
+  function showPlayButtons() {
+    $('clipPlay').textContent = playback.playing ? 'Pause' : 'Play';
+    $('clipPlay').disabled = $('clipRestart').disabled = $('clipTime').disabled = !playback.clip;
+    if (playback.playing) $('clipClock').textContent = `${playback.clip.duration.toFixed(3)} s${playback.clip.loop ? ', looping' : ''}`;
+    const sound = clipSound();
+    $('clipSoundInfo').textContent = !playback.clip ? '' : sound ? `Plays ${sound.block} (${sound.url.split('/').pop()}${sound.loop ? ', looping' : ''}).`
+      : soundIndex ? 'No sound for this sequence in the game\'s scripts.' : game === 't1' ? 'Import weapon sounds below to hear them.' : '';
+  }
+  function stillPose() {  // back to the preview geometry
+    stopSounds();
+    const mesh = group && group.children[0];
+    if (mesh && playback.still && mesh.geometry === playback.geometry) { mesh.geometry = playback.still; mesh.frustumCulled = true; }
+    playback.clip = null; playback.playing = false; playback.t = 0;
+    $('clipClock').textContent = ''; $('clipBar').style.transform = 'scaleX(0)';
+    showPlayButtons();
+  }
+  function resetPlayback() {  // a model change: drop its clips
+    stillPose();
+    if (playback.geometry) playback.geometry.dispose();
+    Object.assign(playback, {model: null, clips: [], cache: null, geometry: null, still: null, center: null});
+    $('playback').hidden = true;
+  }
+  async function setupPlayback(name, gameId, center) {
+    playback.model = name; playback.center = center;
+    $('t1SoundImport').hidden = gameId !== 't1';
+    if (!T1_FAMILY.includes(gameId)) return;
+    try {
+      const response = await fetch(`/model_anim/${encodeURIComponent(name)}?list=1&game=${gameId}`);
+      if (!response.ok || playback.model !== name || gameId !== game) return;
+      playback.clips = (await response.json()).clips;
+    } catch (_) { return; }
+    if (!playback.clips.length) return;
+    if (soundIndex === undefined) soundIndex = await fetch('/t1-sound-data/index.json').then(r => r.ok ? r.json() : null).catch(() => null);
+    $('clipSelect').replaceChildren(option('Still pose', -1), ...playback.clips.map((clip, index) => option(`${clip.name}${clip.loop ? ' (loop)' : ''}`, index)));
+    $('animationInfo').textContent = `${playback.clips.length} sequences: pick one to play it.`;
+    $('playback').hidden = false;
+    showPlayButtons();
+  }
+  async function pickClip(index) {
+    stillPose();
+    if (index < 0 || !group) return;
+    const name = playback.model, gameId = game;
+    if (!playback.cache) {  // one download a model, however many picks arrive while it runs
+      $('clipSoundInfo').textContent = 'Loading sequences…';
+      playback.cache = json(`/model_anim/${encodeURIComponent(name)}?game=${gameId}`).then(cache => {
+        const geometry = new THREE.BufferGeometry();  // the clips' own vertex order, uvs and triangles
+        geometry.setAttribute('position', new THREE.Float32BufferAttribute(new Float32Array(cache.vertices.length), 3));
+        geometry.setAttribute('uv', new THREE.Float32BufferAttribute(cache.uvs, 2));
+        geometry.setIndex(cache.indices);
+        (cache.groups && cache.groups.length ? cache.groups : [{start: 0, count: cache.indices.length, materialIndex: 0}]).forEach(part => geometry.addGroup(part.start, part.count, part.materialIndex));
+        if (playback.model === name) playback.geometry = geometry; else geometry.dispose();
+        return cache;
+      });
+    }
+    let cache;
+    try { cache = await playback.cache; }
+    catch (error) { if (playback.model === name) { playback.cache = null; $('clipSoundInfo').textContent = `Sequences unavailable: ${error.message}`; } return; }
+    if (playback.model !== name || !group || Number($('clipSelect').value) !== index) return;  // another model or pick since
+    const mesh = group.children[0];
+    if (mesh.geometry !== playback.geometry) playback.still = mesh.geometry;
+    mesh.geometry = playback.geometry; mesh.frustumCulled = false;  // the bounds move with the clip
+    playback.clip = cache.animation_clips[index];
+    playback.t = 0; playback.playing = true;
+    sampleClip(); showPlayButtons(); playClipSound();
+  }
+  function tickPlayback(delta) {
+    if (!playback.playing) return;
+    const clip = playback.clip;
+    playback.t += delta * Number($('clipSpeed').value);
+    if (playback.t >= clip.duration) {
+      if (clip.loop && clip.duration > 0) playback.t %= clip.duration;
+      else {  // a one-shot stops on its last frame; a looping sound stops with it, a one-shot sound plays out
+        playback.t = clip.duration; playback.playing = false;
+        voices = voices.filter(v => { if (v.loop) v.stop(); return !v.loop; });
+        showPlayButtons();
+      }
+    }
+    sampleClip();
+  }
+  $('clipSelect').addEventListener('change', () => pickClip(Number($('clipSelect').value)));
+  $('clipPlay').addEventListener('click', () => {
+    if (!playback.clip) return;
+    if (playback.playing) { playback.playing = false; stopSounds(); sampleClip(); }  // the timeline catches up
+    else {
+      if (playback.t >= playback.clip.duration) playback.t = 0;
+      playback.playing = true;
+      playClipSound(playback.t > 0);  // resuming mid-clip restarts only a looping sound
+    }
+    showPlayButtons();
+  });
+  $('clipRestart').addEventListener('click', () => { if (!playback.clip) return; playback.t = 0; playback.playing = true; sampleClip(); showPlayButtons(); playClipSound(); });
+  $('clipTime').addEventListener('input', () => {  // scrubbing pauses, silently
+    if (!playback.clip) return;
+    playback.playing = false; stopSounds();
+    playback.t = Number($('clipTime').value) * playback.clip.duration;
+    sampleClip(); showPlayButtons();
+  });
+  const setGain = () => { if (gain) gain.gain.value = $('clipSound').checked ? Number($('clipVolume').value) : 0; };
+  $('clipSound').addEventListener('change', setGain);
+  $('clipVolume').addEventListener('input', setGain);
+  {
+    const pathKey = 'skinner.import.t1sounds.path';
+    try { const saved = localStorage.getItem(pathKey); if (saved) $('t1SoundPath').value = saved; } catch (_) { /* Typing still works. */ }
+    $('importT1Sounds').addEventListener('click', async () => {
+      const path = $('t1SoundPath').value.trim();
+      if (!path) { $('t1SoundStatus').textContent = 'Enter your Tribes folder.'; return; }
+      try { localStorage.setItem(pathKey, path); } catch (_) { /* Import still runs. */ }
+      $('importT1Sounds').disabled = true; $('t1SoundStatus').textContent = 'Importing weapon sounds…';
+      try {
+        const response = await fetch('/import_t1_sounds', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({path})});
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Import failed');
+        soundIndex = await fetch('/t1-sound-data/index.json').then(r => r.ok ? r.json() : null).catch(() => null);
+        soundBuffers.clear();
+        $('t1SoundStatus').textContent = `${result.weapons} weapons wired, ${result.files} sound files imported${result.missing.length ? `; not found: ${result.missing.join(', ')}` : ''}.`;
+        showPlayButtons();
+      } catch (error) { $('t1SoundStatus').textContent = `Import failed: ${error.message}`; }
+      finally { $('importT1Sounds').disabled = false; }
+    });
+  }
   new ResizeObserver(() => {
     const {width, height} = $('viewport').getBoundingClientRect();
     camera.aspect = width / height; camera.updateProjectionMatrix(); renderer.setSize(width, height, false);
@@ -1058,6 +1227,7 @@ window.addEventListener('DOMContentLoaded', () => {
     const delta = Math.max(0, Math.min((time - lastTime) / 1000, .1));
     if ($('turntable').checked && group && !walking) group.rotation.y += delta * .4;
     if (walking) moveCamera(delta); else orbit.update();
+    tickPlayback(delta);
     lastTime = time; renderer.render(scene, camera);
   });
   // Local fingerprint polling also catches atomic saves and works fully offline.

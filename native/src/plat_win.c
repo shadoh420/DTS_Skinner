@@ -7,6 +7,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <pthread.h>
+#include <unistd.h>
 #include <cosmo.h>
 #include "libc/dce.h"
 #include "libc/nexgen32e/nt2sysv.h"
@@ -647,6 +649,61 @@ void plat_post_char(int ch) {  // WM_CHAR, as UTF-16 units
   PostMessage_(hwnd, 0x0102, (uint64_t)ch, 1);
 }
 const char *plat_dropped(void) { return dropped; }
+
+// ---- sound out: winmm waveOut (a system DLL, loaded at run time), four 1024-frame buffers kept queued ----
+struct WaveFormat { uint16_t tag, channels; uint32_t rate, bytes_per_sec; uint16_t align, bits, extra; } __attribute__((packed));
+struct WaveHeader { char *data; uint32_t length, recorded; uint64_t user; uint32_t flags, loops; void *next; uint64_t reserved; };
+enum { WAVE_BUFFERS = 4, WAVE_FRAMES = 1024, WHDR_DONE = 1 };
+static int64_t wave_out;
+static uint32_t (WINAPI *waveOutWrite_)(int64_t, struct WaveHeader *, uint32_t);
+static int (*audio_mix)(short *, int);
+static pthread_mutex_t audio_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t audio_cond = PTHREAD_COND_INITIALIZER;
+static int audio_woken;
+static struct WaveHeader header[WAVE_BUFFERS];
+static short pcm[WAVE_BUFFERS][WAVE_FRAMES * 2];
+static void *audio_thread(void *unused) {
+  int queued[WAVE_BUFFERS] = {0};
+  for (;;) {
+    int pending = 0;
+    for (int i = 0; i < WAVE_BUFFERS; i++) {
+      if (queued[i] && !(*(volatile uint32_t *)&header[i].flags & WHDR_DONE)) { pending++; continue; }
+      queued[i] = 0;
+      if (!audio_mix(pcm[i], WAVE_FRAMES)) continue;  // silence is not queued
+      header[i].flags &= ~WHDR_DONE;
+      if (!waveOutWrite_(wave_out, &header[i], sizeof header[i])) queued[i] = 1, pending++;
+    }
+    if (pending) { usleep(4000); continue; }  // a buffer is 23 ms at 44.1 kHz: refilled well before it runs out
+    pthread_mutex_lock(&audio_lock);            // nothing playing: sleep until a sound starts
+    while (!audio_woken) pthread_cond_wait(&audio_cond, &audio_lock);
+    audio_woken = 0;
+    pthread_mutex_unlock(&audio_lock);
+  }
+  return unused;
+}
+int plat_audio_start(int rate, int (*mix)(short *out, int frames)) {
+  int64_t winmm = IsWindows() ? LoadLibraryA("winmm.dll") : 0;
+  if (!winmm) return 0;
+  uint32_t (WINAPI *open)(int64_t *, uint32_t, const struct WaveFormat *, uint64_t, uint64_t, uint32_t) = GetProcAddress(winmm, "waveOutOpen");
+  uint32_t (WINAPI *prepare)(int64_t, struct WaveHeader *, uint32_t) = GetProcAddress(winmm, "waveOutPrepareHeader");
+  waveOutWrite_ = GetProcAddress(winmm, "waveOutWrite");
+  struct WaveFormat f = {1, 2, (uint32_t)rate, (uint32_t)rate * 4, 4, 16, 0};  // PCM, stereo, 16-bit
+  if (!open || !prepare || !waveOutWrite_ || open(&wave_out, 0xffffffffu, &f, 0, 0, 0)) return 0;  // WAVE_MAPPER, no callback
+  for (int i = 0; i < WAVE_BUFFERS; i++) {
+    header[i].data = (char *)pcm[i];
+    header[i].length = sizeof pcm[i];
+    if (prepare(wave_out, &header[i], sizeof header[i])) return 0;
+  }
+  audio_mix = mix;
+  pthread_t t;
+  return !pthread_create(&t, 0, audio_thread, 0) && !pthread_detach(t);
+}
+void plat_audio_wake(void) {
+  pthread_mutex_lock(&audio_lock);
+  audio_woken = 1;
+  pthread_cond_signal(&audio_cond);
+  pthread_mutex_unlock(&audio_lock);
+}
 
 // Cosmopolitan reports exit(n) to a Windows parent as n << 8 (cmd sees 256, Git Bash sees 0), so give Windows the
 // code itself.
