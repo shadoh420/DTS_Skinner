@@ -6,7 +6,8 @@ while the image is Ready, so spin takes sfxReady, else sfxSpinUp (the chaingun's
 flags have SFX_IS_LOOPING. The file is the SoundData's wavFileName, else the .ogg of the same name (1.40 installs).
 Native's read_weapon_sounds (native/src/main.cc) reads the same way.
 
-Writes <out>/index.json ({shape stem: {sequence: {block, file, loop}}}) and only the files it names.
+Writes <out>/index.json ({shape stem: {sequence: {block, file, loop}, weapon_type: n}}) and only the files it names.
+weapon_type is the image's weaponType (0 single shot, 1 spinning, 2 sustained, 3 disc launcher), when the script sets it.
 """
 import json
 import re
@@ -43,7 +44,7 @@ def wiring(texts):
     for text in texts:
         for kind, name, body in blocks(text):
             if kind == 'itemimagedata':
-                images[name] = {key: field(body, key) for key in ('shapeFile', 'sfxActivate', 'sfxFire', 'sfxReload', 'sfxReady', 'sfxSpinUp')}
+                images[name] = {key: field(body, key) for key in ('shapeFile', 'sfxActivate', 'sfxFire', 'sfxReload', 'sfxReady', 'sfxSpinUp', 'weaponType')}
             elif kind == 'sounddata':
                 sounds[name] = (field(body, 'wavFileName'), field(body, 'profile').lower())
             elif kind == 'soundprofiledata':
@@ -63,6 +64,8 @@ def wiring(texts):
         states = {seq: s for seq, key in STATES if (s := sound(image, key))}
         if spin := sound(image, 'sfxReady') or sound(image, 'sfxSpinUp'):
             states['spin'] = spin
+        if re.fullmatch(r'-?\d+', image['weaponType']):  # how the image moves between states (skinner.js chainNext)
+            states['weapon_type'] = int(image['weaponType'])
         if states:
             result[shape] = states
     return result
@@ -81,7 +84,7 @@ def import_t1_sounds(game, out_dir):
     (out_dir / 'files').mkdir(parents=True)
     written, missing = {}, set()
     for states in wired.values():
-        for state in states.values():
+        for state in (s for s in states.values() if isinstance(s, dict)):
             for name in (state['file'].lower(), Path(state['file']).stem.lower() + '.ogg'):
                 if name in written or name in loose or name in members:
                     if name not in written:

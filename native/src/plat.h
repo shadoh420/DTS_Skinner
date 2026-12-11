@@ -58,6 +58,7 @@ const char *plat_dropped(void);             // path of the last EV_DROP
 // and returns 0 when nothing plays; the thread then sleeps until plat_audio_wake. 0: no device.
 int plat_audio_start(int rate, int (*mix)(short *out, int frames));
 void plat_audio_wake(void);
+void plat_audio_stats(int *done, int *failed);  // buffers played back, writes refused
 void plat_exit(int code) __attribute__((__noreturn__));  // exit with this exact process exit code
 
 #ifdef __cplusplus

@@ -17,7 +17,10 @@ details: sequence, play/pause, restart, speed, timeline). Weapon sounds play wit
 their sequences once **Import weapon sounds** has read your Tribes folder: the
 install's scripts say which sound each weapon state plays, and only those files are
 copied into local data (tools/import_t1_sounds.py). The native app does the same
-from its library folder, with no import step.
+from its library folder, with no import step. With the scripts read, a weapon's
+activation and fire carry on as the game's states do (the disc launcher: reload,
+then spin with its hum); any other sequence picked plays alone. A sound import
+made before this change has no weapon types: import again to get the chain.
 
 GLB stores baked vertex motion, including source node/cel motion and supported
 object visibility, rather than an editable skeleton. Large clip collections use

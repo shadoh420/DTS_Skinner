@@ -54,7 +54,10 @@ What it does today, for Tribes 1 `.dts` shapes and `.dis` interiors:
   play/pause, restart, speed 0.25-2x, a timeline to scrub. A weapon's sequence plays the sound the game's scripts wire
   to that state (activation, fire, reload, ready; spin takes ready's, else spin-up's), looping where its sound profile
   loops, from the library's own .wav or .ogg files: base's scripts, then the model's own mod folder's. Sound on/off and
-  volume sit at the strip's end. Sound goes out through winmm's waveOut, loaded when first needed.
+  volume sit at the strip's end. Sound goes out through winmm's waveOut, loaded when first needed. A weapon's
+  activation and fire carry on as the game's image states do (its scripts' weaponType): the disc launcher goes on to
+  reload, then spin with its looping hum; most weapons go from fire to reload, then spin when they have one; the
+  chaingun stops. Any other sequence picked plays alone.
 - **Info tab:** the model's geometry, its sequences with their sounds, and its texture inventory (each texture once,
   missing ones marked).
 - **Undo/redo** (buttons, Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z): model choices, slot changes, texture copy transforms, view
