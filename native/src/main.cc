@@ -1349,6 +1349,7 @@ struct View {
     dts::Model m;
     double t = 0, speed = 1;
     bool playing = false, list_open = false, scrub = false, vol_drag = false;
+    bool chain = false;  // picked activation or fire on a weapon: the next state's sequence follows, as in the game
     int list_scroll = 0;
   } anim;
   Rect r_anim, r_anim_drop, r_scrub, r_vol;  // the strip over the view, its open list, its sliders
@@ -3592,6 +3593,7 @@ static bool sound_play(const std::string &path, bool loop) {
 // mod folder's (later blocks win), and its sound files before base's; other mods' are not read.
 struct SeqSound { std::string block, file, path; bool loop = false; };
 static std::map<std::string, std::map<std::string, SeqSound>> weapon_sounds;  // shape stem -> sequence -> sound
+static std::map<std::string, int> weapon_types;  // shape stem -> weaponType: 0 single shot, 1 spinning, 2 sustained, 3 disc
 static std::string weapon_sounds_for = "\n";                                   // the library and mod they were read for
 // The mod folder a library path belongs to: the folder holding its scripts/ folder, else its archive's or file's folder.
 // Compared in one spelling: the scan lists /C/dir/... while an opened model can be C:\dir\...
@@ -3629,6 +3631,7 @@ static void read_weapon_sounds(const std::string &mod) {
   if (weapon_sounds_for == L.dir + "|" + mod) return;
   weapon_sounds_for = L.dir + "|" + mod;
   weapon_sounds.clear();
+  weapon_types.clear();
   double t0 = plat_time();
   std::map<std::string, std::map<std::string, std::string>> images, sounds;  // name -> fields
   std::set<std::string> looping;                                              // profiles
@@ -3645,7 +3648,7 @@ static void read_weapon_sounds(const std::string &mod) {
       if (k == "itemimagedata") {
         auto &f = images[n];
         f.clear();
-        for (const char *key : {"shapeFile", "sfxActivate", "sfxFire", "sfxReload", "sfxReady", "sfxSpinUp"}) f[key] = block_field(body, key);
+        for (const char *key : {"shapeFile", "sfxActivate", "sfxFire", "sfxReload", "sfxReady", "sfxSpinUp", "weaponType"}) f[key] = block_field(body, key);
       } else if (k == "sounddata") {
         sounds[n] = {{"file", block_field(body, "wavFileName")}, {"profile", lower(block_field(body, "profile"))}};
       } else if (k == "soundprofiledata") {
@@ -3678,7 +3681,9 @@ static void read_weapon_sounds(const std::string &mod) {
       if (SeqSound s = sound(field); !s.file.empty()) by_seq[seq] = s;
     if (SeqSound s = sound("sfxReady"); !s.file.empty()) by_seq["spin"] = s;
     else if (SeqSound u = sound("sfxSpinUp"); !u.file.empty()) by_seq["spin"] = u;
-    if (!by_seq.empty() && !weapon_sounds.count(shape)) weapon_sounds[shape] = by_seq;  // the first image for a shape
+    if (weapon_sounds.count(shape) || weapon_types.count(shape)) continue;  // the first image for a shape
+    if (!by_seq.empty()) weapon_sounds[shape] = by_seq;
+    if (!f["weaponType"].empty()) weapon_types[shape] = atoi(f["weaponType"].c_str());
   }
   if (selftest_mode) printf("weapon sounds: %zu scripts under %s read in %.0f ms\n", scripts.size(), mod.c_str(), (plat_time() - t0) * 1000);
 }
@@ -3706,14 +3711,40 @@ static void anim_pose() {  // the frame at t, linear between the baked samples; 
   for (size_t i = 0; i < fa.size(); i++) V.verts[i] = (float)(fa[i] + (fb[i] - fa[i]) * u - V.centre[i % 3]);
   V.norms = vertex_normals(V.verts, V.anim.m.indices);
 }
-static void anim_sound_start() {  // the state's sound, as entering the state plays it
-  sound_stop();
+static void anim_sound_start(bool keep_oneshots = false) {  // the state's sound, as entering the state plays it
+  if (!keep_oneshots) sound_stop();
+  else {  // the game's setImageState stops only the last state's looping sound; a one-shot plays out
+    std::lock_guard<std::mutex> g(AU.lock);
+    AU.voices.erase(std::remove_if(AU.voices.begin(), AU.voices.end(), [](auto &v) { return v.loop; }), AU.voices.end());
+  }
   if (const SeqSound *s = seq_sound(seq_name(V.anim.seq))) sound_play(s->path, s->loop);
+}
+static int weapon_type() {  // the scripts' weaponType for the open shape; -1: not a weapon image, or no scripts
+  if (V.doc.interior || V.doc.path.empty()) return -1;
+  read_weapon_sounds(mod_root(V.doc.path));
+  auto it = weapon_types.find(lower(path_stem(base_of(V.doc.path))));
+  return it == weapon_types.end() ? -1 : it->second;
+}
+static int seq_index(const std::string &name) {
+  for (size_t i = 0; i < V.doc.shape.sequences.size(); i++) if (lower(seq_name((int)i)) == name) return (int)i;
+  return -1;
+}
+// The state after a one-shot ends, as Player::updateImageState moves a weapon on with the trigger released:
+// activation -> reload (the disc launcher) or Ready; fire -> reload; reload -> Ready (the disc's via a spin-up). A
+// spinning weapon (the chaingun) goes to Idle: nothing follows. Ready shows the spin thread turning (spin), else ready.
+static int chain_next(const std::string &ended) {
+  int type = weapon_type(), reload = seq_index("reload"), ready = seq_index("spin") >= 0 ? seq_index("spin") : seq_index("ready");
+  if (type == 1) return -1;
+  if (ended == "activation") return type == 3 && reload >= 0 ? reload : ready;
+  if (ended == "fire") return reload >= 0 ? reload : ready;
+  if (ended == "reload") return ready;
+  return -1;
 }
 static void anim_still() {  // back to the preview pose
   sound_stop();
   V.anim.seq = -1;
   V.anim.playing = false;
+  V.anim.chain = false;
   V.anim.m = dts::Model();
   const auto &p = V.doc.pose.vertices;
   V.verts.resize(p.size());
@@ -3721,9 +3752,11 @@ static void anim_still() {  // back to the preview pose
   V.uvs.assign(V.doc.pose.uvs.begin(), V.doc.pose.uvs.end());
   V.norms = vertex_normals(V.verts, V.doc.pose.indices);
 }
-static void anim_select(int seq) {  // pick a sequence and play it from the start
+static void anim_select(int seq, bool chained = false) {  // pick a sequence and play it from the start
   if (seq < 0 || V.doc.interior) { anim_still(); return; }
   std::string name = seq_name(seq);
+  // a picked activation or fire carries on as the game does (chain_next); any other pick plays alone
+  bool chain = chained || (weapon_type() >= 0 && (lower(name) == "activation" || lower(name) == "fire"));
   dts::Model m;
   try {
     m = dts::animated(V.doc.shape, V.doc.pose, name);
@@ -3742,8 +3775,9 @@ static void anim_select(int seq) {  // pick a sequence and play it from the star
   V.uvs.assign(V.anim.m.uvs.begin(), V.anim.m.uvs.end());
   V.anim.t = 0;
   V.anim.playing = true;
+  V.anim.chain = chain;
   anim_pose();
-  anim_sound_start();
+  anim_sound_start(chained);
 }
 static void anim_tick(double dt) {
   if (V.anim.seq < 0 || !V.anim.playing) return;
@@ -3751,7 +3785,12 @@ static void anim_tick(double dt) {
   V.anim.t += dt * V.anim.speed;
   if (V.anim.t >= c.duration) {
     if (c.loop && c.duration > 0) V.anim.t = fmod(V.anim.t, c.duration);
-    else {  // a one-shot sequence stops on its last frame; a looping sound stops with it, a one-shot plays out
+    else if (int next = V.anim.chain ? chain_next(lower(seq_name(V.anim.seq))) : -1; next >= 0) {
+      double over = (V.anim.t - c.duration) / V.anim.speed;  // the time past the end, as dt
+      anim_select(next, true);
+      if (V.anim.seq == next) anim_tick(over);
+      return;
+    } else {  // a one-shot sequence stops on its last frame; a looping sound stops with it, a one-shot plays out
       V.anim.t = c.duration;
       V.anim.playing = false;
       std::lock_guard<std::mutex> g(AU.lock);
@@ -7040,7 +7079,8 @@ static void draw_anim_bar(int h) {
   const int n = (int)V.doc.shape.sequences.size(), rows = std::min(n + 1, 9);
   Rect drop = {x, y - rows * ROW - 2, 170, rows * ROW};
   std::string label = V.anim.seq < 0 ? "Still pose" : seq_name(V.anim.seq);
-  if (button(x, by, 170, b, label, true, "Animation sequence", V.anim.list_open ? 2 : 1)) V.anim.list_open = !V.anim.list_open;
+  if (button(x, by, 170, b, label, true, "Animation sequence. A weapon's activation and fire carry on as in the game (reload, then spin); other picks play alone",
+             V.anim.list_open ? 2 : 1)) V.anim.list_open = !V.anim.list_open;
   bool open = V.anim.list_open;  // drawn (and its rect kept for the mousedown test) the frame it opens
   if (open) V.r_anim_drop = drop;
   x += 174;
@@ -8426,8 +8466,16 @@ static int run(int argc, char **argv) {
         read_weapon_sounds(mod_root(V.doc.path));  // prints which scripts it read (base's, then the model's mod's)
         if (V.doc.shape.sequences.empty() || V.doc.interior) plat_post_close();
         else {  // playback: the strip over the view, its list, play, pause, scrub, a one-shot to its end, back to still
+          int undecoded = 0;
           for (auto &[shape, seqs] : weapon_sounds)
-            for (auto &[seq, s] : seqs) printf("sound: %s %s %s %s%s\n", shape.c_str(), seq.c_str(), s.block.c_str(), s.path.empty() ? ("(no file: " + s.file + ")").c_str() : base_of(s.path).c_str(), s.loop ? " loop" : "");
+            for (auto &[seq, s] : seqs) {
+              std::vector<uint8_t> b;
+              auto snd = !s.path.empty() && read_any(s.path, b) ? decode_sound(b) : nullptr;
+              if (!s.path.empty() && !snd) undecoded++;
+              printf("sound: %s %s %s %s%s: %s\n", shape.c_str(), seq.c_str(), s.block.c_str(), s.path.empty() ? ("(no file: " + s.file + ")").c_str() : base_of(s.path).c_str(),
+                     s.loop ? " loop" : "", snd ? (std::to_string(snd->s.size() / snd->ch) + " frames at " + std::to_string(snd->rate) + " Hz").c_str() : "not decoded");
+            }
+          check(!undecoded, "every wired sound file decodes (" + std::to_string(undecoded) + " do not)");
           check(V.r_anim.w > 0, "the playback strip shows for a shape with sequences");
           check(L.scripts.empty() || !weapon_sounds.empty(), "the library's scripts wire weapon sounds (" + std::to_string(weapon_sounds.size()) + " shapes)");
           click_label("Still pose");
@@ -8498,9 +8546,29 @@ static int run(int argc, char **argv) {
         if (anim_probe >= 0) anim_select(anim_probe);
       } else if (frame == 102 && anim_probe >= 0) {
         const SeqSound *s = seq_sound("fire");
-        check(V.anim.playing && (!s || !s->loop), "fire plays once" + (s ? " with " + s->block + " (" + base_of(s->path) + ")" : std::string()));
+        size_t voices;
+        { std::lock_guard<std::mutex> g(AU.lock); voices = AU.voices.size(); }
+        check(V.anim.playing && (!s || (!s->loop && voices == 1)), "fire plays once" + (s ? " with " + s->block + " (" + base_of(s->path) + ", " + std::to_string(voices) + " voice)" : std::string()));
       } else if (frame == 160) {
-        if (anim_probe >= 0) check(V.anim.seq == anim_probe && !V.anim.playing && V.anim.t == V.anim.m.clips[0].duration, "a one-shot stops on its last frame");
+        if (anim_probe >= 0 && V.anim.chain) {  // a weapon's fire carries on as the game's states do: step it to where it rests
+          std::string path = "fire";
+          for (int k = 0, last = anim_probe; k < 600 && V.anim.seq >= 0; k++) {
+            if (V.anim.seq != last) path += " > " + seq_name(last = V.anim.seq);
+            if (!V.anim.playing || V.anim.m.clips[0].loop) break;
+            anim_tick(1 / 60.0);
+          }
+          const SeqSound *s = V.anim.seq >= 0 ? seq_sound(seq_name(V.anim.seq)) : nullptr;
+          bool looping = false;
+          { std::lock_guard<std::mutex> g(AU.lock); for (auto &v : AU.voices) looping |= v.loop; }
+          if (V.anim.seq >= 0 && V.anim.playing) path += " (loop" + (s ? std::string(", ") + base_of(s->path) + (looping ? " looping" : " NOT looping") : "") + ")";
+          check(weapon_type() != 3 || path == "fire > reload > spin (loop, " + (s ? base_of(s->path) : "") + " looping)", "fire carries on as in the game: " + path);
+          int reload = seq_index("reload");  // a sequence picked alone still plays alone
+          if (reload >= 0) {
+            anim_select(reload);
+            for (int k = 0; k < 600 && V.anim.playing; k++) anim_tick(1 / 60.0);
+            check(V.anim.seq == reload && !V.anim.playing && V.anim.t == V.anim.m.clips[0].duration, "reload picked alone stops on its last frame");
+          }
+        } else if (anim_probe >= 0) check(V.anim.seq == anim_probe && !V.anim.playing && V.anim.t == V.anim.m.clips[0].duration, "a one-shot stops on its last frame");
         click_label(seq_name(V.anim.seq < 0 ? 0 : V.anim.seq));
       } else if (frame == 162) {
         Rect row = {V.r_anim_drop.x, V.r_anim_drop.y, V.r_anim_drop.w - 12, ROW};
@@ -8512,10 +8580,21 @@ static int run(int argc, char **argv) {
         for (size_t i = 0; same && i < V.verts.size(); i++) same = V.verts[i] == (float)(V.doc.pose.vertices[i] - V.centre[i % 3]);
         check(V.anim.seq < 0 && same && voices == 0, "Still pose: back to the preview pose, silent");
         if (getenv("SKINNER_AUDIO_TEST")) {
-          int filled;
+          int filled, done, failed;
           { std::lock_guard<std::mutex> g(AU.lock); filled = AU.buffers; }
-          // more than the 4 queued at once: the device played some back and the thread refilled them
-          check(AU.state == 1 && filled > 4, "the sound device opened and its thread filled " + std::to_string(filled) + " buffers (muted)");
+          plat_audio_stats(&done, &failed);
+          // the device took every buffer and played some back (the thread then refilled them)
+          check(AU.state == 1 && filled > 4 && done > 0 && !failed, "the sound device opened; its thread filled " + std::to_string(filled) +
+                " buffers, the device played " + std::to_string(done) + " back, refused " + std::to_string(failed) + " (muted)");
+          // half a second of a looping sound, by the clock: the device keeps playing (a buffer is 23 ms, so about 21)
+          if (const SeqSound *loop = seq_sound("spin"); loop && loop->loop) {
+            int done0 = done;
+            sound_play(loop->path, true);
+            usleep(500000);
+            plat_audio_stats(&done, &failed);
+            sound_stop();
+            check(done - done0 >= 15 && !failed, "half a second of " + base_of(loop->path) + ": the device played " + std::to_string(done - done0) + " buffers back");
+          }
         }
         plat_post_close();
       }

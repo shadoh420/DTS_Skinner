@@ -15,6 +15,7 @@ SoundData SoundPickUpWeapon { wavFileName = "Pku_weap.wav"; profile = Profile3dN
 ItemImageData ChaingunImage
 {
 	shapeFile = "chaingun";
+	weaponType = 1; // Spinning
 	lightColor = { 0.6, 1, 1 };
 
 	sfxFire = SoundFireChaingun;
@@ -32,6 +33,7 @@ class WiringTest(unittest.TestCase):
         self.assertEqual(wired['activation']['file'], 'Pku_weap.wav')
         self.assertEqual(wired['spin'], dict(block='SoundSpinUp', file='Machgun3.wav', loop=False))  # no sfxReady
         self.assertNotIn('reload', wired)
+        self.assertEqual(wired['weapon_type'], 1)  # the chain skinner.js and native follow after activation and fire
 
     def test_import_copies_only_named_files_ogg_fallback(self):
         with tempfile.TemporaryDirectory() as root:
@@ -48,6 +50,7 @@ class WiringTest(unittest.TestCase):
             index = json.loads((out / 'index.json').read_text(encoding='utf-8'))
             self.assertEqual(index['chaingun']['fire']['url'], 'files/machinegun.ogg')
             self.assertNotIn('url', index['chaingun']['spin'])
+            self.assertEqual(index['chaingun']['weapon_type'], 1)
 
 
 if __name__ == '__main__':

@@ -1054,7 +1054,7 @@ window.addEventListener('DOMContentLoaded', () => {
   // Playback (T1 family): a baked clip from the GLB export's cache, drawn in the preview's place and sampled each frame
   // only while it plays. The state's sound plays with it, as the game's scripts wire it (tools/import_t1_sounds.py,
   // native read_weapon_sounds): from the user's own Tribes folder, imported once; none ship with Skinner.
-  const playback = {model: null, clips: [], cache: null, clip: null, geometry: null, still: null, center: null, t: 0, playing: false};
+  const playback = {model: null, clips: [], cache: null, baked: null, clip: null, geometry: null, still: null, center: null, t: 0, playing: false, chain: false};
   let soundIndex, audio = null, gain = null, voices = [];
   const soundBuffers = new Map();
   const T1_FAMILY = ['t1', 'ta', 'tv', 'ss', 'trpg', 'sw', 'rm'];
@@ -1063,8 +1063,24 @@ window.addEventListener('DOMContentLoaded', () => {
     const clip = playback.clip, wired = soundIndex && playback.model && soundIndex[playback.model.toLowerCase()];
     return clip && wired && wired[clip.name.toLowerCase()] && wired[clip.name.toLowerCase()].url ? wired[clip.name.toLowerCase()] : null;
   }
-  async function playClipSound(loopOnly = false) {  // entering the state plays its sound
-    stopSounds();
+  // A picked activation or fire on a weapon carries on as the game's states do (Player::updateImageState, trigger
+  // released; native chain_next): activation -> reload (the disc launcher) or Ready; fire -> reload; reload -> Ready.
+  // A spinning weapon (the chaingun) goes to Idle: nothing follows. Ready shows the spin thread turning (spin), else ready.
+  function weaponType() {
+    const wired = soundIndex && playback.model && soundIndex[playback.model.toLowerCase()];
+    return wired && Number.isInteger(wired.weapon_type) ? wired.weapon_type : -1;
+  }
+  function chainNext(ended) {
+    const at = name => playback.clips.findIndex(clip => clip.name.toLowerCase() === name);
+    const type = weaponType(), reload = at('reload'), ready = at('spin') >= 0 ? at('spin') : at('ready');
+    if (type === 1) return -1;
+    if (ended === 'activation') return type === 3 && reload >= 0 ? reload : ready;
+    if (ended === 'fire') return reload >= 0 ? reload : ready;
+    return ended === 'reload' ? ready : -1;
+  }
+  async function playClipSound(loopOnly = false, keepOneShots = false) {  // entering the state plays its sound
+    if (keepOneShots) voices = voices.filter(v => { if (v.loop) v.stop(); return !v.loop; });  // as setImageState: a one-shot plays out
+    else stopSounds();
     const sound = clipSound(), clip = playback.clip;
     if (!sound || (loopOnly && !sound.loop)) return;
     audio = audio || new AudioContext();
@@ -1110,14 +1126,14 @@ window.addEventListener('DOMContentLoaded', () => {
     stopSounds();
     const mesh = group && group.children[0];
     if (mesh && playback.still && mesh.geometry === playback.geometry) { mesh.geometry = playback.still; mesh.frustumCulled = true; }
-    playback.clip = null; playback.playing = false; playback.t = 0;
+    playback.clip = null; playback.playing = false; playback.t = 0; playback.chain = false;
     $('clipClock').textContent = ''; $('clipBar').style.transform = 'scaleX(0)';
     showPlayButtons();
   }
   function resetPlayback() {  // a model change: drop its clips
     stillPose();
     if (playback.geometry) playback.geometry.dispose();
-    Object.assign(playback, {model: null, clips: [], cache: null, geometry: null, still: null, center: null});
+    Object.assign(playback, {model: null, clips: [], cache: null, baked: null, geometry: null, still: null, center: null});
     $('playback').hidden = true;
   }
   async function setupPlayback(name, gameId, center) {
@@ -1132,7 +1148,7 @@ window.addEventListener('DOMContentLoaded', () => {
     if (!playback.clips.length) return;
     if (soundIndex === undefined) soundIndex = await fetch('/t1-sound-data/index.json').then(r => r.ok ? r.json() : null).catch(() => null);
     $('clipSelect').replaceChildren(option('Still pose', -1), ...playback.clips.map((clip, index) => option(`${clip.name}${clip.loop ? ' (loop)' : ''}`, index)));
-    $('animationInfo').textContent = `${playback.clips.length} sequences: pick one to play it.`;
+    $('animationInfo').textContent = `${playback.clips.length} sequences: pick one to play it.${weaponType() >= 0 && weaponType() !== 1 ? ' Activation and fire carry on as in the game (reload, then spin); other picks play alone.' : ''}`;
     $('playback').hidden = false;
     showPlayButtons();
   }
@@ -1159,14 +1175,23 @@ window.addEventListener('DOMContentLoaded', () => {
     const mesh = group.children[0];
     if (mesh.geometry !== playback.geometry) playback.still = mesh.geometry;
     mesh.geometry = playback.geometry; mesh.frustumCulled = false;  // the bounds move with the clip
+    playback.baked = cache.animation_clips;
     playback.clip = cache.animation_clips[index];
     playback.t = 0; playback.playing = true;
+    playback.chain = weaponType() >= 0 && /^(activation|fire)$/i.test(playback.clip.name);
     sampleClip(); showPlayButtons(); playClipSound();
   }
   function tickPlayback(delta) {
     if (!playback.playing) return;
-    const clip = playback.clip;
     playback.t += delta * Number($('clipSpeed').value);
+    for (let next; playback.chain && !playback.clip.loop && playback.t >= playback.clip.duration
+         && (next = chainNext(playback.clip.name.toLowerCase())) >= 0;) {  // the next state, from the time past the end;
+      playback.t -= playback.clip.duration;                                 // its sound beside a one-shot playing out
+      playback.clip = playback.baked[next];
+      $('clipSelect').value = next;
+      showPlayButtons(); playClipSound(false, true);
+    }
+    const clip = playback.clip;
     if (playback.t >= clip.duration) {
       if (clip.loop && clip.duration > 0) playback.t %= clip.duration;
       else {  // a one-shot stops on its last frame; a looping sound stops with it, a one-shot sound plays out

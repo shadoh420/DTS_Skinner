@@ -662,16 +662,19 @@ static pthread_cond_t audio_cond = PTHREAD_COND_INITIALIZER;
 static int audio_woken;
 static struct WaveHeader header[WAVE_BUFFERS];
 static short pcm[WAVE_BUFFERS][WAVE_FRAMES * 2];
+static int audio_done, audio_failed;  // buffers the device played back; writes it refused (a self-test reads them)
 static void *audio_thread(void *unused) {
   int queued[WAVE_BUFFERS] = {0};
   for (;;) {
     int pending = 0;
     for (int i = 0; i < WAVE_BUFFERS; i++) {
       if (queued[i] && !(*(volatile uint32_t *)&header[i].flags & WHDR_DONE)) { pending++; continue; }
+      if (queued[i]) __atomic_add_fetch(&audio_done, 1, __ATOMIC_RELAXED);
       queued[i] = 0;
       if (!audio_mix(pcm[i], WAVE_FRAMES)) continue;  // silence is not queued
       header[i].flags &= ~WHDR_DONE;
       if (!waveOutWrite_(wave_out, &header[i], sizeof header[i])) queued[i] = 1, pending++;
+      else __atomic_add_fetch(&audio_failed, 1, __ATOMIC_RELAXED);
     }
     if (pending) { usleep(4000); continue; }  // a buffer is 23 ms at 44.1 kHz: refilled well before it runs out
     pthread_mutex_lock(&audio_lock);            // nothing playing: sleep until a sound starts
@@ -697,6 +700,10 @@ int plat_audio_start(int rate, int (*mix)(short *out, int frames)) {
   audio_mix = mix;
   pthread_t t;
   return !pthread_create(&t, 0, audio_thread, 0) && !pthread_detach(t);
+}
+void plat_audio_stats(int *done, int *failed) {
+  *done = __atomic_load_n(&audio_done, __ATOMIC_RELAXED);
+  *failed = __atomic_load_n(&audio_failed, __ATOMIC_RELAXED);
 }
 void plat_audio_wake(void) {
   pthread_mutex_lock(&audio_lock);
