@@ -134,6 +134,12 @@ pixel, as the page does, at most 64; items that rotate spin, and powered shapes 
 game, a camera inside a building, in a room whose BSP leaf sees none of the building's box faces, draws only that
 building and the objects wholly inside its box: no terrain, sky or neighbouring buildings poking through the walls.
 
+Notes, the button at the view's lower right, opens the web app's note box for the open model or map. A note is saved
+when the box loses focus (a click elsewhere, Esc, another model or map, or closing the app; the page also saves after
+a pause in typing), to the shared `notes.json` with the same page and subject as the web app (`models/t1` and the
+model's library name, `/maps/t1/` and the map's id), so either app shows it. An emptied note is removed. The box
+types and deletes at the end only (no caret to move or text to select), and a long note shows its last lines.
+
 A planet that asks for a lens flare gets the page's: `lensflare.dml`'s six bitmaps, eleven times over, strung from the sun through
 the view's centre and a wash of the sun's colour, fading as the sun leaves the centre, gone while a placed object or
 the terrain stands in front. The mission's rain or snow (its first `Snowfall`, when it shows) falls in a box around
@@ -191,12 +197,13 @@ all; then the Info tab, an OBJ export, a walk (mouse look, W, E, the wheel, Esc,
 library it types a model search, clicks a result, types a texture search, clicks a thumbnail, applies it, checks undo
 and redo and a texture copy transform, scrolls the list; then Similar size and hue, width ranges, a tag edit with undo
 and redo, and moving, renaming and deleting a family; steps Next through every model; and rescans with the progress
-screen forced on (saved as `busy.png`). Self-tests touch settings
-only with `--settings`, and refuse to edit tags or families unless `SKINNER_DATA_DIR` names a scratch folder.
+screen forced on (saved as `busy.png`); then opens a map from the Maps list, and types, saves and empties a note
+(`notes-window.png`). Self-tests touch settings
+only with `--settings`, and refuse to edit tags, families or notes unless `SKINNER_DATA_DIR` names a scratch folder.
 
 ## Not ported yet
 
-Other games' importers and catalogs, the Sky, Weather and Terrain lists' other games (and weather layers), notes, and
+Other games' importers and catalogs, the Sky, Weather and Terrain lists' other games (and weather layers), and
 Linux/macOS windowing (the window and GL layer is Win32 only).
 A classic bitmap's palette comes from its volume's world, not from the mission that uses it
 (only the map importer knows that). Against the 1.40 PNGs of the same names it gives the same colours for every
