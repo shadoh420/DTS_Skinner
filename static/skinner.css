@@ -100,6 +100,10 @@ details button { margin-top:7px; }
 .warnings:empty { display:none; }
 #loadedTexturesList { padding-left:16px; font-size:12px; overflow-wrap:anywhere; }
 #textureDetails { min-height:17px; }
+.playback { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
+.playback #clipSelect { flex:1 1 140px; } .playback #clipTime { flex:1 1 100%; } .playback #clipVolume { width:70px; }
+.playback .hint { margin:0; }
+.clip-bar { flex:1 1 100%; height:3px; background:#2a3a44; } #clipBar { height:3px; background:#4a90b8; transform:scaleX(0); transform-origin:0 0; will-change:transform; }
 code { font-size:11px; color:#a6d3c7; }
 .sr-only { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
 @media(max-width:1050px) { .workspace { grid-template-columns:205px minmax(270px,1fr) 255px; } .panel { padding:12px; } .texture-preview { height:160px; } .viewport-toolbar { gap:5px; top:8px; left:8px; right:8px; } .viewport-toolbar button,.viewport-toolbar select { padding:4px 6px; } }

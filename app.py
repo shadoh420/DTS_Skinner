@@ -1788,6 +1788,56 @@ def export_glb(model_name):
     except (OSError, ValueError, KeyError, TypeError) as exc:
         return jsonify(error=str(exc)), 422
 
+# Models page playback: a T1-family model's baked clips, the caches the GLB export reads (tools/animate_t1.py).
+# ?list=1 gives each clip's name, loop and duration; without it the cache goes out as stored, gzipped JSON.
+_clip_lists = {}
+
+
+@app.route("/model_anim/<model_name>")
+def model_anim(model_name):
+    if ".." in model_name or "/" in model_name or "\\" in model_name: abort(400)
+    game = selected_game()
+    cache = app_local_data_dir / 'animations' / game / (model_name + '.json.gz')
+    if game not in ('t1', 'ta', 'tv', 'ss', *T1_MODS) or not cache.is_file():  # a static model: nothing to list
+        return jsonify(clips=[]) if request.args.get('list') else (jsonify(error='No animation for this model.'), 404)
+    if request.args.get('list'):
+        key = (str(cache), cache.stat().st_mtime_ns)
+        if key not in _clip_lists:
+            with gzip.open(cache, 'rt', encoding='utf-8') as stream:
+                clips = json.load(stream).get('animation_clips', [])
+            _clip_lists[key] = [dict(name=c['name'], loop=bool(c.get('loop')), duration=c.get('duration', 0)) for c in clips]
+        return jsonify(clips=_clip_lists[key])
+    response = send_file(cache, mimetype='application/json')
+    response.headers['Content-Encoding'] = 'gzip'
+    return response
+
+
+# Weapon sounds, imported from the user's own Tribes folder (tools/import_t1_sounds.py); none ship with Skinner.
+@app.route('/import_t1_sounds', methods=['POST'])
+def import_t1_sounds_route():
+    if foreign_request():
+        return jsonify(error='Import must be started from this Skinner window.'), 403
+    if not request.is_json or request.content_length is None or request.content_length > 8192:
+        return jsonify(error='Expected a small JSON import request.'), 400
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or not isinstance(payload.get('path'), str) or not payload['path'].strip():
+        return jsonify(error='Enter your local Tribes folder.'), 400
+    if not import_lock.acquire(blocking=False):
+        return jsonify(error='Another import is running. Wait for it to finish.'), 409
+    from tools.import_t1_sounds import import_t1_sounds
+    try:
+        return jsonify(import_t1_sounds(payload['path'].strip(), local_data_dir / 't1-sounds'))
+    except (OSError, ValueError) as exc:
+        return jsonify(error=str(exc)), 422
+    finally:
+        import_lock.release()
+
+
+@app.route('/t1-sound-data/<path:filename>')
+def t1_sound_data(filename):
+    return send_from_directory(local_data_dir / 't1-sounds', filename)
+
+
 @app.route("/model_json/<model_name>")
 def get_model_json(model_name):
     if ".." in model_name or "/" in model_name or "\\" in model_name: abort(400)

@@ -10,8 +10,14 @@ orientation affects the preview; exports retain source coordinates.
 Use **Download GLB + animations** to export embedded PNG textures and named
 geometry animation clips. OBJ/MTL ZIP remains available. Applied material-slot
 edits affect both formats. Import the GLB into an application supporting glTF 2.0
-morph-target animation and select an animation clip. The Skinner viewport remains
-a static preview.
+morph-target animation and select an animation clip.
+
+The Models page plays T1-family clips in the viewport from the same caches (Model
+details: sequence, play/pause, restart, speed, timeline). Weapon sounds play with
+their sequences once **Import weapon sounds** has read your Tribes folder: the
+install's scripts say which sound each weapon state plays, and only those files are
+copied into local data (tools/import_t1_sounds.py). The native app does the same
+from its library folder, with no import step.
 
 GLB stores baked vertex motion, including source node/cel motion and supported
 object visibility, rather than an editable skeleton. Large clip collections use

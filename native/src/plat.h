@@ -54,6 +54,10 @@ void plat_post_wheel(float notches, int x, int y);
 void plat_post_close(void);
 void plat_post_char(int ch);                // WM_CHAR, as typed text arrives
 const char *plat_dropped(void);             // path of the last EV_DROP
+// Sound out: stereo 16-bit at rate Hz on the default device, fed from a thread of its own by mix, which fills frames
+// and returns 0 when nothing plays; the thread then sleeps until plat_audio_wake. 0: no device.
+int plat_audio_start(int rate, int (*mix)(short *out, int frames));
+void plat_audio_wake(void);
 void plat_exit(int code) __attribute__((__noreturn__));  // exit with this exact process exit code
 
 #ifdef __cplusplus

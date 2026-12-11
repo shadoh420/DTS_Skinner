@@ -19,6 +19,8 @@
 #include <fcntl.h>
 #include <functional>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -34,6 +36,7 @@
 #include "plat.h"
 #include "third_party/stb/stb_image.h"  // Cosmopolitan's own stb (build.sh compiles it from the Cosmopolitan tree)
 #include "third_party/stb/stb_image_write.h"
+#include "third_party/stb/stb_vorbis.h"  // .ogg sounds (1.40 installs)
 #include "third_party/zlib/zlib.h"  // in cosmocc's libcosmo (stb's PNG writer uses it too)
 // Cosmopolitan's VGA console font (libc/vga/vga-font-default.c, in libcosmo): ASCII 32-126, 8x13, MSB = left.
 extern "C" const uint8_t _vga_font_default_direct[95][13];
@@ -688,6 +691,8 @@ struct Library {
   std::vector<TexItem> textures;
   std::map<std::string, std::string> by_name;  // lowercased texture file name -> first path
   std::map<std::string, std::string> parts;    // lowercased .dig/.dml name -> first path (DIS interiors' pieces)
+  std::map<std::string, std::vector<std::string>> sounds;  // lowercased .wav/.ogg name -> its paths, in scan order
+  std::vector<std::string> scripts;            // .cs files, in the scan's (sorted) order
   std::vector<std::string> families;           // sorted, distinct
   std::string note;                            // families/tags file problems
   int gen = 0;                                 // bumped when families or tags change, so the lists refilter
@@ -843,6 +848,8 @@ static void scan_library(const std::string &dir) {
   for (auto &p : items) {
     std::string b = base_of(p);
     if (ends_with_ci(b, ".dig") || ends_with_ci(b, ".dml")) n.parts.emplace(lower(b), p);  // what a DIS names
+    if (ends_with_ci(b, ".wav") || ends_with_ci(b, ".ogg")) n.sounds[lower(b)].push_back(p);  // a weapon's sounds
+    if (ends_with_ci(b, ".cs")) n.scripts.push_back(p);                                     // and its wiring
     if (is_model(b)) {
       std::string name = stem_of(p);
       bool dis = ends_with_ci(b, ".dis");
@@ -1335,7 +1342,16 @@ struct View {
   bool loaded = false;
   std::vector<Tex> tex;
   std::vector<float> verts, uvs, norms;
-  double radius = 1;
+  double radius = 1, centre[3] = {0, 0, 0};  // the pose's bounding-sphere centre, taken off every vertex drawn
+  // Animation playback: one sequence baked alone (its own vertex order, uvs and triangles), drawn in the pose's place.
+  struct Anim {
+    int seq = -1;  // in doc.shape.sequences; -1: the still pose
+    dts::Model m;
+    double t = 0, speed = 1;
+    bool playing = false, list_open = false, scrub = false, vol_drag = false;
+    int list_scroll = 0;
+  } anim;
+  Rect r_anim, r_anim_drop, r_scrub, r_vol;  // the strip over the view, its open list, its sliders
   Opts o;
   std::map<std::string, TexXform> drafts;  // texture copy transforms by texture path (skinner.js drafts)
   Filters f;
@@ -1759,7 +1775,9 @@ static std::string loose_text(const std::string &b) {
     else { t += '\n'; if (i + 1 < b.size() && b[i + 1] == '\n') i++; }
   return t;
 }
-static void scan_datablocks(const std::string &raw, std::map<std::string, Datablock> &found) {
+// Each `XxxData name { body };` at a line start, in order: fn(kind, name, body). The importer's blocks end at the first
+// `};`, which can be a field's own (lightColor = { .6, 1, 1 };); balanced: at the `}` that matches the block's `{`.
+template <class Fn> static void each_block(const std::string &raw, Fn fn, bool balanced = false) {
   const std::string text = loose_text(raw);
   size_t ls = 0;
   while (ls < text.size()) {
@@ -1776,8 +1794,20 @@ static void scan_datablocks(const std::string &raw, std::map<std::string, Databl
     std::string name = text.substr(n0, i - n0);
     while (i < text.size() && space_char(text[i])) i++;
     size_t close = i < text.size() && text[i] == '{' ? text.find("};", i + 1) : std::string::npos;
+    if (balanced && close != std::string::npos) {
+      close = std::string::npos;
+      for (size_t j = i, depth = 0; j < text.size(); j++)
+        if (text[j] == '{') depth++;
+        else if (text[j] == '}' && !--depth) { close = j; break; }
+    }
     if (name.empty() || close == std::string::npos) { skip_line(); continue; }
-    std::string body = text.substr(i + 1, close - i - 1);
+    fn(kind, name, text.substr(i + 1, close - i - 1));
+    next_line = text.find('\n', close + 2);  // a match ends mid-line; the next can only start on a later line
+    skip_line();
+  }
+}
+static void scan_datablocks(const std::string &raw, std::map<std::string, Datablock> &found) {
+  each_block(raw, [&](const std::string &, const std::string &name, const std::string &body) {
     for (size_t at = body.find("shapeFile"); at != std::string::npos; at = body.find("shapeFile", at + 1)) {
       size_t j = at + 9;
       while (j < body.size() && space_char(body[j])) j++;
@@ -1851,9 +1881,7 @@ static void scan_datablocks(const std::string &raw, std::map<std::string, Databl
       }
       break;
     }
-    next_line = text.find('\n', close + 2);  // a match ends mid-line; the next can only start on a later line
-    skip_line();
-  }
+  });
 }
 
 // ---- terrain: import_t1_map.lzh_expand, read_terrain_block, read_terrain_index, stitch_terrain ----
@@ -3459,6 +3487,288 @@ static void load_transform() {
   }
 }
 
+// ---- sound: the install's own .wav (PCM) and .ogg (stb_vorbis) files, mixed here, played by plat_audio ----
+struct Sound { std::vector<float> s; int ch = 1, rate = 22050; };
+static std::shared_ptr<const Sound> decode_sound(const std::vector<uint8_t> &b) {
+  auto out = std::make_shared<Sound>();
+  if (b.size() > 4 && !memcmp(b.data(), "OggS", 4)) {
+    short *pcm = nullptr;
+    int n = stb_vorbis_decode_memory(b.data(), (int)b.size(), &out->ch, &out->rate, &pcm);
+    if (n <= 0 || !pcm) return nullptr;
+    out->s.resize((size_t)n * out->ch);
+    for (size_t i = 0; i < out->s.size(); i++) out->s[i] = pcm[i] / 32768.f;
+    free(pcm);
+  } else {  // RIFF WAVE, PCM 8 (unsigned) or 16-bit
+    if (b.size() < 12 || memcmp(b.data(), "RIFF", 4) || memcmp(b.data() + 8, "WAVE", 4)) return nullptr;
+    int bits = 0;
+    for (size_t o = 12; o + 8 <= b.size();) {
+      uint32_t n = b[o + 4] | b[o + 5] << 8 | b[o + 6] << 16 | (uint32_t)b[o + 7] << 24;
+      const uint8_t *d = &b[o + 8];
+      size_t len = std::min<size_t>(n, b.size() - o - 8);
+      if (!memcmp(&b[o], "fmt ", 4) && len >= 16) {
+        if ((d[0] | d[1] << 8) != 1) return nullptr;  // not PCM
+        out->ch = d[2] | d[3] << 8;
+        out->rate = d[4] | d[5] << 8 | d[6] << 16 | d[7] << 24;
+        bits = d[14] | d[15] << 8;
+      } else if (!memcmp(&b[o], "data", 4) && out->ch > 0 && (bits == 8 || bits == 16)) {
+        for (size_t i = 0; i + bits / 8 <= len; i += bits / 8)
+          out->s.push_back(bits == 8 ? (d[i] - 128) / 128.f : (int16_t)(d[i] | d[i + 1] << 8) / 32768.f);
+      }
+      o += 8 + n + (n & 1);
+    }
+  }
+  if (out->ch < 1 || out->ch > 2 || out->rate <= 0 || out->s.size() < (size_t)out->ch) return nullptr;
+  return out;
+}
+static const int AUDIO_RATE = 44100;
+static struct Audio {
+  std::mutex lock;
+  struct Voice { std::shared_ptr<const Sound> snd; double pos; bool loop; };
+  std::vector<Voice> voices;
+  float gain = .6f;
+  bool muted = false;
+  int state = 0;  // 0 not opened, 1 playing out, -1 no device (or a self-test: nothing is heard)
+  int buffers = 0;  // filled by audio_mix (a self-test's check that the device thread runs)
+  std::map<std::string, std::shared_ptr<const Sound>> cache;  // path -> decoded
+} AU;
+// Each voice at its own rate, linearly resampled to AUDIO_RATE, summed and clipped; 0 when none plays.
+static int audio_mix(short *out, int frames) {
+  std::lock_guard<std::mutex> g(AU.lock);
+  if (AU.voices.empty()) return 0;
+  AU.buffers++;
+  std::vector<float> mix((size_t)frames * 2, 0.f);
+  float gain = AU.muted ? 0 : AU.gain;
+  for (auto &v : AU.voices) {
+    const Sound &s = *v.snd;
+    size_t n = s.s.size() / s.ch;
+    double step = (double)s.rate / AUDIO_RATE;
+    for (int i = 0; i < frames && v.snd; i++) {
+      size_t a = (size_t)v.pos, b = a + 1 < n ? a + 1 : v.loop ? 0 : a;
+      float u = (float)(v.pos - a);
+      for (int c = 0; c < 2; c++) {
+        int k = std::min(c, s.ch - 1);
+        mix[i * 2 + c] += gain * (s.s[a * s.ch + k] * (1 - u) + s.s[b * s.ch + k] * u);
+      }
+      if ((v.pos += step) >= n) {
+        if (v.loop) v.pos -= n;  // as the game loops it: the file as it is, end to start
+        else v.snd = nullptr;
+      }
+    }
+  }
+  AU.voices.erase(std::remove_if(AU.voices.begin(), AU.voices.end(), [](auto &v) { return !v.snd; }), AU.voices.end());
+  for (int i = 0; i < frames * 2; i++) out[i] = (short)lrintf(std::max(-1.f, std::min(1.f, mix[i])) * 32767);
+  return 1;
+}
+static bool selftest_mode = false;
+static void sound_stop() { std::lock_guard<std::mutex> g(AU.lock); AU.voices.clear(); }
+static bool sound_play(const std::string &path, bool loop) {
+  std::shared_ptr<const Sound> snd;
+  {
+    std::lock_guard<std::mutex> g(AU.lock);
+    auto it = AU.cache.find(path);
+    if (it != AU.cache.end()) snd = it->second;
+  }
+  if (!snd) {
+    std::vector<uint8_t> b;
+    if (!read_any(path, b) || !(snd = decode_sound(b))) return false;
+    std::lock_guard<std::mutex> g(AU.lock);
+    AU.cache[path] = snd;
+  }
+  // A self-test opens no device, unless SKINNER_AUDIO_TEST asks it to (then it plays muted: the device gets zeros)
+  if (!AU.state) AU.state = (!selftest_mode || getenv("SKINNER_AUDIO_TEST")) && plat_audio_start(AUDIO_RATE, audio_mix) ? 1 : -1;
+  {
+    std::lock_guard<std::mutex> g(AU.lock);
+    AU.voices.push_back({snd, 0, loop});
+  }
+  if (AU.state > 0) plat_audio_wake();
+  return true;
+}
+
+// ---- a weapon's sounds, as the game's scripts wire them (playerInventory.cpp Player::setImageState) ----
+// Entering a state plays its sound and its sequence: activation -> sfxActivate, fire -> sfxFire, reload -> sfxReload,
+// ready -> sfxReady. The spin thread turns while the image is Ready, so spin takes sfxReady (else sfxSpinUp, the
+// chaingun's). A sound loops when its profile's flags have SFX_IS_LOOPING; the file is wavFileName, else the .ogg of
+// the same name (1.40 installs ship those). As the game loads a mod over base: base's scripts, then the model's own
+// mod folder's (later blocks win), and its sound files before base's; other mods' are not read.
+struct SeqSound { std::string block, file, path; bool loop = false; };
+static std::map<std::string, std::map<std::string, SeqSound>> weapon_sounds;  // shape stem -> sequence -> sound
+static std::string weapon_sounds_for = "\n";                                   // the library and mod they were read for
+// The mod folder a library path belongs to: the folder holding its scripts/ folder, else its archive's or file's folder.
+// Compared in one spelling: the scan lists /C/dir/... while an opened model can be C:\dir\...
+static std::string mod_root(const std::string &p) {
+  std::string l = lower(p.substr(0, p.find('|')));
+  for (auto &c : l) if (c == '\\') c = '/';
+  if (l.size() > 1 && l[1] == ':') l = "/" + l.substr(0, 1) + l.substr(2);
+  if (size_t at = l.find("/scripts/"); at != std::string::npos) return l.substr(0, at);
+  size_t i = l.rfind('/');
+  return i == std::string::npos ? "" : l.substr(0, i);
+}
+static std::string base_root(const std::string &mod) {  // the install's base folder beside a mod folder
+  size_t i = last_sep(mod);
+  return (i == std::string::npos ? "" : mod.substr(0, i + 1)) + "base";
+}
+static std::string block_field(const std::string &body, const char *key) {   // key = value; (quotes dropped), case ignored
+  std::string lb = lower(body), k = lower(key);
+  for (size_t at = lb.find(k); at != std::string::npos; at = lb.find(k, at + 1)) {
+    if (at && word_char(lb[at - 1])) continue;
+    size_t j = at + k.size();
+    while (j < lb.size() && space_char(lb[j])) j++;
+    if (j >= lb.size() || lb[j] != '=') continue;
+    j++;
+    while (j < lb.size() && space_char(lb[j])) j++;
+    size_t e = lb.find(';', j);
+    if (e == std::string::npos) return "";
+    std::string v = body.substr(j, e - j);
+    while (!v.empty() && space_char(v.back())) v.pop_back();
+    if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+    return v;
+  }
+  return "";
+}
+static void read_weapon_sounds(const std::string &mod) {
+  if (weapon_sounds_for == L.dir + "|" + mod) return;
+  weapon_sounds_for = L.dir + "|" + mod;
+  weapon_sounds.clear();
+  double t0 = plat_time();
+  std::map<std::string, std::map<std::string, std::string>> images, sounds;  // name -> fields
+  std::set<std::string> looping;                                              // profiles
+  const std::string base = base_root(mod);
+  std::vector<std::string> scripts;
+  for (const std::string &root : {base, mod})
+    for (auto &p : L.scripts)
+      if (mod_root(p) == root && (root == base || mod != base)) scripts.push_back(p);
+  for (auto &p : scripts) {
+    std::vector<uint8_t> b;
+    if (!read_any(p, b)) continue;
+    each_block(std::string(b.begin(), b.end()), [&](const std::string &kind, const std::string &name, const std::string &body) {
+      std::string k = lower(kind), n = lower(name);
+      if (k == "itemimagedata") {
+        auto &f = images[n];
+        f.clear();
+        for (const char *key : {"shapeFile", "sfxActivate", "sfxFire", "sfxReload", "sfxReady", "sfxSpinUp"}) f[key] = block_field(body, key);
+      } else if (k == "sounddata") {
+        sounds[n] = {{"file", block_field(body, "wavFileName")}, {"profile", lower(block_field(body, "profile"))}};
+      } else if (k == "soundprofiledata") {
+        if (lower(block_field(body, "flags")).find("sfx_is_looping") != std::string::npos) looping.insert(n);
+        else looping.erase(n);
+      }
+    }, true);
+  }
+  for (auto &[image, f] : images) {
+    std::string shape = lower(path_stem(f["shapeFile"]));
+    if (shape.empty()) continue;
+    auto sound = [&](const std::string &field) {
+      SeqSound s;
+      std::string id = lower(f[field]);
+      auto it = sounds.find(id);
+      if (id.empty() || it == sounds.end() || it->second["file"].empty()) return s;
+      s.block = f[field];
+      s.file = it->second["file"];
+      s.loop = looping.count(it->second["profile"]) > 0;
+      auto at = L.sounds.find(lower(s.file));
+      if (at == L.sounds.end()) at = L.sounds.find(lower(path_stem(s.file)) + ".ogg");
+      if (at != L.sounds.end())  // the mod's own file, else base's, else the first found
+        for (const std::string &root : {mod, base, std::string()})
+          for (auto &p : at->second)
+            if (s.path.empty() && (root.empty() || mod_root(p) == root)) s.path = p;
+      return s;
+    };
+    std::map<std::string, SeqSound> by_seq;
+    for (auto [seq, field] : {std::pair{"activation", "sfxActivate"}, {"fire", "sfxFire"}, {"reload", "sfxReload"}, {"ready", "sfxReady"}})
+      if (SeqSound s = sound(field); !s.file.empty()) by_seq[seq] = s;
+    if (SeqSound s = sound("sfxReady"); !s.file.empty()) by_seq["spin"] = s;
+    else if (SeqSound u = sound("sfxSpinUp"); !u.file.empty()) by_seq["spin"] = u;
+    if (!by_seq.empty() && !weapon_sounds.count(shape)) weapon_sounds[shape] = by_seq;  // the first image for a shape
+  }
+  if (selftest_mode) printf("weapon sounds: %zu scripts under %s read in %.0f ms\n", scripts.size(), mod.c_str(), (plat_time() - t0) * 1000);
+}
+static const SeqSound *seq_sound(const std::string &seq) {
+  if (V.doc.interior || V.doc.path.empty()) return nullptr;
+  read_weapon_sounds(mod_root(V.doc.path));
+  auto it = weapon_sounds.find(lower(path_stem(base_of(V.doc.path))));
+  if (it == weapon_sounds.end()) return nullptr;
+  auto s = it->second.find(lower(seq));
+  return s == it->second.end() || s->second.path.empty() ? nullptr : &s->second;
+}
+
+// ---- animation playback: a sequence baked alone (dts::animated, as the GLB export bakes it), sampled each frame ----
+static std::string seq_name(int i) { return i < 0 || i >= (int)V.doc.shape.sequences.size() ? "" : V.doc.shape.name(V.doc.shape.sequences[i].name); }
+static const dts::Model &shown() { return V.anim.seq >= 0 ? V.anim.m : V.doc.pose; }
+static void anim_pose() {  // the frame at t, linear between the baked samples; normals follow it
+  const dts::Clip &c = V.anim.m.clips[0];
+  size_t b = std::upper_bound(c.times.begin(), c.times.end(), (float)V.anim.t) - c.times.begin();
+  size_t a = b ? b - 1 : 0;
+  b = std::min(b, c.frames.size() - 1);
+  double u = b > a && c.times[b] > c.times[a] ? (V.anim.t - c.times[a]) / (c.times[b] - c.times[a]) : 0;
+  u = std::max(0.0, std::min(1.0, u));
+  const auto &fa = c.frames[a], &fb = c.frames[b];
+  V.verts.resize(fa.size());
+  for (size_t i = 0; i < fa.size(); i++) V.verts[i] = (float)(fa[i] + (fb[i] - fa[i]) * u - V.centre[i % 3]);
+  V.norms = vertex_normals(V.verts, V.anim.m.indices);
+}
+static void anim_sound_start() {  // the state's sound, as entering the state plays it
+  sound_stop();
+  if (const SeqSound *s = seq_sound(seq_name(V.anim.seq))) sound_play(s->path, s->loop);
+}
+static void anim_still() {  // back to the preview pose
+  sound_stop();
+  V.anim.seq = -1;
+  V.anim.playing = false;
+  V.anim.m = dts::Model();
+  const auto &p = V.doc.pose.vertices;
+  V.verts.resize(p.size());
+  for (size_t i = 0; i < p.size(); i++) V.verts[i] = (float)(p[i] - V.centre[i % 3]);
+  V.uvs.assign(V.doc.pose.uvs.begin(), V.doc.pose.uvs.end());
+  V.norms = vertex_normals(V.verts, V.doc.pose.indices);
+}
+static void anim_select(int seq) {  // pick a sequence and play it from the start
+  if (seq < 0 || V.doc.interior) { anim_still(); return; }
+  std::string name = seq_name(seq);
+  dts::Model m;
+  try {
+    m = dts::animated(V.doc.shape, V.doc.pose, name);
+  } catch (const std::exception &e) {
+    V.status = name + ": " + e.what();
+    anim_still();
+    return;
+  }
+  if (m.clips.empty() || m.clips[0].frames.empty()) {
+    V.status = name + ": " + (m.unsupported.empty() ? std::string("nothing to play") : m.unsupported[0]);
+    anim_still();
+    return;
+  }
+  V.anim.seq = seq;
+  V.anim.m = std::move(m);
+  V.uvs.assign(V.anim.m.uvs.begin(), V.anim.m.uvs.end());
+  V.anim.t = 0;
+  V.anim.playing = true;
+  anim_pose();
+  anim_sound_start();
+}
+static void anim_tick(double dt) {
+  if (V.anim.seq < 0 || !V.anim.playing) return;
+  const dts::Clip &c = V.anim.m.clips[0];
+  V.anim.t += dt * V.anim.speed;
+  if (V.anim.t >= c.duration) {
+    if (c.loop && c.duration > 0) V.anim.t = fmod(V.anim.t, c.duration);
+    else {  // a one-shot sequence stops on its last frame; a looping sound stops with it, a one-shot plays out
+      V.anim.t = c.duration;
+      V.anim.playing = false;
+      std::lock_guard<std::mutex> g(AU.lock);
+      AU.voices.erase(std::remove_if(AU.voices.begin(), AU.voices.end(), [](auto &v) { return v.loop; }), AU.voices.end());
+    }
+  }
+  anim_pose();
+}
+static void anim_toggle() {  // pause stops the sound; play resumes, restarting from the top when it had ended
+  if (V.anim.seq < 0) return;
+  if (V.anim.playing) { V.anim.playing = false; sound_stop(); return; }
+  if (V.anim.t >= V.anim.m.clips[0].duration) V.anim.t = 0;
+  V.anim.playing = true;
+  if (V.anim.t == 0) anim_sound_start();
+  else if (const SeqSound *s = seq_sound(seq_name(V.anim.seq)); s && s->loop) { sound_stop(); sound_play(s->path, true); }
+}
+
 static bool open_model(const std::string &path, const std::string &texdir) {
   try {
     load_doc(V.doc, path, texdir);
@@ -3479,10 +3789,9 @@ static bool open_model(const std::string &path, const std::string &texdir) {
     r2 = std::max(r2, dx * dx + dy * dy + dz * dz);
   }
   V.radius = std::max(sqrt(r2), 0.001);
-  V.verts.resize(p.size());
-  for (size_t i = 0; i < p.size(); i++) V.verts[i] = (float)(p[i] - c[i % 3]);
-  V.uvs.assign(V.doc.pose.uvs.begin(), V.doc.pose.uvs.end());
-  V.norms = vertex_normals(V.verts, V.doc.pose.indices);
+  for (int k = 0; k < 3; k++) V.centre[k] = c[k];
+  V.anim.list_open = false;
+  anim_still();
   V.slot = 0;
   V.slot_scroll = 0;
   V.loaded = true;
@@ -3533,7 +3842,7 @@ static void restore(const Snap &s) {
   V.drafts = s.drafts;
   V.f = s.f;
   V.o = s.o;
-  if (s.path.empty()) { V.loaded = false; return; }
+  if (s.path.empty()) { V.loaded = false; sound_stop(); return; }
   if (!V.loaded || s.path != V.doc.path) {
     std::string texdir = V.doc.texdir;
     if (!open_model(s.path, texdir)) return;
@@ -3850,7 +4159,6 @@ static void refilter() {  // skinner.js filterCatalog and filterSkins
 }
 
 // ---- editing the shared data files (texture-tags.json, model-families.json), as app.py does ----
-static bool selftest_mode = false;
 static bool write_data_file(const std::string &dir, const char *name, const J &root, std::string &err) {  // write_json_atomic
   std::string dumped, path = dir + "/" + name;
   jdump(root, dumped, false);
@@ -4208,6 +4516,7 @@ static void start_walk() {
   walk_start = snap();
   V.dist = std::max(V.dist, .01);
   V.o.turn = false;
+  if (V.anim.playing) anim_toggle();  // walking hides the strip: the sequence pauses, its sound stops
   V.walking = true;
   V.keys.clear();
   V.keys[KEY_BACKQUOTE] = true;  // the toggle key's auto-repeat must not end the walk at once
@@ -5045,6 +5354,8 @@ static void map_move(double dt) {  // viewer.js: W/S along the view, A/D across 
 static void stop_walk();
 static bool open_map(const std::string &path) {
   stop_walk();
+  V.anim.playing = false;  // the model's sequence and its sound stop under the map
+  sound_stop();
   free_map();
   busy_start();
   double t0 = plat_time();
@@ -5856,7 +6167,8 @@ static void draw_scene(int h) {
       glEnable(GL_ALPHA_TEST);
       glAlphaFunc(GL_GREATER, .02f);
     }
-    for (const auto &g : V.doc.pose.groups) {
+    const dts::Model &m = shown();  // the pose, or the playing sequence's own triangles
+    for (const auto &g : m.groups) {
       if (g.material < 0 || g.material >= (int)V.tex.size()) continue;
       const Tex &t = V.tex[g.material];
       if (t.alpha != (pass == 1)) continue;
@@ -5866,12 +6178,12 @@ static void draw_scene(int h) {
         else glDisable(GL_TEXTURE_2D);
         if (t.missing) glColor4ub(0xcc, 0, 0xcc, 255); else glColor4ub(0x99, 0x99, 0x99, 255);
       }
-      if (!pass) { glDrawElements(GL_TRIANGLES, g.count, GL_UNSIGNED_INT, V.doc.pose.indices.data() + g.start); continue; }
+      if (!pass) { glDrawElements(GL_TRIANGLES, g.count, GL_UNSIGNED_INT, m.indices.data() + g.start); continue; }
       // three.js r149 renderObject: a transparent DoubleSide material draws its back faces, then its front faces
       glEnable(GL_CULL_FACE);
       for (GLenum cull : {GL_FRONT, GL_BACK}) {
         glCullFace(cull);
-        glDrawElements(GL_TRIANGLES, g.count, GL_UNSIGNED_INT, V.doc.pose.indices.data() + g.start);
+        glDrawElements(GL_TRIANGLES, g.count, GL_UNSIGNED_INT, m.indices.data() + g.start);
       }
       glDisable(GL_CULL_FACE);
     }
@@ -6356,7 +6668,19 @@ static void draw_info_panel(int x, int y, int w, int h) {
   text(x, y, std::to_string(m.vertices.size() / 3) + " vertices, " + std::to_string(m.indices.size() / 3) + " triangles", 0x9fb0bb, w);
   y += 20;
   text(x, y, std::to_string(V.doc.names.size()) + " slots, " + std::to_string(V.doc.shape.sequences.size()) + " sequences", 0x9fb0bb, w);
-  y += 28;
+  y += 20;
+  const size_t shown_seqs = V.doc.shape.sequences.size() > 9 ? 8 : V.doc.shape.sequences.size();  // an armor has dozens
+  for (size_t i = 0; i < shown_seqs && !V.doc.interior; i++, y += 18) {  // each with its sound
+    const SeqSound *s = seq_sound(seq_name((int)i));
+    char d[32];
+    snprintf(d, sizeof d, " %.3f s%s", V.doc.shape.sequences[i].duration, V.doc.shape.sequences[i].cyclic ? " loop" : "");
+    text(x + 8, y, seq_name((int)i) + d + (s ? " - " + base_of(s->path) + (s->loop ? " (looping)" : "") : ""), 0x9fb0bb, w - 8);
+  }
+  if (shown_seqs < V.doc.shape.sequences.size() && !V.doc.interior) {
+    text(x + 8, y, "+" + std::to_string(V.doc.shape.sequences.size() - shown_seqs) + " more (the playback list has all)", 0x6b7880, w - 8);
+    y += 18;
+  }
+  y += 8;
   text(x, y, "Texture inventory", 0x8fd3ff, w);
   y += 22;
   std::vector<std::pair<std::string, bool>> inv;
@@ -6692,6 +7016,82 @@ static void draw_notes(int h) {
   else for (size_t i = first; i < lines.size(); i++) text(tx + 6, ty + 6 + (int)(i - first) * LINE, lines[i], 0xeeeef8, tw - 12);
   text(tx, ty + bh + 6, V.note_status, 0x9fa0aa, tw);
 }
+// The playback strip over the bottom of the 3D view, above the hint: the sequence (a list that opens upward), play or
+// pause, restart, speed, the timeline, sound on or off and its volume. Shown for a shape with sequences.
+static const double ANIM_SPEEDS[4] = {.25, .5, 1, 2};
+static void anim_scrub_to(int mx) {
+  if (V.anim.seq < 0) return;
+  const Rect &r = V.r_scrub;
+  V.anim.t = std::max(0.0, std::min(1.0, (mx - r.x - 6) / std::max(1.0, r.w - 12.0))) * V.anim.m.clips[0].duration;
+  anim_pose();
+}
+static void volume_to(int mx) {
+  std::lock_guard<std::mutex> g(AU.lock);
+  AU.gain = (float)std::max(0.0, std::min(1.0, (mx - V.r_vol.x - 6) / std::max(1.0, V.r_vol.w - 12.0)));
+}
+static void draw_anim_bar(int h) {
+  if (!V.loaded || M.on || V.walking || V.doc.interior || V.doc.shape.sequences.empty()) { V.anim.list_open = false; return; }
+  // two rows left of the Notes button: the controls, then the timeline under them
+  const int bh = 60, x0 = V.view.x + 6, y = h - 20 - bh - 6, bw = std::min(V.view.w - 12 - 90 - 12, 760);
+  if (bw < 490) return;
+  V.r_anim = {x0, y, bw, bh};
+  rect(x0, y, bw, bh, 0x0c1216);
+  int x = x0 + 2, by = y + 2, b = 28;
+  const int n = (int)V.doc.shape.sequences.size(), rows = std::min(n + 1, 9);
+  Rect drop = {x, y - rows * ROW - 2, 170, rows * ROW};
+  std::string label = V.anim.seq < 0 ? "Still pose" : seq_name(V.anim.seq);
+  if (button(x, by, 170, b, label, true, "Animation sequence", V.anim.list_open ? 2 : 1)) V.anim.list_open = !V.anim.list_open;
+  bool open = V.anim.list_open;  // drawn (and its rect kept for the mousedown test) the frame it opens
+  if (open) V.r_anim_drop = drop;
+  x += 174;
+  bool has = V.anim.seq >= 0;
+  if (button(x, by, 56, b, V.anim.playing ? "Pause" : "Play", has)) anim_toggle();
+  x += 60;
+  if (button(x, by, 72, b, "Restart", has)) { V.anim.t = 0; V.anim.playing = true; anim_pose(); anim_sound_start(); }
+  x += 76;
+  char sp[16];
+  snprintf(sp, sizeof sp, "%gx", V.anim.speed);
+  if (button(x, by, 52, b, sp, true, "Playback speed")) {
+    int i = 0;
+    while (i < 3 && ANIM_SPEEDS[i] != V.anim.speed) i++;
+    V.anim.speed = ANIM_SPEEDS[(i + 1) % 4];
+  }
+  // Sound: on or off, and the volume; the right end of the first row
+  int vx = x0 + bw - 2 - 64, sx = vx - 4 - 60;
+  bool muted;
+  float gain;
+  { std::lock_guard<std::mutex> g(AU.lock); muted = AU.muted; gain = AU.gain; }
+  const SeqSound *snd = has ? seq_sound(seq_name(V.anim.seq)) : nullptr;
+  static std::string tip_text;  // V.tip keeps the pointer past this frame
+  tip_text = snd ? "This sequence plays " + snd->block + " (" + base_of(snd->path) + (snd->loop ? ", looping)" : ")") : "No sound for this sequence in the game's scripts";
+  if (button(sx, by, 60, b, muted ? "Muted" : "Sound", true, tip_text.c_str())) { std::lock_guard<std::mutex> g(AU.lock); AU.muted = !AU.muted; }
+  V.r_vol = {vx, by, 64, b};
+  rect(vx, by + b / 2 - 2, 64, 4, 0x2a3a44);
+  rect(vx + (int)lround(gain * 52), by + 4, 12, b - 8, V.anim.vol_drag ? 0x6fa8c8 : 0x4a90b8);
+  if (inside(V.mouse_x, V.mouse_y, vx, by, 64, b)) V.tip = "Volume";
+  // the timeline and its time, the second row
+  int ty = by + b + 2, tw = 136, rx = x0 + 2, rw = bw - 4 - tw;
+  if (has) {
+    const dts::Clip &c = V.anim.m.clips[0];
+    V.r_scrub = {rx, ty, rw, b};
+    rect(rx + 6, ty + b / 2 - 2, rw - 12, 4, 0x2a3a44);
+    double f = c.duration > 0 ? V.anim.t / c.duration : 0;
+    rect(rx + (int)lround(f * (rw - 12)), ty + 4, 12, b - 8, V.anim.scrub ? 0x6fa8c8 : 0x4a90b8);
+    char tt[48];
+    snprintf(tt, sizeof tt, "%.3f / %.3f s", V.anim.t, c.duration);
+    text(rx + rw + 4, ty + (b - GLYPH) / 2, tt, 0x9fb0bb, tw);
+  } else text(rx + 6, ty + (b - GLYPH) / 2, std::to_string(n) + " sequences: pick one to play it", 0x9fb0bb, bw - 12);
+  if (!open) return;
+  rect(drop.x - 1, drop.y - 1, drop.w + 2, drop.h + 2, 0x4a7088);
+  int pick = list(drop.x, drop.y, drop.w, drop.h, n + 1, V.anim.list_scroll, ROW, [&](int i, int rx2, int ry) {
+    if (inside(V.mouse_x, V.mouse_y, rx2, ry, drop.w, ROW)) rect(rx2, ry, drop.w, ROW, 0x2f4655);
+    std::string s = i ? seq_name(i - 1) : "Still pose";
+    if (i && V.doc.shape.sequences[i - 1].cyclic) s += " (loop)";
+    row_text(rx2, ry, drop.w, s, 0xe8eef2, i - 1 == V.anim.seq);
+  });
+  if (pick >= 0) { V.anim.list_open = false; anim_select(pick - 1); }
+}
+
 static void draw_ui(int w, int h) {
   V.buttons.clear();  // only the buttons this frame draws
   glViewport(0, 0, w, h);
@@ -6703,9 +7103,11 @@ static void draw_ui(int w, int h) {
   V.boxes.clear();  // a hidden tab's boxes take no focus
   V.r_fov = Rect();  // nor does its slider
   V.r_drop = Rect();
+  V.r_anim = V.r_anim_drop = V.r_scrub = V.r_vol = Rect();
   V.tip = nullptr;
   if (!V.full) { draw_left(h); draw_right(w, h); }
   draw_notes(h);
+  draw_anim_bar(h);
   // skinner.js navigationHint, over the 3D view
   char speed[32];
   snprintf(speed, sizeof speed, "%.2f", V.o.speed);
@@ -7054,6 +7456,8 @@ static int run(int argc, char **argv) {
     if (l) settings_file = std::string(l) + "/DTS-Skinner/native-settings.ini";
   }
   selftest_mode = !selftest.empty();
+  if (selftest_mode) setvbuf(stdout, nullptr, _IOLBF, 0);  // a crash keeps every check printed before it
+  if (selftest_mode && getenv("SKINNER_AUDIO_TEST")) AU.muted = true;  // the device is opened, but nothing is heard
   load_settings(settings_file);
   apply_view_settings();
   if (!selftest.empty()) printf("view settings: fov %d, background %s\n", V.o.fov, field_value(F_BG).c_str());
@@ -7147,6 +7551,8 @@ static int run(int argc, char **argv) {
   int walk_left = -1, fov_start = 0, map_step = 0, map_phase = 0, rpg_npcs = 0;
   size_t steps_before = 0;
   bool light_before = false;
+  int anim_probe = -1;              // the sequence under test
+  std::vector<float> anim_verts;    // the view's vertices a few frames before
   std::vector<unsigned char> npc_view;  // the view with NPCs shown, against the view with them hidden
   auto view_pixels = [&] {              // the 3D view just drawn, RGBA
     std::vector<unsigned char> px((size_t)V.view.w * V.view.h * 4);
@@ -7169,10 +7575,12 @@ static int run(int argc, char **argv) {
     PlatEvent e;
     bool any = false, spinning = V.o.turn && V.loaded && !M.on, tip_due = V.tip && plat_time() - V.tip_since < .6;  // keep drawing until the tip shows
     bool flying = M.on && !V.focus && map_moving(), alive = map_alive();
-    bool animating = spinning || V.walking || tip_due || flying || alive;
+    bool playing = V.anim.playing && V.loaded && !M.on;
+    bool animating = spinning || V.walking || tip_due || flying || alive || playing;
     if (animating && selftest.empty()) pace_60(pace);  // turntable and walking redraw continuously: 60 fps on a shared PC
     double now = plat_time(), dt = std::min(std::max(now - last_frame, 0.0), .1);
     if (spinning) V.o.rot[1] += dt * .4;  // skinner.js: rotation.y += delta * .4
+    if (playing) anim_tick(selftest.empty() ? dt : 1 / 60.0);  // a self-test steps 1/60 s a frame, so its checks repeat
     if (V.walking) { move_camera(dt); plat_walk(1, V.view.cx(), V.view.cy()); }  // the hold point follows a resize
     if (flying) map_move(dt);
     if (M.on) {  // a self-test holds the clock at 30 s (clips that stop are at their end), so its captures repeat
@@ -7187,7 +7595,8 @@ static int run(int argc, char **argv) {
       plat_size(&w, &h);
       layout(w, h);
       auto over = [&](const Rect &r) { return inside(e.x, e.y, r.x, r.y, r.w, r.h); };
-      bool in_view = over(V.view) && !over(V.r_notes) && !over(V.r_note_panel);  // the Notes button and box sit over the view
+      bool in_view = over(V.view) && !over(V.r_notes) && !over(V.r_note_panel)  // the Notes button and box sit over the view,
+                     && !over(V.r_anim) && !over(V.r_anim_drop);                 // and so do the playback strip and its list
       bool typing = V.focus != 0;
       switch (e.type) {
         case EV_QUIT: run = false; break;
@@ -7196,6 +7605,7 @@ static int run(int argc, char **argv) {
           if (V.walking) break;  // the pointer is captured: clicks reach no panel
           V.mouse_x = e.x; V.mouse_y = e.y;
           if (V.preset_open && !over(V.r_drop) && !over(V.r_preset)) V.preset_open = false;  // as a <select>: the click goes on
+          if (V.anim.list_open && !over(V.r_anim_drop) && !over({V.r_anim.x, V.r_anim.y, 204, V.r_anim.h})) V.anim.list_open = false;
           // Focus moves at the click itself, so text typed before the next frame lands in the box clicked.
           {
             int nf = 0;
@@ -7212,11 +7622,20 @@ static int run(int argc, char **argv) {
             V.fov_drag = true;
             V.fov_before = V.o.fov;
             fov_from_slider(e.x);
+          } else if (e.button == 0 && over(V.r_scrub) && !over(V.r_anim_drop)) {  // scrubbing pauses, silently
+            V.anim.scrub = true;
+            V.anim.playing = false;
+            sound_stop();
+            anim_scrub_to(e.x);
+          } else if (e.button == 0 && over(V.r_vol)) {
+            V.anim.vol_drag = true;
+            volume_to(e.x);
           } else if (!in_view) { if (e.button == 0) { V.click_x = e.x; V.click_y = e.y; } }
           else { V.drag = e.button; V.last_x = e.x; V.last_y = e.y; }
           break;
         case EV_MOUSEUP:
           V.drag = -1;
+          V.anim.scrub = V.anim.vol_drag = false;
           if (V.fov_drag) {  // the range input's change event: one "Field of view" step from the drag's start
             V.fov_drag = false;
             Opts o = V.o;
@@ -7228,6 +7647,8 @@ static int run(int argc, char **argv) {
           moves++;
           if (V.walking) { look(e.x - V.view.cx(), e.y - V.view.cy()); break; }  // a delta from the hold point
           if (V.fov_drag) fov_from_slider(e.x);  // the range input's input event: live, not recorded
+          if (V.anim.scrub) anim_scrub_to(e.x);
+          if (V.anim.vol_drag) volume_to(e.x);
           int dx = e.x - V.last_x, dy = e.y - V.last_y;
           V.mouse_x = V.last_x = e.x; V.mouse_y = V.last_y = e.y;
           if (M.on) { if (V.drag >= 0) map_look(dx, dy); break; }  // the map page: any drag looks
@@ -8002,6 +8423,100 @@ static int run(int argc, char **argv) {
         click(V.r_light);
       } else if (frame == 88) {
         check(!V.preset_open && V.o.light != light_before, "a click outside the list closes it and reaches the widget there");
+        read_weapon_sounds(mod_root(V.doc.path));  // prints which scripts it read (base's, then the model's mod's)
+        if (V.doc.shape.sequences.empty() || V.doc.interior) plat_post_close();
+        else {  // playback: the strip over the view, its list, play, pause, scrub, a one-shot to its end, back to still
+          for (auto &[shape, seqs] : weapon_sounds)
+            for (auto &[seq, s] : seqs) printf("sound: %s %s %s %s%s\n", shape.c_str(), seq.c_str(), s.block.c_str(), s.path.empty() ? ("(no file: " + s.file + ")").c_str() : base_of(s.path).c_str(), s.loop ? " loop" : "");
+          check(V.r_anim.w > 0, "the playback strip shows for a shape with sequences");
+          check(L.scripts.empty() || !weapon_sounds.empty(), "the library's scripts wire weapon sounds (" + std::to_string(weapon_sounds.size()) + " shapes)");
+          click_label("Still pose");
+        }
+      } else if (frame == 90) {
+        check(V.anim.list_open && V.r_anim_drop.h > 0, "the sequence list opens");
+        anim_probe = -1;
+        for (const char *want : {"run", "spin"})  // a weapon's spin, else an armor's run (its first, root, stands still)
+          for (size_t i = 0; i < V.doc.shape.sequences.size(); i++) if (lower(seq_name((int)i)) == want) anim_probe = (int)i;
+        if (anim_probe < 0) anim_probe = 0;
+        V.anim.list_scroll = std::max(0, anim_probe + 1 - 8);  // the row in view; the list draws with it before the click
+      } else if (frame == 91) {
+        Rect row = {V.r_anim_drop.x, V.r_anim_drop.y + (anim_probe + 1 - V.anim.list_scroll) * ROW, V.r_anim_drop.w - 12, ROW};
+        click(row);
+      } else if (frame == 93) {
+        check(!V.anim.list_open && V.anim.seq == anim_probe && V.anim.playing, "a row picks " + seq_name(anim_probe) + " and plays it");
+        const SeqSound *s = seq_sound(seq_name(anim_probe));
+        size_t voices;
+        { std::lock_guard<std::mutex> g(AU.lock); voices = AU.voices.size(); }
+        if (s && AU.muted) check(voices == 1, seq_name(anim_probe) + " plays " + s->block + " (muted)");
+        else if (s) {
+          std::vector<short> out(2 * 512);
+          int mixed = audio_mix(out.data(), 512), loud = 0;
+          for (short v : out) loud += abs(v) > 64;
+          check(voices == 1 && mixed && loud > 100, seq_name(anim_probe) + " plays " + s->block + " (" + base_of(s->path) + (s->loop ? ", looping" : "") +
+                                                        "), mixed into " + std::to_string(loud) + " loud samples of 1024");
+        } else check(!weapon_sounds.count(lower(path_stem(base_of(V.doc.path)))), seq_name(anim_probe) + " has no sound, and the scripts wire none for this shape");
+        anim_verts = V.verts;
+        save_view_png(selftest + "/anim-a.png", w, h);
+        {  // the CPU work playback adds each frame: sample the clip, recompute normals
+          double t = V.anim.t, s0 = plat_time();
+          for (int k = 0; k < 60; k++) { V.anim.t = k / 60.0 * V.anim.m.clips[0].duration; anim_pose(); }
+          V.anim.t = t;
+          anim_pose();
+          printf("anim pose: %.3f ms a frame (%zu vertices, %zu frames baked)\n", (plat_time() - s0) * 1000 / 60, V.verts.size() / 3, V.anim.m.clips[0].frames.size());
+        }
+      } else if (frame == 96) {
+        double moved = 0;
+        for (size_t i = 0; i < V.verts.size() && i < anim_verts.size(); i++) moved = std::max(moved, (double)fabs(V.verts[i] - anim_verts[i]));
+        {  // a clip may hold still at its start (the RPG crossbow's activation): also its middle, and the baked frames
+          const dts::Clip &c = V.anim.m.clips[0];
+          double t = V.anim.t, span = 0;
+          for (auto &f : c.frames)
+            for (size_t i = 0; i < f.size(); i++) span = std::max(span, fabs(f[i] - c.frames[0][i]));
+          V.anim.t = c.duration / 2;
+          anim_pose();
+          for (size_t i = 0; i < V.verts.size() && i < anim_verts.size(); i++) moved = std::max(moved, (double)fabs(V.verts[i] - anim_verts[i]));
+          V.anim.t = t;
+          anim_pose();
+          check(V.anim.t > 0 && (moved > 1e-4 || span < 1e-4), "the sequence plays: t " + std::to_string(V.anim.t) + ", largest move " +
+                std::to_string(moved) + (span < 1e-4 ? " (its baked frames are all the same)" : ""));
+        }
+        save_view_png(selftest + "/anim-b.png", w, h);
+        click_label("Pause");
+      } else if (frame == 98) {
+        size_t voices;
+        { std::lock_guard<std::mutex> g(AU.lock); voices = AU.voices.size(); }
+        check(!V.anim.playing && voices == 0, "Pause stops the sequence and its sound");
+        check(V.r_scrub.w > 40, "the timeline shows (" + std::to_string(V.r_scrub.w) + " px)");
+        Rect r = V.r_scrub;
+        int sx = r.x + 6 + (r.w - 12) / 4;
+        plat_post_mouse(-1, sx, r.cy(), -1); plat_post_mouse(0, sx, r.cy(), 1); plat_post_mouse(0, sx, r.cy(), 0);
+      } else if (frame == 100) {
+        double d = V.anim.m.clips.empty() ? -1 : V.anim.m.clips[0].duration;
+        check(!V.anim.playing && fabs(V.anim.t - .25 * d) < d * .03 + 1e-6, "the timeline scrubs to 1/4: " + std::to_string(V.anim.t) + " of " + std::to_string(d));
+        anim_probe = -1;  // a one-shot: fire
+        for (size_t i = 0; i < V.doc.shape.sequences.size(); i++) if (lower(seq_name((int)i)) == "fire" && !V.doc.shape.sequences[i].cyclic) anim_probe = (int)i;
+        if (anim_probe >= 0) anim_select(anim_probe);
+      } else if (frame == 102 && anim_probe >= 0) {
+        const SeqSound *s = seq_sound("fire");
+        check(V.anim.playing && (!s || !s->loop), "fire plays once" + (s ? " with " + s->block + " (" + base_of(s->path) + ")" : std::string()));
+      } else if (frame == 160) {
+        if (anim_probe >= 0) check(V.anim.seq == anim_probe && !V.anim.playing && V.anim.t == V.anim.m.clips[0].duration, "a one-shot stops on its last frame");
+        click_label(seq_name(V.anim.seq < 0 ? 0 : V.anim.seq));
+      } else if (frame == 162) {
+        Rect row = {V.r_anim_drop.x, V.r_anim_drop.y, V.r_anim_drop.w - 12, ROW};
+        click(row);
+      } else if (frame == 164) {
+        size_t voices;
+        { std::lock_guard<std::mutex> g(AU.lock); voices = AU.voices.size(); }
+        bool same = V.verts.size() == V.doc.pose.vertices.size();
+        for (size_t i = 0; same && i < V.verts.size(); i++) same = V.verts[i] == (float)(V.doc.pose.vertices[i] - V.centre[i % 3]);
+        check(V.anim.seq < 0 && same && voices == 0, "Still pose: back to the preview pose, silent");
+        if (getenv("SKINNER_AUDIO_TEST")) {
+          int filled;
+          { std::lock_guard<std::mutex> g(AU.lock); filled = AU.buffers; }
+          // more than the 4 queued at once: the device played some back and the thread refilled them
+          check(AU.state == 1 && filled > 4, "the sound device opened and its thread filled " + std::to_string(filled) + " buffers (muted)");
+        }
         plat_post_close();
       }
     } else if (!selftest.empty()) {  // library mode: search, pick a model, find and apply a texture, undo, redo
@@ -8331,6 +8846,8 @@ static int run(int argc, char **argv) {
     if (!selftest.empty() && !model.empty() && frame == 10) save_view_png(selftest + "/view-window.png", w, h, true);
     if (!selftest.empty() && model.empty() && frame == 25) save_view_png(selftest + "/tags-window.png", w, h, true);  // typed non-ASCII tags
     if (!selftest.empty() && !M.on && frame == 80 && V.preset_open) save_view_png(selftest + "/preset-list-window.png", w, h, true);
+    if (!selftest.empty() && !M.on && frame == 36 && V.tab == 3) save_view_png(selftest + "/info-window.png", w, h, true);  // sequences + sounds
+    if (!selftest.empty() && !M.on && (frame == 89 || frame == 95) && V.r_anim.w)save_view_png(selftest + "/anim-window-" + std::to_string(frame) + ".png", w, h, true);  // list open, playing
     if (!selftest.empty() && map_phase == 2 && frame == map_step - 1) save_view_png(selftest + "/maps-window.png", w, h, true);  // a row opened
     if (!selftest.empty() && map_phase == 4 && frame == map_step - 1) save_view_png(selftest + "/notes-map-window.png", w, h, true);  // typed on a map
     if (!selftest.empty() && map_phase == 10 && frame == map_step - 1) save_view_png(selftest + "/notes-window.png", w, h, true);  // a note typed

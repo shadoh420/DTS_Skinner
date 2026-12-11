@@ -50,7 +50,13 @@ What it does today, for Tribes 1 `.dts` shapes and `.dis` interiors:
   4,200 textures). The
   selected texture's tags can be edited here (comma separated) and are saved to `texture-tags.json` as the web app
   saves them.
-- **Info tab:** the model's geometry and its texture inventory (each texture once, missing ones marked).
+- **Playback:** a shape with sequences gets a strip over the view: pick a sequence (baked as the GLB export bakes it),
+  play/pause, restart, speed 0.25-2x, a timeline to scrub. A weapon's sequence plays the sound the game's scripts wire
+  to that state (activation, fire, reload, ready; spin takes ready's, else spin-up's), looping where its sound profile
+  loops, from the library's own .wav or .ogg files: base's scripts, then the model's own mod folder's. Sound on/off and
+  volume sit at the strip's end. Sound goes out through winmm's waveOut, loaded when first needed.
+- **Info tab:** the model's geometry, its sequences with their sounds, and its texture inventory (each texture once,
+  missing ones marked).
 - **Undo/redo** (buttons, Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z): model choices, slot changes, texture copy transforms, view
   settings, model rotation/position, texture filters, tag edits and walks, 100 steps; each step also restores the
   camera, as the web app's does. Family edits are not recorded (nor are they in the web app).
@@ -76,8 +82,9 @@ From a POSIX shell (Git Bash on Windows):
     COSMOCC=/path/to/cosmocc COSMO_SRC=/path/to/cosmopolitan sh native/build.sh
 
 The build needs a Cosmopolitan source tree (`COSMO_SRC`, by default two folders above `COSMOCC`, as in a Cosmopolitan
-checkout's `.cosmocc/3.9.2`): image reading and writing use Cosmopolitan's own stb (`third_party/stb/stb_image.c`,
-`stb_image_write.c`, and `dsp/core/dct.c` for its JPEG writer), which cosmocc does not ship. Without `COSMOCC`, cosmocc
+checkout's `.cosmocc/3.9.2`): image reading and writing, and .ogg sound decoding, use Cosmopolitan's own stb
+(`third_party/stb/stb_image.c`, `stb_image_write.c`, `stb_vorbis.c`, and `dsp/core/dct.c` for its JPEG writer), which
+cosmocc does not ship. Without `COSMOCC`, cosmocc
 3.9.2 is downloaded into `native/.cosmocc`.
 
 Output: `native/o/skinner.exe`. The build compiles `native/src` and those three Cosmopolitan files, and embeds
@@ -219,6 +226,6 @@ None is kept in this folder. Everything else comes from Cosmopolitan (ISC):
 
 - cosmocc's libc and libc++, including its zlib (it deflates the OBJ ZIP's entries), and the UI font: the VGA console font in libcosmo
   (`libc/vga/vga-font-default.c`, 8x13, drawn at 1x; the title at 2x).
-- Cosmopolitan's stb (`third_party/stb`: stb_image, stb_image_write, public domain/MIT, with Cosmopolitan's changes),
+- Cosmopolitan's stb (`third_party/stb`: stb_image, stb_image_write, stb_vorbis, public domain/MIT, with Cosmopolitan's changes),
   compiled from `COSMO_SRC`. Its inflate also reads deflated `.zip` entries.
 - `scripts/download-cosmocc.sh`, from Cosmopolitan.
