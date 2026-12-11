@@ -4585,8 +4585,18 @@ static void scan_lists() {
   std::map<std::string, size_t> skies, weathers;
   ScanCache cache;
   SCAN = &cache;
+  // Missions inside zips are listed too (the page imports loose missions only). The volumes such a mission reads into
+  // memory are dropped after it, as free_map drops a map's; the open map's own stay.
+  std::set<std::string> open_map_volumes;
+  for (auto &kv : zips) if (kv.first.find('|') != std::string::npos) open_map_volumes.insert(kv.first);
+  auto drop_volumes = [&] {
+    for (auto it = zips.begin(); it != zips.end();)
+      it = it->first.find('|') != std::string::npos && !open_map_volumes.count(it->first) ? zips.erase(it) : std::next(it);
+  };
+  size_t done = 0;
   for (auto &e : L.maps) {
-    if (e.path.find('|') != std::string::npos) continue;  // ponytail: zipped missions are left out, as the page's packs
+    drop_volumes();
+    busy("Reading the maps' skies and weather", done++, L.maps.size());
     MapScene t;
     try { load_mission(t, e.path, "", 1); } catch (const std::exception &) { continue; }
     std::string section = lower(e.family) == "base" ? "" : e.family;
@@ -4610,6 +4620,7 @@ static void scan_lists() {
       });
     }
   }
+  drop_volumes();
   SCAN = nullptr;
   std::stable_sort(ML.skies.begin(), ML.skies.end(), [](const SkyEntry &a, const SkyEntry &b) { return natural_less(list_text(a.section, "", a.maps), list_text(b.section, "", b.maps)); });
   std::stable_sort(ML.weathers.begin(), ML.weathers.end(), [](const WeatherEntry &a, const WeatherEntry &b) { return natural_less(list_text(a.section, a.name, a.maps), list_text(b.section, b.name, b.maps)); });
