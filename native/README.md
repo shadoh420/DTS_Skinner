@@ -26,8 +26,9 @@ What it does today, for Tribes 1 `.dts` shapes and `.dis` interiors:
   They are decoded as `tools/import_t1_map.py` does, with the install's own `.ppl` palette sets: the set of the bitmap's
   own world first (`lushWorld.vol` -> `lush.*.ppl`), then the first set by name, then the shared ids in
   `tools/t1_shared_palettes.bin`. Shapes keep the colour key (index 0 clear, or the palette's alpha for translucent
-  bitmaps); interiors are opaque. Compressed volume members (RLE/LZH) are skipped and counted in the library note; no
-  install seen uses them.
+  bitmaps); interiors are opaque. Volume members packed with run-length or LZH are unpacked as the map importer
+  unpacks them (`RenegadesMod/scripts.vol` packs all 77 of its scripts with LZH); a member of any other packing is
+  skipped and counted in the library note.
 - **View tab:** Light (the viewer's 0.6 ambient + 0.8 directional light, per pixel through a GLSL 1.10 shader, per
   vertex where there is none), Wire, Turntable; the seven camera views (Perspective, Front, Back, Left, Right, Top,
   Bottom) and Frame (F); field of view (slider, typed, or -/+ by 5, 20-110); background (typed `#rrggbb`, or Pick...
@@ -102,6 +103,7 @@ OpenGL driver threads overflow.
                                                          bitmaps, weather, building shelters, point lights,
                                                          spin and power clips, RPG zones, NPCs)
     skinner.exe --selftest OUTDIR mission.mis
+    skinner.exe --extract VOLUME-OR-ZIP OUTDIR          (no window: every member as read, into OUTDIR)
 
 The library's Maps button lists its `.mis` files, loose or inside a zip (a downloaded map pack or zipped install),
 as "name · type", the type being the `$MDESC::Type` of the `.dsc` beside it, as the web Maps page labels them
@@ -194,7 +196,7 @@ only with `--settings`, and refuse to edit tags or families unless `SKINNER_DATA
 
 Other games' importers and catalogs, the Sky, Weather and Terrain lists' other games (and weather layers), notes, and
 Linux/macOS windowing (the window and GL layer is Win32 only).
-Compressed `.vol` members. A classic bitmap's palette comes from its volume's world, not from the mission that uses it
+A classic bitmap's palette comes from its volume's world, not from the mission that uses it
 (only the map importer knows that). Against the 1.40 PNGs of the same names it gives the same colours for every
 bitmap in world volumes and nearly all model textures (Entities 772/772, interiors 395/400); editor and HUD bitmaps
 (interface, edit, ted volumes) mostly match no palette.

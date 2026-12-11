@@ -362,9 +362,9 @@ static uint32_t u16(const uint8_t *p) { return p[0] | p[1] << 8; }
 static uint32_t u32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
 
 // A Tribes volume (import_t1_map.open_volume, PVOL): "vols" names, then a "voli" index of 17-byte records whose
-// offset points at a "VBLK" header. Members are kept with method PVOL_STORED; ponytail: RLE (1) and LZH (3) members
-// are indexed but not read (PVOL_PACKED). No local install (32,606 members surveyed) packs any.
-enum { PVOL_STORED = 1000, PVOL_PACKED = 1001 };
+// offset points at a "VBLK" header. A member is stored (0), run-length (1) or LZH (3) packed, as read_block reads
+// them (RenegadesMod's scripts.vol packs all 77 with LZH); any other kind is indexed but not read (PVOL_PACKED).
+enum { PVOL_STORED = 1000, PVOL_PACKED = 1001, PVOL_RLE = 1002, PVOL_LZH = 1003 };
 static bool pvol_index(FILE *f, long size, Zip &z) {
   uint8_t h[8];
   if (fseek(f, 0, SEEK_SET) || fread(h, 1, 8, f) != 8 || memcmp(h, "PVOL", 4)) return false;
@@ -386,11 +386,21 @@ static bool pvol_index(FILE *f, long size, Zip &z) {
   for (size_t i = 0; i < list.size(); i++) {
     const uint8_t *r = &index[i * 17 + 8];
     uint32_t offset = u32(r), length = u32(r + 4);
-    if ((long)offset + 8 + (long)length > size || list[i].empty()) continue;  // never trust what the file cannot hold
-    int method = r[8] == 0 ? PVOL_STORED : PVOL_PACKED;
+    int method = r[8] == 0 ? PVOL_STORED : r[8] == 1 ? PVOL_RLE : r[8] == 3 ? PVOL_LZH : PVOL_PACKED;
+    // never trust what the file cannot hold (a packed member's length is its unpacked size)
+    if ((long)offset + 8 + (method == PVOL_STORED ? (long)length : 0) > size || list[i].empty()) continue;
     z.by_lower.emplace(lower(list[i]), (int)z.entries.size());
     z.entries.push_back({list[i], (uint32_t)method, length, length, offset});
   }
+  // The index holds no packed size: a packed member runs to the next member's VBLK, else the end of the file.
+  std::vector<uint32_t> starts;
+  for (auto &e : z.entries) starts.push_back(e.offset);
+  std::sort(starts.begin(), starts.end());
+  for (auto &e : z.entries)
+    if (e.method != PVOL_STORED) {
+      auto next = std::upper_bound(starts.begin(), starts.end(), e.offset);
+      e.csize = (uint32_t)((next == starts.end() ? size : (long)*next) - (long)e.offset - 8);
+    }
   return true;
 }
 
@@ -454,6 +464,7 @@ static bool zip_read(const Zip &z, const std::string &archive, uint64_t off, voi
 }
 
 static bool read_zip_at(const std::string &archive, int index, std::vector<uint8_t> &out);
+static std::vector<uint8_t> lzh_expand(const std::vector<uint8_t> &data, size_t offset, size_t length, size_t *consumed);
 static bool read_zip_entry(const std::string &archive, const std::string &name, std::vector<uint8_t> &out) {
   const Zip &z = zip_index(archive);
   auto it = z.by_lower.find(lower(name));
@@ -463,11 +474,29 @@ static bool read_zip_at(const std::string &archive, int index, std::vector<uint8
   const Zip &z = zip_index(archive);
   if (index < 0 || index >= (int)z.entries.size()) return false;
   const ZipEntry &e = z.entries[index];
-  if (e.method >= PVOL_STORED) {  // VBLK: an 8-byte header, then the member
-    if (e.method != PVOL_STORED) return false;
+  if (e.method >= PVOL_STORED) {  // VBLK: an 8-byte header, then the member (import_t1_map.read_block)
+    if (e.method == PVOL_PACKED) return false;
     std::vector<uint8_t> in(8 + (size_t)e.csize);
     if (!zip_read(z, archive, e.offset, in.data(), in.size()) || memcmp(in.data(), "VBLK", 4)) return false;
-    out.assign(in.begin() + 8, in.end());
+    if (e.method == PVOL_STORED) { out.assign(in.begin() + 8, in.end()); return true; }
+    if (e.method == PVOL_LZH) {
+      in.resize(in.size() + 2);  // the bit reader reads up to two bytes ahead: in the file, the next VBLK's
+      try { size_t used; out = lzh_expand(in, 8, e.usize, &used); return true; } catch (const std::exception &) { return false; }
+    }
+    out.clear();  // run-length: a byte with the top bit set repeats the next byte (low 7 bits) times, else copies that many
+    for (size_t at = 8; out.size() < e.usize;) {
+      if (at >= in.size()) return false;
+      size_t count = in[at] & 0x7f;
+      if (in[at] & 0x80) {
+        if (at + 1 >= in.size()) return false;
+        out.insert(out.end(), count, in[at + 1]);
+        at += 2;
+      } else {
+        if (at + 1 + count > in.size()) return false;
+        out.insert(out.end(), in.begin() + at + 1, in.begin() + at + 1 + count);
+        at += 1 + count;
+      }
+    }
     return true;
   }
   uint8_t h[30];
@@ -768,7 +797,7 @@ static void scan_library(const std::string &dir) {
       }
     else items.push_back(f);
   }
-  if (packed) n.note += std::to_string(packed) + " compressed volume members skipped (RLE/LZH not read yet). ";
+  if (packed) n.note += std::to_string(packed) + " volume members of an unknown packing skipped. ";
   // Palettes before anything decodes (texture metadata threads read them): every PL98 set, sorted by name.
   pal_sets.clear();
   for (auto &p : items)
@@ -6528,7 +6557,7 @@ static void apply_view_settings() {
 }
 
 static int run(int argc, char **argv) {
-  std::string model, texdir, export_out, selftest, library, list_dir, settings_file, map_dump, lists_dir, tiles_out;
+  std::string model, texdir, export_out, selftest, library, list_dir, settings_file, map_dump, lists_dir, tiles_out, extract_from, extract_to;
   bool settings_given = false, list_meta = false;
   std::string obj_out;
   int view_w = 704, view_h = 700;
@@ -6546,6 +6575,7 @@ static int run(int argc, char **argv) {
     else if (a == "--lists" && i + 1 < argc) lists_dir = argv[++i];  // --map-dump: that library's Sky and Weather lists
     else if (a == "--tiles" && i + 1 < argc) tiles_out = argv[++i];  // --map-dump: every T1 set's tiles into that folder
     else if (a == "--meta") list_meta = true;  // --list: each texture's size and hue too
+    else if (a == "--extract" && i + 2 < argc) { extract_from = argv[++i]; extract_to = argv[++i]; }
     else if (a == "--export-obj" && i + 1 < argc) obj_out = argv[++i];
     else if (a == "--settings" && i + 1 < argc) { settings_file = argv[++i]; settings_given = true; }
     else if (a == "--view" && i + 1 < argc && sscanf(argv[++i], "%dx%d", &view_w, &view_h) == 2) {}  // 3D viewport size
@@ -6563,9 +6593,25 @@ static int run(int argc, char **argv) {
     else {
       fprintf(stderr, "usage: skinner [model.dts | mission.mis] [--library DIR] [--textures DIR] [--slot N=image]... [--view WxH] [--settings FILE]\n"
                       "       [--export-glb OUT.glb | --export-obj OUT.zip] [--xform N=90xy]... | --selftest OUTDIR | --list DIR [--meta]]\n"
-                      "       skinner --map-dump mission.mis [--library BASE] [--lists LIBRARY] [--tiles OUTDIR]\n");
+                      "       skinner --map-dump mission.mis [--library BASE] [--lists LIBRARY] [--tiles OUTDIR]\n"
+                      "       skinner --extract VOLUME-OR-ZIP OUTDIR\n");
       return 2;
     }
+  }
+  if (!extract_from.empty()) {  // headless: every member as read, for comparing with the Python importer's open_volume
+    const Zip &z = zip_index(extract_from);
+    if (!z.ok) { fprintf(stderr, "not a volume or zip: %s\n", extract_from.c_str()); return 1; }
+    mkdir(extract_to.c_str(), 0755);
+    int done = 0, failed = 0;
+    for (size_t i = 0; i < z.entries.size(); i++) {
+      std::vector<uint8_t> b;
+      std::string name = z.entries[i].name;
+      for (char &c : name) if (c == '/' || c == '\\') c = '_';
+      if (read_zip_at(extract_from, (int)i, b) && write_file(extract_to + "/" + name, b)) done++;
+      else { failed++; printf("FAILED %s\n", z.entries[i].name.c_str()); }
+    }
+    printf("%d members written, %d failed\n", done, failed);
+    return failed != 0;
   }
   if (!map_dump.empty()) {  // headless: what a mission places, for comparing with the Python importer
     try {
