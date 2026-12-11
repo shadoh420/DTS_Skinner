@@ -1338,6 +1338,8 @@ struct View {
   std::string png_request;                 // Save view PNG: written right after the next 3D draw
   Rect r_tab[4], r_light, r_wire, r_rotx, r_walk, r_full, r_similar_size, r_similar_hue, r_save_tags, r_move_sel, r_obj;
   Rect r_fov, r_pick;                      // the FOV slider, when drawn this frame; the colour button
+  Rect r_drop;                             // an open drop-down list, over other widgets: they take no mousedown there
+  Rect r_preset;                           // the camera view button, which opens and closes its list
   bool fov_drag = false;
   int fov_before = 45;                     // the FOV when the drag began: the drag is one undo step
   double target[3] = {0, 0, 0}, theta = 0, phi = 1, dist = 1, near_ = .01, far_ = 1000;
@@ -6190,16 +6192,33 @@ static void draw_view_panel(int x, int y, int w, int h) {
   if (button(x + third + 6, y, third, 28, o.fly ? "Fly" : "Level")) { o.fly = !o.fly; set_opts("Preview settings", o); }
   field(F_SPEED, x + 2 * (third + 6), y, third);
   y += 32;
+  V.r_preset = {x, y, w - 106, 28};
   if (button(x, y, w - 106, 28, PRESETS[V.o.preset], V.loaded, "Camera view", V.preset_open ? 2 : 1)) V.preset_open = !V.preset_open;
   if (button(x + w - 100, y, 100, 28, "Frame", V.loaded)) frame_model();
   y += 32;
-  if (V.preset_open) {
-    static int scroll = 0;
-    int pick = list(x, y, w, 7 * ROW, 7, scroll, ROW, [&](int i, int rx, int ry) { row_text(rx, ry, w, PRESETS[i], 0xe8eef2, i == V.o.preset); });
-    if (pick >= 0) { o.preset = pick; set_opts("Camera view", o); V.preset_open = false; }
-    draw_status(x, y + 7 * ROW + 8, w, h);
-    return;
+  // The open list drops over the controls below, as the page's <select>: they are drawn, but get no click or hover
+  // inside it (and, at mousedown, no focus or slider drag: V.r_drop). A mousedown anywhere else closes it.
+  Rect drop = {x, y, w, 7 * ROW};
+  bool open = V.preset_open;
+  int click_x = V.click_x, click_y = V.click_y, mouse_x = V.mouse_x;
+  bool click_on = open && inside(click_x, click_y, drop.x, drop.y, drop.w, drop.h);
+  if (open) {
+    V.r_drop = drop;
+    if (click_on) V.click_x = V.click_y = -1;
+    if (inside(V.mouse_x, V.mouse_y, drop.x, drop.y, drop.w, drop.h)) V.mouse_x = -1;
   }
+  auto draw_drop = [&] {
+    if (!open) return;
+    V.mouse_x = mouse_x;
+    if (click_on) { V.click_x = click_x; V.click_y = click_y; }
+    rect(drop.x - 1, drop.y - 1, drop.w + 2, drop.h + 2, 0x4a7088);
+    static int scroll = 0;
+    int pick = list(drop.x, drop.y, drop.w, drop.h, 7, scroll, ROW, [&](int i, int rx, int ry) {
+      if (inside(V.mouse_x, V.mouse_y, rx, ry, w, ROW)) rect(rx, ry, w, ROW, 0x2f4655);
+      row_text(rx, ry, w, PRESETS[i], 0xe8eef2, i == V.o.preset);
+    });
+    if (pick >= 0) { Opts p = V.o; p.preset = pick; set_opts("Camera view", p); V.preset_open = false; }
+  };
   text(x, y + 10, "FOV", 0x9fb0bb);
   field(F_FOV, x + 56, y, 60);
   V.r_fov = {x + 126, y, w - 126, 28};  // the web app's range input, 20-110: live while dragged, one undo step
@@ -6240,6 +6259,7 @@ static void draw_view_panel(int x, int y, int w, int h) {
   if (button(x + half + 6, y, half, 28, "Reset all", V.loaded)) reset_all();
   y += 36;
   draw_status(x, y, w, h);
+  draw_drop();
 }
 
 // Find tab: the search, size bounds, similar size and hue (skinner.js "Size & hue search"), and the selection's tags.
@@ -6656,6 +6676,7 @@ static void draw_ui(int w, int h) {
   glLoadIdentity();
   V.boxes.clear();  // a hidden tab's boxes take no focus
   V.r_fov = Rect();  // nor does its slider
+  V.r_drop = Rect();
   V.tip = nullptr;
   if (!V.full) { draw_left(h); draw_right(w, h); }
   draw_notes(h);
@@ -7099,6 +7120,7 @@ static int run(int argc, char **argv) {
   double note_eye[3] = {0, 0, 0}, note_angles[2] = {0, 0};  // the map camera before typing a note
   int walk_left = -1, fov_start = 0, map_step = 0, map_phase = 0, rpg_npcs = 0;
   size_t steps_before = 0;
+  bool light_before = false;
   std::vector<unsigned char> npc_view;  // the view with NPCs shown, against the view with them hidden
   auto view_pixels = [&] {              // the 3D view just drawn, RGBA
     std::vector<unsigned char> px((size_t)V.view.w * V.view.h * 4);
@@ -7147,10 +7169,12 @@ static int run(int argc, char **argv) {
         case EV_MOUSEDOWN:
           if (V.walking) break;  // the pointer is captured: clicks reach no panel
           V.mouse_x = e.x; V.mouse_y = e.y;
+          if (V.preset_open && !over(V.r_drop) && !over(V.r_preset)) V.preset_open = false;  // as a <select>: the click goes on
           // Focus moves at the click itself, so text typed before the next frame lands in the box clicked.
           {
             int nf = 0;
-            for (auto &[id, r] : V.boxes) if (inside(e.x, e.y, r.x, r.y, r.w, r.h)) nf = id;
+            if (!over(V.r_drop))  // an open drop-down covers the boxes under it
+              for (auto &[id, r] : V.boxes) if (inside(e.x, e.y, r.x, r.y, r.w, r.h)) nf = id;
             if (nf != V.focus) {  // leaving a number box commits it, as a browser input's change event does
               if (V.focus >= F_FOV) commit_field(V.focus, V.edit);
               V.focus = nf;
@@ -7158,7 +7182,7 @@ static int run(int argc, char **argv) {
               if (nf == F_NOTE) V.note_was_focused = true;  // a blur before the next draw still saves
             }
           }
-          if (e.button == 0 && inside(e.x, e.y, V.r_fov.x, V.r_fov.y, V.r_fov.w, V.r_fov.h)) {
+          if (e.button == 0 && !over(V.r_drop) && inside(e.x, e.y, V.r_fov.x, V.r_fov.y, V.r_fov.w, V.r_fov.h)) {
             V.fov_drag = true;
             V.fov_before = V.o.fov;
             fov_from_slider(e.x);
@@ -7932,6 +7956,26 @@ static int run(int argc, char **argv) {
         undo(false);
         check(V.o.fov == fov_start, "undo puts the FOV back to " + std::to_string(fov_start));
         printf("pick button: %d,%d\n", V.r_pick.cx(), V.r_pick.cy());  // for the colour dialog test
+        click_label(PRESETS[V.o.preset]);
+      } else if (frame == 80) {  // the camera view list drops over the View tab, as the page's <select>, which stays
+        check(V.preset_open && V.r_fov.w > 0 && V.boxes.count(F_FOV) && V.buttons.count("Reset all"),
+              "the open camera view list leaves the View tab's controls in place");
+        fov_start = V.o.fov;
+        Rect f = V.boxes[F_FOV];
+        check(V.r_drop.w > 0 && inside(f.cx(), V.r_drop.y + ROW + 4, V.r_drop.x, V.r_drop.y, V.r_drop.w, V.r_drop.h), "the list covers the FOV box");
+        Rect row{f.x, V.r_drop.y + ROW, f.w, 8};  // "Front", over the FOV box
+        click(row);
+      } else if (frame == 82) {
+        check(V.o.preset == 1 && !V.preset_open && V.focus != F_FOV && !V.fov_drag && V.o.fov == fov_start,
+              "a click on the list over the FOV box picks Front, and the box under it takes no focus");
+      } else if (frame == 84) {  // the button drawn last frame was labelled before the pick
+        click_label(PRESETS[V.o.preset]);
+      } else if (frame == 86) {
+        check(V.preset_open, "the list opens again");
+        light_before = V.o.light;
+        click(V.r_light);
+      } else if (frame == 88) {
+        check(!V.preset_open && V.o.light != light_before, "a click outside the list closes it and reaches the widget there");
         plat_post_close();
       }
     } else if (!selftest.empty()) {  // library mode: search, pick a model, find and apply a texture, undo, redo
@@ -8260,6 +8304,7 @@ static int run(int argc, char **argv) {
     if (!selftest.empty() && frame == (model.empty() ? 12 : 2)) save_view_png(selftest + "/window.png", w, h, true);
     if (!selftest.empty() && !model.empty() && frame == 10) save_view_png(selftest + "/view-window.png", w, h, true);
     if (!selftest.empty() && model.empty() && frame == 25) save_view_png(selftest + "/tags-window.png", w, h, true);  // typed non-ASCII tags
+    if (!selftest.empty() && !M.on && frame == 80 && V.preset_open) save_view_png(selftest + "/preset-list-window.png", w, h, true);
     if (!selftest.empty() && map_phase == 2 && frame == map_step - 1) save_view_png(selftest + "/maps-window.png", w, h, true);  // a row opened
     if (!selftest.empty() && map_phase == 4 && frame == map_step - 1) save_view_png(selftest + "/notes-map-window.png", w, h, true);  // typed on a map
     if (!selftest.empty() && map_phase == 10 && frame == map_step - 1) save_view_png(selftest + "/notes-window.png", w, h, true);  // a note typed

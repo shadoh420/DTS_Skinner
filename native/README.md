@@ -195,7 +195,8 @@ default 15.6 ms period.
 non-zero on failure. With a model it saves the 3D view before and after the slot edits, checks an orbit drag and a
 wheel zoom, and exports `OUTDIR/export.glb`; then it clicks through the View tab (Light, Wire, X+90) and checks the
 camera views, the FOV boxes and slider (one undo step per drag), the background box, undo, a model move (export unchanged), Save PNG, the turntable and Reset
-all; then the Info tab, an OBJ export, a walk (mouse look, W, E, the wheel, Esc, undo, Shift+`) and fullscreen. With a
+all; then the Info tab, an OBJ export, a walk (mouse look, W, E, the wheel, Esc, undo, Shift+`) and fullscreen, and the
+camera view list (it drops over the View tab, whose controls under it take no click). With a
 library it types a model search, clicks a result, types a texture search, clicks a thumbnail, applies it, checks undo
 and redo and a texture copy transform, scrolls the list; then Similar size and hue, width ranges, a tag edit with undo
 and redo, and moving, renaming and deleting a family; steps Next through every model; and rescans with the progress
