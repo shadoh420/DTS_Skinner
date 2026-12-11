@@ -7154,7 +7154,43 @@ static int run(int argc, char **argv) {
             printf("camera shut inside %s: only it (%zu triangles) and its %d contents (%zu) drawn, of %zu object triangles\n",
                    M.objects[M.closed].name.c_str(), own, contents, held, all);
           }
-          else check(M.terrain.ok && M.terrain.list && diff > 24, "terrain built and drawn below the horizon (" + std::to_string(diff) + ")");
+          else {  // the view drawn again without the terrain's display list: snow under a white haze (IceRidge) differs
+                  // from the sky by less than a top/bottom pixel pair shows
+            std::vector<unsigned char> a((size_t)V.view.w * V.view.h * 4), b(a.size());
+            size_t pixels = a.size() / 4, changed = 0;
+            unsigned list = M.terrain.list;
+            auto share = [&] {
+              glPixelStorei(GL_PACK_ALIGNMENT, 1);
+              draw_scene(h);
+              glReadPixels(V.view.x, h - V.view.y - V.view.h, V.view.w, V.view.h, GL_RGBA, GL_UNSIGNED_BYTE, a.data());
+              M.terrain.list = 0;  // glCallList(0) draws nothing
+              draw_scene(h);
+              glReadPixels(V.view.x, h - V.view.y - V.view.h, V.view.w, V.view.h, GL_RGBA, GL_UNSIGNED_BYTE, b.data());
+              M.terrain.list = list;
+              changed = 0;
+              for (size_t i = 0; i < a.size(); i += 4) changed += a[i] != b[i] || a[i + 1] != b[i + 1] || a[i + 2] != b[i + 2];
+            };
+            share();
+            std::string from = "the first view";
+            if (changed * 10 <= pixels && M.terrain.ok) {  // a view shut in an arena (FunBall): look straight down from above it all
+              double keep[6] = {V.theta, V.phi, V.dist, V.target[0], V.target[1], V.target[2]}, e[3];
+              eye(e);
+              double top = M.terrain.pos[2];
+              for (float z : M.terrain.block.heights) top = std::max(top, M.terrain.pos[2] + z);
+              for (auto &o : M.objects) top = std::max(top, o.hi[1]);
+              V.phi = M_PI / 2 - 1.5;
+              V.dist = 1;
+              V.target[0] = e[0] - sin(V.phi) * sin(V.theta);
+              V.target[1] = top + 100 - cos(V.phi);
+              V.target[2] = e[2] - sin(V.phi) * cos(V.theta);
+              share();
+              from = "above the first view";
+              V.theta = keep[0]; V.phi = keep[1]; V.dist = keep[2];
+              for (int k = 0; k < 3; k++) V.target[k] = keep[3 + k];
+            }
+            check(M.terrain.ok && list && changed * 10 > pixels, "terrain built and drawn: " + std::to_string(changed * 100 / pixels) + "% of the view from " +
+                                                                     from + " is terrain (top/bottom pixels differ by " + std::to_string(diff) + ")");
+          }
         }
         int interiors = 0, lit = 0, baked = 0;
         for (auto &o : M.objects) if (o.interior && o.part >= 0) { interiors++; baked += o.lm.w > 0; lit += o.light_tex != 0; }
@@ -7237,9 +7273,10 @@ static int run(int argc, char **argv) {
         size_t clipped = 0, posed = 0;
         for (auto &o : M.objects) clipped += o.clip >= 0;
         std::vector<std::vector<float>> before;
-        for (auto &c : M.clips) before.push_back(c.v);
+        std::vector<std::vector<int>> slots;  // a clip may swap textures only (TheRedSands' antennas: IFL tracks, no vertex moves)
+        for (auto &c : M.clips) before.push_back(c.v), slots.push_back(c.slot);
         step_clips(0);
-        for (size_t i = 0; i < M.clips.size(); i++) posed += M.clips[i].v != before[i];
+        for (size_t i = 0; i < M.clips.size(); i++) posed += M.clips[i].v != before[i] || M.clips[i].slot != slots[i];
         step_clips(M.clock);
         check(M.clips.empty() || posed > 0, "power clips pose: " + std::to_string(posed) + " of " + std::to_string(M.clips.size()) + " shapes differ at 0 s and 30 s (" +
               std::to_string(clipped) + " placed)");
