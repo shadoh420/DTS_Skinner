@@ -119,7 +119,9 @@ searched). A mission inside a zip (`--map-dump "pack.zip|missions/X.mis"`; the w
 only) takes the zip's files beside it first (its own `.ted` terrain and volumes, read from the zip in memory), then
 the nearest `base/` above the zip, else the one above the library folder, else none (only the zip's own files).
 Drag to look, W/S/A/D to move, Space/Shift up and down, the wheel for
-speed, 1-9 for the observer views, as the web Maps page. The terrain repeats as the page draws it, with its baked
+speed, 1-9 for the observer views, as the web Maps page. The panel has the page's FOV (horizontal, 30-110; here in
+steps of 5), Invert X and Y for the look, and Reset view (the first view at speed 40); these, Fog and Lights are kept
+in the settings for the next maps, as the page keeps them. The terrain repeats as the page draws it, with its baked
 light. Buildings carry lightmaps baked as the importer bakes them (the mission's relit instance, else the building's
 own lighting plus the sun); lights the game animates change as the game runs them, 67 ms at a time (the panel's
 Lights button holds them). Shapes, and buildings without a lightmap, take the mission's sun and ambient, per vertex;
