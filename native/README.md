@@ -148,15 +148,17 @@ taking the haze. Buildings keep it out as in the game: inside one, nothing falls
 building's box faces, and elsewhere only from the way out the camera looks toward.
 
 The panel's Sky, Weather and Terrain lists are the page's, from Tribes 1 alone and from the library's own files (no
-pack is read). Sky lists each distinct textured sky among the library's loose missions, named by its first map; picked,
+pack is read). Sky lists each distinct textured sky among the library's missions, loose or in a zip (the page has only
+the loose ones it imported; a zipped one is named under its zip), named by its first map; picked,
 it shows on its own mission's dome shape, without this map's stars, planets and flare, its haze measured from it as
 the page measures it. Weather lists each distinct rain or snow ("Snow 100% · wind 20 20"), and None. Terrain lists
 the T1 worlds (lush, desert, ice, mars, mud, alien) other than this map's: each square's stock tile becomes that
 world's tile whose corners play the same roles, turned or mirrored when only that fits, else a blend of that world's
 ground, as `tools/t1_terrain_sets.py` makes them (matched tiles are the same pixels; blends are within a few levels of
-its PIL ones). A pick is kept for the next maps. With no library open there is only the map's own and None; zipped
-missions are not scanned. The scan reads every mission once per library: 0.2 s for the stock maps, 1.1 s for a
-523-mission install. Not here: other games' skies, weathers and terrains, Skinner Sky presets, weather layers and the
+its PIL ones). A pick is kept for the next maps. With no library open there is only the map's own and None. A zipped
+mission's sky needs an install above its zip, as opening it does; the volumes it reads from the zip are let go after
+it. The scan reads every mission once per library: 0.2 s for the stock maps, 1.1 s for a 523-mission install, 1.4 s
+for 2,032 missions in 141 pack zips (no install above them: weathers only). Not here: other games' skies, weathers and terrains, Skinner Sky presets, weather layers and the
 Weather settings panel. A sky entry takes its dome shape from its first map in the list (the page's from the first
 its scan met, which may be another map with the sky). `--map-dump` prints the map's slots as stock tiles (`J`);
 `--lists LIBRARY` adds the lists (`D` skies, `I` weathers), and `--tiles OUTDIR` writes every set's every tile
