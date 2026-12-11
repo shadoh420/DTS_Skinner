@@ -57,7 +57,7 @@ What it does today, for Tribes 1 `.dts` shapes and `.dis` interiors:
 - **Text boxes** take any Unicode text (non-ASCII characters drawn with a system font) and Ctrl+V pastes.
 - **Export:** GLB the way `app.py` does for T1 (an interior: one static mesh, as the web app exports it): every DTS sequence baked as a morph-target clip
   (`tools/animate_t1.py`, `tools/glb_exporter.py`), with the current slot textures, turned and flipped as applied. OBJ:
-  a ZIP of OBJ, MTL, README and textures as `tools/obj_exporter.py` writes it (entries stored, not deflated).
+  a ZIP of OBJ, MTL, README and textures as `tools/obj_exporter.py` writes it (entries deflated, as its `ZIP_DEFLATED`).
 - **Shared data files:** tags and families are read fresh from disk before each edit and written through a temporary
   file and a rename, in Python's layout (`json.dump` indent 2, CRLF), so edits made in the web app meanwhile survive.
   Other games' entries are kept as they are; a file that does not parse is left untouched and the edit refused.
@@ -214,7 +214,7 @@ bitmap in world volumes and nearly all model textures (Entities 772/772, interio
 
 None is kept in this folder. Everything else comes from Cosmopolitan (ISC):
 
-- cosmocc's libc and libc++, including its zlib, and the UI font: the VGA console font in libcosmo
+- cosmocc's libc and libc++, including its zlib (it deflates the OBJ ZIP's entries), and the UI font: the VGA console font in libcosmo
   (`libc/vga/vga-font-default.c`, 8x13, drawn at 1x; the title at 2x).
 - Cosmopolitan's stb (`third_party/stb`: stb_image, stb_image_write, public domain/MIT, with Cosmopolitan's changes),
   compiled from `COSMO_SRC`. Its inflate also reads deflated `.zip` entries.
