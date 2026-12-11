@@ -2654,6 +2654,7 @@ struct MapScene {
   int view = 0;
   double speed = 40, fov = 90;  // the map page's start speed and field of view
   bool fog = true, animate = true;  // the page's Fog and Lights (building lights that change) switches, both on
+  bool invert_x = false, invert_y = false;  // the page's Invert horizontal / vertical (mouse look)
   int closed = -1;                  // the building the last frame's camera was shut inside (closed_in)
   double clock = 0, light_time = 0;  // seconds since the map opened; building light time not yet stepped
 } M;
@@ -4898,8 +4899,8 @@ static void zone_view(int i) {
 static void map_look(int dx, int dy) {  // viewer.js: 0.0025 rad per pixel, pitch held inside +-1.55
   double e[3];
   eye(e);
-  double pitch = std::max(-1.55, std::min(1.55, V.phi - M_PI / 2 - dy * .0025));
-  V.theta -= dx * .0025;
+  double pitch = std::max(-1.55, std::min(1.55, V.phi - M_PI / 2 - dy * .0025 * (M.invert_y ? -1 : 1)));
+  V.theta -= dx * .0025 * (M.invert_x ? -1 : 1);
   V.phi = M_PI / 2 + pitch;
   V.target[0] = e[0] - V.dist * sin(V.phi) * sin(V.theta);
   V.target[1] = e[1] - V.dist * cos(V.phi);
@@ -4940,6 +4941,13 @@ static bool open_map(const std::string &path) {
   if (weather == "none") show_weather(-2);
   for (size_t i = 0; i < ML.weathers.size(); i++) if (ML.weathers[i].id == weather) show_weather((int)i);
   for (int w = 0; w < 6; w++) if (terrain == T1_WORLDS[w]) show_terrain(w);
+  // So are the page's FOV, Fog, Lights and Invert switches.
+  double fov = atof(setting("map_fov", "90").c_str());  // the page: Number(value) || 90, held to 30-110
+  M.fov = fov ? std::max(30.0, std::min(110.0, fov)) : 90.0;
+  M.fog = setting("map_fog", "1") != "0";
+  M.animate = setting("map_lights", "1") != "0";
+  M.invert_x = setting("map_invert_x", "0") == "1";
+  M.invert_y = setting("map_invert_y", "0") == "1";
   busy_end();
   M.on = true;
   V.focus = 0;
@@ -6305,8 +6313,40 @@ static void draw_map_panel(int x, int y, int w, int h) {
   y += 4;
   bool lit = false;
   for (auto &o : M.objects) lit = lit || o.anim;
-  if (button(x, y, half, 28, M.fog ? "Fog: on" : "Fog: off", M.terrain.ok, "The mission's haze, and the far edge at its visible distance.")) M.fog = !M.fog;
-  if (button(x + half + 6, y, half, 28, M.animate ? "Lights: on" : "Lights: off", lit, "Building lights that change, as the game runs them; off holds them.")) M.animate = !M.animate;
+  auto keep = [](const char *k, const std::string &v) { CFG.kv[k] = v; save_settings(); };  // as the page's settings
+  if (button(x, y, half, 28, M.fog ? "Fog: on" : "Fog: off", M.terrain.ok, "The mission's haze, and the far edge at its visible distance.")) {
+    M.fog = !M.fog;
+    keep("map_fog", M.fog ? "1" : "0");
+  }
+  if (button(x + half + 6, y, half, 28, M.animate ? "Lights: on" : "Lights: off", lit, "Building lights that change, as the game runs them; off holds them.")) {
+    M.animate = !M.animate;
+    keep("map_lights", M.animate ? "1" : "0");
+  }
+  y += 34;
+  if (button(x, y, half, 28, M.invert_x ? "Invert X: on" : "Invert X: off", true, "Invert horizontal: dragging right looks left.")) {
+    M.invert_x = !M.invert_x;
+    keep("map_invert_x", M.invert_x ? "1" : "0");
+  }
+  if (button(x + half + 6, y, half, 28, M.invert_y ? "Invert Y: on" : "Invert Y: off", true, "Invert vertical: dragging up looks down.")) {
+    M.invert_y = !M.invert_y;
+    keep("map_invert_y", M.invert_y ? "1" : "0");
+  }
+  y += 34;
+  char fv[24];  // the page's FOV box (30-110, horizontal degrees); ponytail: steps of 5 here, not typed
+  snprintf(fv, sizeof fv, "FOV %g", M.fov);
+  text(x, y + 7, fv, 0xd8e2e8, half - 86);
+  for (int s : {-1, 1}) {
+    int bx = x + half - (s < 0 ? 80 : 38);
+    if (button(bx, y, 38, 28, s < 0 ? "-" : "+", s < 0 ? M.fov > 30 : M.fov < 110, "Horizontal field of view, 30 to 110 degrees.")) {
+      M.fov = std::max(30.0, std::min(110.0, M.fov + 5 * s));
+      keep("map_fov", std::to_string((int)M.fov));
+    }
+    V.buttons[s < 0 ? "FOV -" : "FOV +"] = {bx, y, 38, 28};  // the thumbnail size has a - and + too: for the self-test's clicks
+  }
+  if (button(x + half + 6, y, half, 28, "Reset view", true, "Back to the first observer view at speed 40.")) {
+    M.speed = 40;  // viewer.js reset: speed 40, viewpoint 0
+    map_view(0);
+  }
   y += 34;
   char sp[64];
   snprintf(sp, sizeof sp, "Speed %.4g (wheel over the view)", M.speed);
@@ -7420,6 +7460,34 @@ static int run(int argc, char **argv) {
         check(M.list_open == 0 && (ML.skies.empty() ? M.sky_pick < 0 && setting("map_sky", "x").empty() : M.sky_pick == 0 && setting("map_sky", "") == ML.skies[0].id),
               "a click on a Sky list row shows that sky, closes the list and keeps the pick");
         show_sky(-1);
+      } else if (frame == 23) {  // the panel's lower half is drawn again once the list has closed
+        click_label("Invert X: off");
+      } else if (frame == 25) {
+        check(M.invert_x && setting("map_invert_x", "") == "1", "Invert X turns on and is kept");
+        theta0 = V.theta;
+        int cx = V.view.cx(), cy = h / 2;
+        plat_post_mouse(-1, cx, cy, -1);
+        plat_post_mouse(0, cx, cy, 1);
+        plat_post_mouse(-1, cx + 140, cy, 0);
+        plat_post_mouse(0, cx + 140, cy, 0);
+      } else if (frame == 27) {
+        check(fabs(V.theta - (theta0 + 140 * .0025)) < 1e-9, "with Invert X a drag right looks left");
+        click_label("FOV +");
+      } else if (frame == 29) {
+        check(M.fov == 95 && setting("map_fov", "") == "95", "FOV + widens the view by 5 degrees and is kept");
+        M.speed = 300;
+        V.theta += 1;
+        click_label("Reset view");
+      } else if (frame == 31) {
+        double e[3];
+        eye(e);
+        const auto &v = M.views.empty() ? std::array<double, 16>{} : M.views[0];
+        check(M.views.empty() || (M.speed == 40 && M.view == 0 && fabs(e[0] - v[12]) + fabs(e[1] - v[13]) + fabs(e[2] - v[14]) < 1e-6),
+              "Reset view goes back to the first view at speed 40");
+        M.fov = 90;  // the rest as it was
+        M.invert_x = false;
+        CFG.kv.erase("map_fov");
+        CFG.kv.erase("map_invert_x");
         std::string probe;  // one of the map's shapes, written out: a model to open once the map is closed
         for (auto &p : M.parts) {
           std::vector<uint8_t> b;
@@ -7436,7 +7504,7 @@ static int run(int argc, char **argv) {
                                                                        " volumes read from zips (" + std::to_string(held.second) + " bytes)");
         if (probe.empty()) plat_post_close();
         else { select_model(probe); V.o.light = true; }  // lit: its own lights over what the map's left
-      } else if (frame == 23) {  // the model view draws after the map's lighting and second texture unit
+      } else if (frame == 33) {  // the model view draws after the map's lighting and second texture unit
         std::vector<unsigned char> px((size_t)V.view.w * V.view.h * 4);
         glPixelStorei(GL_PACK_ALIGNMENT, 1);
         glReadPixels(V.view.x, h - V.view.y - V.view.h, V.view.w, V.view.h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
@@ -7920,6 +7988,7 @@ static int run(int argc, char **argv) {
     if (!selftest.empty() && model.empty() && frame == 25) save_view_png(selftest + "/tags-window.png", w, h, true);  // typed non-ASCII tags
     if (!selftest.empty() && map_phase == 2 && frame == map_step - 1) save_view_png(selftest + "/maps-window.png", w, h, true);  // a row opened
     if (!selftest.empty() && M.on && M.list_open == 1 && frame == 18) save_view_png(selftest + "/map-sky-list.png", w, h, true);  // the Sky list, open
+    if (!selftest.empty() && M.on && frame == 26) save_view_png(selftest + "/map-panel-window.png", w, h, true);  // the map panel, Invert X on
     if (!selftest.empty() && model.empty() && frame == 13) {  // the family drop-down, open (drawn again over this frame)
       V.family_open = true;
       draw_ui(w, h);
