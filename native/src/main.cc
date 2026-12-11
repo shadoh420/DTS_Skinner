@@ -1312,7 +1312,7 @@ static const char *PRESETS[7] = {"Perspective", "Front", "Back", "Left", "Right"
 static const double PRESET_DIRS[7][3] = {{0, .25, 1}, {0, 0, 1}, {0, 0, -1}, {-1, 0, 0}, {1, 0, 0}, {0, 1, .0001}, {0, -1, .0001}};
 // Text boxes. Below F_FOV the text is live (searches, filter fields, tags, family name); from F_FOV on a box edits a
 // copy in V.edit that Enter or leaving the box commits. F_POSX + 0..2 are the position fields.
-enum { F_MODEL = 1, F_TEX, F_WMIN, F_WMAX, F_HMIN, F_HMAX, F_STOL, F_HTOL, F_TAGS, F_FAMILY, F_FOV, F_BG, F_STEP, F_SPEED, F_POSX };
+enum { F_MODEL = 1, F_TEX, F_WMIN, F_WMAX, F_HMIN, F_HMAX, F_STOL, F_HTOL, F_TAGS, F_FAMILY, F_NOTE, F_FOV, F_BG, F_STEP, F_SPEED, F_POSX };
 
 struct View {
   Doc doc;
@@ -1325,6 +1325,10 @@ struct View {
   Filters f;
   std::string tags_edit, tags_for;         // the tag box's text, and the texture it was filled from
   std::string family_name;                 // the Family name box
+  // the Notes box (static/notes.js): its text, the text last saved, whose note it is, and the line under it
+  std::string note, note_saved, note_page, note_subject, note_status;
+  bool note_loaded = false, notes_open = false, note_was_focused = false;
+  Rect r_notes, r_note_panel;
   bool walking = false, full = false;      // walk/fly navigation; fullscreen 3D view
   std::map<int, bool> keys;                // keys held (virtual key codes), from key-down/up messages
   int tab = 0;                             // right panel: 0 textures, 1 find, 2 view and model, 3 info
@@ -3659,6 +3663,7 @@ static std::string *live_text(int id) {  // the string a live box edits; nullptr
     case F_HTOL: return &V.f.htol;
     case F_TAGS: return &V.tags_edit;
     case F_FAMILY: return &V.family_name;
+    case F_NOTE: return &V.note;
   }
   return nullptr;
 }
@@ -3823,6 +3828,18 @@ static void refilter() {  // skinner.js filterCatalog and filterSkins
 
 // ---- editing the shared data files (texture-tags.json, model-families.json), as app.py does ----
 static bool selftest_mode = false;
+static bool write_data_file(const std::string &dir, const char *name, const J &root, std::string &err) {  // write_json_atomic
+  std::string dumped, path = dir + "/" + name;
+  jdump(root, dumped, false);
+  std::vector<uint8_t> text = text_file(dumped);  // write_json_atomic's text-mode file: \r\n on Windows
+  mkdir(dir.c_str(), 0755);
+  std::string tmp = path + ".native.tmp";
+  FILE *f = fopen(tmp.c_str(), "wb");
+  bool ok = f && fwrite(text.data(), 1, text.size(), f) == text.size() && fflush(f) == 0 && fsync(fileno(f)) == 0;
+  if (f && fclose(f) != 0) ok = false;
+  if (!ok || rename(tmp.c_str(), path.c_str()) != 0) { unlink(tmp.c_str()); err = std::string("Could not write ") + name + "."; return false; }
+  return true;
+}
 // Reads the file fresh (edits the web app made since launch survive), changes its "t1" object, writes it through a
 // temporary file and a rename. Other games' entries are kept as they are; a file that does not parse is left alone.
 static bool edit_data_file(const char *name, const std::function<bool(J &)> &change, std::string &err, J *result = nullptr) {
@@ -3845,15 +3862,7 @@ static bool edit_data_file(const char *name, const std::function<bool(J &)> &cha
   if (!game) { J empty; empty.t = 'o'; game = jset(root, "t1", empty); }  // data.setdefault(game, {})
   if (game->t != 'o') { err = std::string("Invalid ") + name + "; existing data was preserved."; return false; }
   if (!change(*game)) return false;
-  std::string dumped;
-  jdump(root, dumped, false);
-  std::vector<uint8_t> text = text_file(dumped);  // write_json_atomic's text-mode file: \r\n on Windows
-  mkdir(dir.c_str(), 0755);
-  std::string tmp = path + ".native.tmp";
-  FILE *f = fopen(tmp.c_str(), "wb");
-  bool ok = f && fwrite(text.data(), 1, text.size(), f) == text.size() && fflush(f) == 0 && fsync(fileno(f)) == 0;
-  if (f && fclose(f) != 0) ok = false;
-  if (!ok || rename(tmp.c_str(), path.c_str()) != 0) { unlink(tmp.c_str()); err = std::string("Could not write ") + name + "."; return false; }
+  if (!write_data_file(dir, name, root, err)) return false;
   if (result) *result = root;
   return true;
 }
@@ -4025,6 +4034,89 @@ static void rename_family(bool remove, bool ask = true) {
   V.family = name;
   V.status = family + (name.empty() ? " deleted; its models are back in their imported families" : " renamed to " + name) + " (" + std::to_string(count) +
              " model" + (count == 1 ? "" : "s") + ").";
+}
+
+// ---- the user's notes (local-data/notes.json), as tools/notes.py: a list of {page, subject, text, updated} ----
+// page is "models/t1" or the map page's path "/maps/t1/"; subject the model's library name or the map's id. One note each.
+static bool read_notes(J &notes, std::string &err) {
+  notes = J();
+  notes.t = 'a';
+  std::string dir = data_dir(), path = dir + "/notes.json";
+  if (dir.empty()) { err = "No shared data folder (LOCALAPPDATA is not set)."; return false; }
+  struct stat st;
+  if (stat(path.c_str(), &st) != 0) return true;
+  std::vector<uint8_t> bytes;
+  if (!read_plain(path, bytes)) { err = "Could not read notes.json."; return false; }
+  try { notes = parse_json(std::string(bytes.begin(), bytes.end())); }
+  catch (const std::exception &e) { err = std::string("notes.json is not valid JSON (") + e.what() + "); existing notes were preserved"; return false; }
+  bool ok = notes.t == 'a';
+  for (auto &n : notes.a) for (const char *k : {"page", "subject", "text"}) ok = ok && n.t == 'o' && n.get(k) && n.get(k)->t == 's';
+  if (!ok) { err = "Invalid notes file; existing notes were preserved"; return false; }
+  return true;
+}
+static bool save_note(const std::string &page, const std::string &subject, const std::string &text, std::string &err) {
+  if (selftest_mode && !getenv("SKINNER_DATA_DIR")) { err = "Self-test: set SKINNER_DATA_DIR to a scratch folder before saving notes."; return false; }
+  if (page.empty() || u8len(page) > 200 || u8len(subject) > 300) { err = "Expected a page, a subject and the note text"; return false; }
+  if (u8len(text) > 100000) { err = "Notes are at most 100,000 characters"; return false; }
+  J notes, kept;
+  if (!read_notes(notes, err)) return false;
+  kept.t = 'a';
+  for (auto &n : notes.a) if (n.get("page")->s != page || n.get("subject")->s != subject) kept.a.push_back(n);
+  if (text.find_first_not_of(" \t\r\n\f\v") != std::string::npos) {
+    char stamp[40];
+    time_t now = time(nullptr);
+    struct tm t;
+    gmtime_r(&now, &t);
+    strftime(stamp, sizeof stamp, "%Y-%m-%dT%H:%M:%S+00:00", &t);  // isoformat(timespec='seconds') in UTC
+    J n;
+    n.t = 'o';
+    jset(n, "page", jstring(page)); jset(n, "subject", jstring(subject)); jset(n, "text", jstring(text)); jset(n, "updated", jstring(stamp));
+    kept.a.push_back(n);
+  }
+  // sorted by (page, subject.casefold()); ponytail: ulower stands in for casefold (they differ only on a few letters like ß)
+  std::stable_sort(kept.a.begin(), kept.a.end(), [](const J &a, const J &b) {
+    const std::string &pa = a.get("page")->s, &pb = b.get("page")->s;
+    return pa != pb ? pa < pb : ulower(a.get("subject")->s) < ulower(b.get("subject")->s);
+  });
+  return write_data_file(data_dir(), "notes.json", kept, err);
+}
+static std::string map_id(const std::string &name) {  // import_t1_map.map_id: lowercased, other than [a-z0-9_-] as _
+  std::string out;
+  for (unsigned char c : name) {
+    if ((c & 0xc0) == 0x80) continue;  // one _ per non-ASCII character
+    c = (unsigned char)tolower(c);
+    out += (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' ? (char)c : '_';
+  }
+  return out;
+}
+static void note_save() {  // notes.js save: only a changed note
+  if (!V.note_loaded || V.note == V.note_saved) return;
+  std::string err;
+  if (save_note(V.note_page, V.note_subject, V.note, err)) {
+    V.note_saved = V.note;
+    V.note_status = V.note.find_first_not_of(" \t\r\n\f\v") != std::string::npos ? "Saved" : "Note removed";
+  } else V.note_status = "Not saved: " + err;
+}
+static std::string open_model_name() {  // its library entry's name (the web catalog's model_name), else the file's stem
+  static std::string path, name;
+  if (path != V.doc.path) {
+    path = V.doc.path;
+    name = stem_of(path);
+    for (auto &m : L.models) if (m.path == path) name = m.name;
+  }
+  return name;
+}
+static void note_sync() {  // notes.js load: on a new model or map, save the last note and read this one's
+  std::string page = M.on ? "/maps/t1/" : "models/t1", subject = M.on ? map_id(stem_of(M.path)) : V.loaded ? open_model_name() : "";
+  if (V.note_loaded && page == V.note_page && subject == V.note_subject) return;
+  note_save();
+  V.note_page = page; V.note_subject = subject;
+  V.note = V.note_saved = V.note_status = "";
+  V.note_loaded = true;
+  J notes;
+  std::string err;
+  if (!read_notes(notes, err)) { V.note_status = "Notes unavailable: " + err; return; }
+  for (auto &n : notes.a) if (n.get("page")->s == page && n.get("subject")->s == subject) V.note = V.note_saved = n.get("text")->s;
 }
 
 static void step_model(int step) {  // skinner.js Previous/Next: wraps over the filtered list
@@ -6496,6 +6588,49 @@ static void draw_right(int w_total, int h) {  // model: export, history, slots; 
   draw_status(x, y, w, h);
 }
 
+// static/notes.js: a Notes button at the view's lower right, above the hint line, and the note box over the view.
+static void draw_notes(int h) {
+  V.r_notes = V.r_note_panel = Rect();
+  note_sync();
+  if ((V.full || V.walking) && V.focus == F_NOTE) V.focus = 0;  // a hidden box takes no keys
+  if (V.note_was_focused && V.focus != F_NOTE) note_save();  // the textarea's blur
+  V.note_was_focused = V.focus == F_NOTE;
+  if (V.full || V.walking) return;
+  int bw = 90, bx = V.view.x + V.view.w - 12 - bw, by = h - 20 - 8 - 28;
+  bool any = V.note_saved.find_first_not_of(" \t\r\n\f\v") != std::string::npos;
+  V.r_notes = {bx, by, bw, 28};
+  if (button(bx, by, bw, 28, any ? "Notes \xe2\x80\xa2" : "Notes", true, "Notes on this model or map, saved to notes.json for agents to read later.")) {
+    V.notes_open = !V.notes_open;
+    if (V.notes_open) { V.focus = F_NOTE; V.note_was_focused = true; }
+  }
+  if (!V.notes_open) return;
+  int pw = std::min(360, V.view.w - 24), bh = 160, ph = 10 + 20 + bh + 6 + LINE + 10, px = V.view.x + V.view.w - 12 - pw, py = by - 8 - ph;
+  V.r_note_panel = {px, py, pw, ph};
+  take_click(px, py, pw, ph);  // clicks on the panel go no further
+  rect(px, py, pw, ph, 0x555566);
+  rect(px + 1, py + 1, pw - 2, ph - 2, 0x1b1d26);
+  text(px + 10, py + 10, "Note: " + (V.note_subject.empty() ? std::string("this page") : V.note_subject), 0xdddde8, pw - 20);
+  int tx = px + 10, ty = py + 30, tw = pw - 20;
+  V.boxes[F_NOTE] = {tx, ty, tw, bh};
+  bool focused = V.focus == F_NOTE;
+  rect(tx, ty, tw, bh, focused ? 0x4a7088 : 0x444455);
+  rect(tx + 1, ty + 1, tw - 2, bh - 2, 0x10121a);
+  std::vector<std::string> lines;  // each typed line wrapped to the box; the caret's end stays in sight
+  std::string all = V.note + (focused ? "_" : "");
+  for (size_t a = 0;;) {
+    size_t b = all.find('\n', a);
+    std::string par = all.substr(a, b == std::string::npos ? std::string::npos : b - a);
+    std::vector<std::string> w = wrap(par, (tw - 12) / GLYPH);
+    if (w.empty()) lines.push_back("");
+    lines.insert(lines.end(), w.begin(), w.end());
+    if (b == std::string::npos) break;
+    a = b + 1;
+  }
+  size_t fit = (bh - 8) / LINE, first = lines.size() > fit ? lines.size() - fit : 0;
+  if (V.note.empty() && !focused) text_wrapped(tx + 6, ty + 6, tw - 12, "A texture issue, a wrong piece, anything worth checking later...", 0x5d6b74, ty + bh);
+  else for (size_t i = first; i < lines.size(); i++) text(tx + 6, ty + 6 + (int)(i - first) * LINE, lines[i], 0xeeeef8, tw - 12);
+  text(tx, ty + bh + 6, V.note_status, 0x9fa0aa, tw);
+}
 static void draw_ui(int w, int h) {
   V.buttons.clear();  // only the buttons this frame draws
   glViewport(0, 0, w, h);
@@ -6508,6 +6643,7 @@ static void draw_ui(int w, int h) {
   V.r_fov = Rect();  // nor does its slider
   V.tip = nullptr;
   if (!V.full) { draw_left(h); draw_right(w, h); }
+  draw_notes(h);
   // skinner.js navigationHint, over the 3D view
   char speed[32];
   snprintf(speed, sizeof speed, "%.2f", V.o.speed);
@@ -6945,6 +7081,7 @@ static int run(int argc, char **argv) {
   std::vector<uint8_t> tags_before, families_before;
   std::string tag_texture;
   std::string walk_from;
+  double note_eye[3] = {0, 0, 0}, note_angles[2] = {0, 0};  // the map camera before typing a note
   int walk_left = -1, fov_start = 0, map_step = 0, map_phase = 0, rpg_npcs = 0;
   size_t steps_before = 0;
   std::vector<unsigned char> npc_view;  // the view with NPCs shown, against the view with them hidden
@@ -6986,7 +7123,8 @@ static int run(int argc, char **argv) {
       any = true;
       plat_size(&w, &h);
       layout(w, h);
-      bool in_view = inside(e.x, e.y, V.view.x, V.view.y, V.view.w, V.view.h);
+      auto over = [&](const Rect &r) { return inside(e.x, e.y, r.x, r.y, r.w, r.h); };
+      bool in_view = over(V.view) && !over(V.r_notes) && !over(V.r_note_panel);  // the Notes button and box sit over the view
       bool typing = V.focus != 0;
       switch (e.type) {
         case EV_QUIT: run = false; break;
@@ -7002,6 +7140,7 @@ static int run(int argc, char **argv) {
               if (V.focus >= F_FOV) commit_field(V.focus, V.edit);
               V.focus = nf;
               if (nf >= F_FOV) V.edit = field_value(nf);
+              if (nf == F_NOTE) V.note_was_focused = true;  // a blur before the next draw still saves
             }
           }
           if (e.button == 0 && inside(e.x, e.y, V.r_fov.x, V.r_fov.y, V.r_fov.w, V.r_fov.h)) {
@@ -7049,6 +7188,8 @@ static int run(int argc, char **argv) {
           if (typing) {
             std::string *live = live_text(V.focus), &s = live ? *live : V.edit;
             if (e.ch == 8) { while (!s.empty() && ((unsigned char)s.back() & 0xc0) == 0x80) s.pop_back(); if (!s.empty()) s.pop_back(); }  // one code point
+            else if (V.focus == F_NOTE && e.ch == 13) s += '\n';  // the note is a textarea: Enter starts a line, paste keeps them
+            else if (V.focus == F_NOTE && e.ch == 22) { char buf[65536]; if (plat_clipboard(buf, sizeof buf)) for (char *p = buf; *p; p++) if (*p != '\r') s += *p; }
             else if (e.ch == 13) { if (V.focus >= F_FOV) commit_field(V.focus, V.edit); V.focus = 0; }
             else if (e.ch == 27) V.focus = 0;  // Esc leaves a number box unchanged
             else if (e.ch == 22) paste_text(s);  // Ctrl+V arrives as ^V
@@ -7976,6 +8117,7 @@ static int run(int argc, char **argv) {
           map_phase = 1;
         }
       } else if (map_step > 0 && frame == map_step) {
+        Rect corner = {V.view.x, V.view.y, V.view.w / 2, V.view.h / 2};  // the view's upper left, clear of the Notes box
         if (map_phase++ == 1) {  // the list is up: every loose .mis is in it, and a row click opens that map
           check(V.maps, "a click on Maps shows the maps list");
           std::vector<std::string> files;
@@ -8006,15 +8148,86 @@ static int run(int argc, char **argv) {
         } else if (map_phase == 3) {
           std::string first = L.maps[V.shown_models[0]].path;
           check(M.on && M.path == first, "a click on the first row opens it: " + V.status);
+          check(V.note_page == "/maps/t1/" && !V.note_subject.empty(), "the note is the map's: " + V.note_page + " " + V.note_subject + " (" + stem_of(first) + ")");
+          click_label("Notes");
+          map_step = frame + 2;
+        } else if (map_phase == 4) {  // typing on a map: W held and a digit move nothing, the text arrives whole
+          check(V.notes_open && V.focus == F_NOTE, "Notes opens the note box over the map, focused");
+          memcpy(note_eye, V.target, sizeof note_eye);
+          note_angles[0] = V.theta; note_angles[1] = V.phi;
+          plat_post_key('W', 1);
+          plat_post_key('2', 1);
+          plat_post_key('2', 0);
+          type("Was 1 ok");
+          map_step = frame + 4;
+        } else if (map_phase == 5) {  // still focused after frames with W held; then Esc blurs and saves
+          // the posted W and 2 presses arrive as typed characters too, after the text, as a keyboard's would
+          check(V.note == "Was 1 okw2" && !memcmp(note_eye, V.target, sizeof note_eye) && note_angles[0] == V.theta && note_angles[1] == V.phi,
+                "typing on a map types (\"" + V.note + "\") and moves nothing");
+          plat_post_key('W', 0);
+          plat_post_key(KEY_ESCAPE, 1);
+          plat_post_key(KEY_ESCAPE, 0);
+          map_step = frame + 2;
+        } else if (map_phase == 6) {
+          J notes;
+          std::string err, found;
+          read_notes(notes, err);
+          for (auto &n : notes.a) if (n.get("page")->s == "/maps/t1/" && n.get("subject")->s == V.note_subject) found = n.get("text")->s;
+          check(V.focus == 0 && found == "Was 1 okw2" && V.note_status == "Saved", "Esc saves the map's note (" + V.note_status + err + ")");
+          click(V.boxes[F_NOTE]);  // emptied, then Esc: removed
+          for (size_t i = u8len(found); i--;) plat_post_char(8);
+          plat_post_key(KEY_ESCAPE, 1);
+          plat_post_key(KEY_ESCAPE, 0);
+          map_step = frame + 2;
+        } else if (map_phase == 7) {
+          J notes;
+          std::string err;
+          bool gone = read_notes(notes, err);
+          for (auto &n : notes.a) gone = gone && !(n.get("page")->s == "/maps/t1/" && n.get("subject")->s == V.note_subject);
+          check(gone && V.note_status == "Note removed", "the emptied map note is removed (" + V.note_status + err + ")");
+          click_label("Notes");  // closed again for the rest
+          map_step = frame + 2;
+        } else if (map_phase == 8) {
+          check(!V.notes_open, "Notes closes the box");
           step_model(1);
           check(M.on && M.path == L.maps[V.shown_models[1]].path, "Next opens the next map: " + V.status);
           close_map();
           check(!M.on && V.loaded, "Close map brings the model back");
           click(V.r_models);
           map_step = frame + 2;
-        } else {
+        } else if (map_phase == 9) {
           refilter();
           check(V.shown_models.size() == L.models.size() && V.model_query.empty(), "Models lists the models again (" + std::to_string(V.shown_models.size()) + ")");
+          const Entry *open = nullptr;
+          for (auto &m : L.models) if (m.path == V.doc.path) open = &m;
+          check(open && V.note_page == "models/t1" && V.note_subject == open->name, "the note is the open model's: " + V.note_page + " " + V.note_subject);
+          click_label("Notes");  // opens the box, focused
+          map_step = frame + 2;
+        } else if (map_phase == 10) {  // typed lines, then a click on the view blurs the box and saves
+          check(V.notes_open && V.focus == F_NOTE, "Notes opens the note box, focused");
+          type("first line\rsecond \xc3\xa9");
+          click(corner);
+          map_step = frame + 2;
+        } else if (map_phase == 11) {
+          std::vector<uint8_t> b;
+          read_plain(data_dir() + "/notes.json", b);
+          write_file(selftest + "/notes-after-save.json", b);
+          J notes;
+          std::string err, found;
+          read_notes(notes, err);
+          for (auto &n : notes.a) if (n.get("page")->s == "models/t1" && n.get("subject")->s == V.note_subject) found = n.get("text")->s;
+          check(V.notes_open && found == "first line\nsecond \xc3\xa9" && V.note_status == "Saved" && V.buttons.count("Notes \xe2\x80\xa2"),
+                "a typed note is saved on blur to notes.json (" + V.note_status + err + ")");
+          click(V.boxes[F_NOTE]);  // emptied, it is removed
+          for (size_t i = u8len(found); i--;) plat_post_char(8);
+          click(corner);
+          map_step = frame + 2;
+        } else if (map_phase == 12) {
+          J notes;
+          std::string err;
+          bool gone = read_notes(notes, err);
+          for (auto &n : notes.a) gone = gone && !(n.get("page")->s == "models/t1" && n.get("subject")->s == V.note_subject);
+          check(gone && V.note_status == "Note removed" && V.buttons.count("Notes"), "an emptied note is removed (" + V.note_status + err + ")");
           plat_post_close();
         }
       }
@@ -8024,6 +8237,8 @@ static int run(int argc, char **argv) {
     if (!selftest.empty() && !model.empty() && frame == 10) save_view_png(selftest + "/view-window.png", w, h, true);
     if (!selftest.empty() && model.empty() && frame == 25) save_view_png(selftest + "/tags-window.png", w, h, true);  // typed non-ASCII tags
     if (!selftest.empty() && map_phase == 2 && frame == map_step - 1) save_view_png(selftest + "/maps-window.png", w, h, true);  // a row opened
+    if (!selftest.empty() && map_phase == 4 && frame == map_step - 1) save_view_png(selftest + "/notes-map-window.png", w, h, true);  // typed on a map
+    if (!selftest.empty() && map_phase == 10 && frame == map_step - 1) save_view_png(selftest + "/notes-window.png", w, h, true);  // a note typed
     if (!selftest.empty() && M.on && M.list_open == 1 && frame == 18) save_view_png(selftest + "/map-sky-list.png", w, h, true);  // the Sky list, open
     if (!selftest.empty() && M.on && frame == 26) save_view_png(selftest + "/map-panel-window.png", w, h, true);  // the map panel, Invert X on
     if (!selftest.empty() && model.empty() && frame == 13) {  // the family drop-down, open (drawn again over this frame)
@@ -8043,6 +8258,7 @@ static int run(int argc, char **argv) {
     check(cut.empty(), "every fixed label fits its button or box" + cut);
   }
   if (!selftest.empty()) printf("frames %d mouse moves %d wheel %d; %s\n", frame, moves, wheels, fails ? "FAILED" : "all checks passed");
+  note_save();  // notes.js pagehide: a note still being typed
   CFG.kv["thumbnail"] = std::to_string(V.thumb);
   CFG.kv["fov"] = field_value(F_FOV);
   CFG.kv["background"] = field_value(F_BG);
