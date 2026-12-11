@@ -19,7 +19,7 @@ What it does today, for Tribes 1 `.dts` shapes and `.dis` interiors:
   the Family drop-down (your own families only; Delete asks first). Buttons explain themselves in a tooltip. Written to `model-families.json` as the web app writes it (`tools/model_data.py`).
 - **Viewer:** shows a model the way the Skinner viewer does: the same preview pose (`tools/export_model.py`), or an
   interior's largest detail level (`tools/export_interior.py`, its `.dml`/`.dig` read beside it or from the library), unlit by
-  default, 4x MSAA where the driver offers it, nearest/repeat textures, alpha-blended slots drawn after opaque ones, magenta for missing textures, grey for
+  default, 4x MSAA where the driver offers it, nearest/repeat textures, alpha-blended slots drawn after opaque ones (back faces, then front faces, as three.js does), magenta for missing textures, grey for
   empty slots, the viewer's framing and OrbitControls drag/wheel/right-drag. Slot textures are found beside the model,
   then anywhere in the library.
 - **Classic bitmaps:** a 1.11 install's textures are 8-bit `.bmp` (PBMP or Windows) found where a slot names `.png`.

@@ -31,6 +31,7 @@ typedef unsigned char GLubyte, GLboolean;
   X(void, DepthMask, (GLboolean)) \
   X(void, DepthFunc, (GLenum)) \
   X(void, PolygonMode, (GLenum, GLenum)) \
+  X(void, CullFace, (GLenum)) \
   X(void, GenTextures, (GLsizei, GLuint *)) \
   X(void, DeleteTextures, (GLsizei, const GLuint *)) \
   X(void, BindTexture, (GLenum, GLuint)) \
@@ -91,7 +92,7 @@ enum {
   GL_CULL_FACE = 0x0B44, GL_SCISSOR_TEST = 0x0C11, GL_LIGHTING = 0x0B50, GL_LIGHT0 = 0x4000,
   GL_COLOR_MATERIAL = 0x0B57, GL_NORMALIZE = 0x0BA1, GL_LIGHT_MODEL_TWO_SIDE = 0x0B52,
   GL_SRC_ALPHA = 0x0302, GL_ONE_MINUS_SRC_ALPHA = 0x0303, GL_ONE = 1, GL_GREATER = 0x0204, GL_LEQUAL = 0x0203, GL_GEQUAL = 0x0206,
-  GL_LESS = 0x0201, GL_FRONT_AND_BACK = 0x0408, GL_LINE = 0x1B01, GL_FILL = 0x1B02,
+  GL_LESS = 0x0201, GL_FRONT_AND_BACK = 0x0408, GL_FRONT = 0x0404, GL_BACK = 0x0405, GL_LINE = 0x1B01, GL_FILL = 0x1B02,
   GL_RGBA = 0x1908, GL_RGB = 0x1907, GL_UNSIGNED_BYTE = 0x1401, GL_UNSIGNED_INT = 0x1405, GL_FLOAT = 0x1406,
   GL_TEXTURE_MAG_FILTER = 0x2800, GL_TEXTURE_MIN_FILTER = 0x2801, GL_TEXTURE_WRAP_S = 0x2802,
   GL_TEXTURE_WRAP_T = 0x2803, GL_NEAREST = 0x2600, GL_LINEAR = 0x2601, GL_REPEAT = 0x2901, GL_CLAMP = 0x2900,
