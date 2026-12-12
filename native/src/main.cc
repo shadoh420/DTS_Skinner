@@ -7500,7 +7500,8 @@ static int run(int argc, char **argv) {
   if (!settings_given && selftest.empty() && !app_dir().empty()) settings_file = app_dir() + "/native-settings.ini";
   selftest_mode = !selftest.empty();
   if (selftest_mode) setvbuf(stdout, nullptr, _IOLBF, 0);  // a crash keeps every check printed before it
-  if (selftest_mode && getenv("SKINNER_AUDIO_TEST")) AU.muted = true;  // the device is opened, but nothing is heard
+  // The device is opened, but nothing is heard; SKINNER_AUDIO_TEST=loud plays it, to capture or listen to.
+  if (selftest_mode && getenv("SKINNER_AUDIO_TEST")) AU.muted = strcmp(getenv("SKINNER_AUDIO_TEST"), "loud") != 0;
   load_settings(settings_file);
   apply_view_settings();
   if (!selftest.empty()) printf("view settings: fov %d, background %s\n", V.o.fov, field_value(F_BG).c_str());
@@ -8588,7 +8589,7 @@ static int run(int argc, char **argv) {
           plat_audio_stats(&done, &failed);
           // the device took every buffer and played some back (the thread then refilled them)
           check(AU.state == 1 && filled > 4 && done > 0 && !failed, "the sound device opened; its thread filled " + std::to_string(filled) +
-                " buffers, the device played " + std::to_string(done) + " back, refused " + std::to_string(failed) + " (muted)");
+                " buffers, the device played " + std::to_string(done) + " back, refused " + std::to_string(failed) + (AU.muted ? " (muted)" : " (loud)"));
           // half a second of a looping sound, by the clock: the device keeps playing (a buffer is 23 ms, so about 21)
           if (const SeqSound *loop = seq_sound("spin"); loop && loop->loop) {
             int done0 = done;

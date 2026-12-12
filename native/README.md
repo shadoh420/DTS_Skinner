@@ -205,6 +205,10 @@ paces it, then S seconds waiting for the GPU each frame. It prints the frame tim
 overshoots, the work per frame and whether the window stayed in front, and saves each view as
 `frametime-viewN.png`.
 
+A model self-test opens no sound device. `SKINNER_AUDIO_TEST=1` makes it open one and play muted (zeros), checking
+that the device takes the buffers at its pace; `SKINNER_AUDIO_TEST=loud` plays the same sounds out loud, to record or
+listen to.
+
 While something moves, frames are paced to a fixed 1/60 s schedule, so a late wake does not delay the frames after it.
 The app asks Windows for a 1 ms timer while it runs (`timeBeginPeriod`), so those sleeps are not rounded up to the
 default 15.6 ms period.
@@ -239,7 +243,12 @@ File, folder and colour dialogs use `zenity` or `kdialog` when one is installed 
 `xsel` or `wl-paste`; without them messages go to stderr and confirmations answer no. Shared data and settings live in
 `~/DTS-Skinner` (as the web app's `tools/local_data.py` puts them when there is no `LOCALAPPDATA`).
 
-Not on Linux yet: sound, drag and drop, system-font glyphs for characters the VGA font lacks, and the shader's
+Sound goes straight to the kernel's ALSA device (`/dev/snd/pcmCxDyp`, no libasound): the first playback device that
+is not HDMI, or the one `SKINNER_AUDIO` names. It needs access to it (the `audio` group) and an unmuted mixer, and
+the device must take 44.1 kHz 16-bit stereo. The device is held only while something plays; if a desktop's sound
+server (PipeWire, PulseAudio) is holding it, there is no sound.
+
+Not on Linux yet: drag and drop, system-font glyphs for characters the VGA font lacks, and the shader's
 per-pixel and point lights (the software renderer has no shaders).
 
 ## Not ported yet
