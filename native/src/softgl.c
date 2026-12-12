@@ -5,8 +5,11 @@
 // Perspective-correct attributes, a float depth buffer, mipmaps with per-pixel level of detail, GL's blend factors,
 // alpha test, linear fog, texture combine's RGB_SCALE, polygon mode GL_LINE, points and lines.
 // Display lists keep a copy of their vertices, in chunks with bounding boxes so a call skips what the view can't see.
-// ponytail: no anisotropic filtering (GL_EXTENSIONS is empty), no multitexture or shaders (the app's fallbacks draw
-// instead), no stencil; points and lines are 1 pixel wide in screen space except glPointSize's squares.
+// GL 1.3's second texture unit (modulate), for the map's building lightmaps. GL 2.0's shader calls compile no GLSL:
+// they recognise the app's map shader by its "// softgl: map shader" tag and draw it in C (map_* below), and refuse
+// any other shader, so the app falls back to its GL 1.x path for it (the model view's per-pixel light).
+// ponytail: no anisotropic filtering (GL_EXTENSIONS is empty), no stencil; points and lines are 1 pixel wide in
+// screen space except glPointSize's squares.
 #include "softgl.h"
 #include "gl.h"
 #include <math.h>
@@ -22,8 +25,12 @@
 #define API static
 #endif
 
-enum { NA = 7 };  // per-vertex attributes after projection: u, v, r, g, b, a, fog distance (each divided by w)
-enum { A_U, A_V, A_R, A_G, A_B, A_A, A_FOG };
+// Per-vertex attributes after projection, each divided by w: u, v, r, g, b, a, fog distance; then unit 1's u, v; then
+// the eye position, for the map shader's per-pixel point lights. A triangle interpolates only the first NA_BASE,
+// NA_UV1 or NA (Cmd t.na), as its state needs.
+enum { A_U, A_V, A_R, A_G, A_B, A_A, A_FOG, A_U1, A_V1, A_PX, A_PY, A_PZ, NA };
+enum { NA_BASE = A_U1, NA_UV1 = A_PX };
+enum { MAX_LIGHTS = 64 };  // the app compiles at most 64 into its map shader
 enum { BAND = 32 };
 
 typedef struct Tex {
@@ -33,20 +40,24 @@ typedef struct Tex {
 } Tex;
 
 typedef struct RState {  // what a fragment needs: interned per change, referenced by queued primitives
-  Tex *tex;
+  Tex *tex, *tex1;  // tex1: unit 1 (fixed function: modulate; the map shader: the lightmap)
   int depth_test, depth_func, depth_mask, alpha_test, alpha_func, blend, bsrc, bdst, env, fog;
   float alpha_ref, rgb_scale, fog_start, fog_end, fog_col[3];
   int cx0, cy0, cx1, cy1;  // pixel clip rectangle, top-down, end exclusive (window and scissor)
+  // The map shader: its material mode, alpha cut, haze, and its lights that are not static (eye position + range,
+  // colour) as they were when the state was interned (light_sets[lights .. lights + 7 nl)).
+  int map, mode, hazed, lights, nl;
+  float cut, haze[2], hazecol[3];
 } RState;
 
 typedef struct { float x, y, z, iw, a[NA]; } SV;  // screen vertex: pixels top-down, depth 0..1, 1/w, attributes/w
-typedef struct { float c[4], u, v, col[4], bcol[4], fogd; } CV;  // clip-space vertex, front and back colours
+typedef struct { float c[4], u, v, col[4], bcol[4], fogd, u1, v1, e[3]; } CV;  // clip-space vertex, front and back colours, eye position
 
 enum { C_TRI, C_LINE, C_POINT, C_CLEAR };
 typedef struct Cmd {
   int type, state, y0, y1;  // rows it touches
   union {
-    struct { float e[3][3], z[3], iw[3], at[NA][3]; } t;  // edges (A x + B y + C, inside >= 0) and planes (f = c + fx x + fy y)
+    struct { float e[3][3], z[3], iw[3], at[NA][3]; int na; } t;  // edges (A x + B y + C, inside >= 0) and planes (f = c + fx x + fy y)
     struct { SV v[2]; float size; } l;                     // line end points, or a point and its size
     struct { int flags; uint32_t color; float depth; } c;
   };
@@ -73,7 +84,17 @@ static Tex default_tex = {.min = 0x2702, .mag = GL_LINEAR, .wrap_s = GL_REPEAT, 
 static int unpack_align = 4, pack_align = 4, unpack_row;
 
 typedef struct { int on, size, type, stride; const void *p; } Array;
-static Array va, na, ta, ca;
+static Array va, na, ta, ca, ta1;  // ta1: unit 1's texture coordinates
+static int active_unit, client_unit, tex1_on, bound1;  // GL 1.3: the unit glBindTexture, GL_TEXTURE_2D (and pointers) act on
+
+// The map shader's uniforms (see main.cc's map_program), as the app sets them; lp and lc are eye position + range,
+// colour + 1 when static. map_on: the map program is in use. light_sets: the lights each state saw, kept until flush.
+enum { U_MODE, U_CUT, U_FOG, U_HAZE, U_HAZECOL, U_SUN, U_SUNCOL, U_AMB, U_LP, U_LC, U_TEX, U_LMAP, U_COUNT };
+static const char *const uniform_names[U_COUNT] = {"mode", "cut", "fog", "haze", "hazecol", "sun", "suncol", "amb", "lp", "lc", "tex", "lmap"};
+static int map_on, map_lights, u_mode, u_fog, light_set = -1, light_set_n;
+static float u_cut, u_haze[2], u_hazecol[3], u_sun[3], u_suncol[3], u_amb[3], u_lp[MAX_LIGHTS * 4], u_lc[MAX_LIGHTS * 4];
+static float *light_sets;
+static int n_light_sets, cap_light_sets;
 
 static RState *states;
 static int nstates, cap_states, state_dirty = 1;
@@ -157,6 +178,8 @@ static void flush(void) {
   ncmds = 0;
   nstates = 0;
   state_dirty = 1;
+  n_light_sets = 0;
+  light_set = -1;
 }
 
 // ---- matrices ----
@@ -190,8 +213,29 @@ static int cur_state(void) {
   states = grow(states, &cap_states, nstates + 1, sizeof *states);
   RState *s = &states[nstates];
   memset(s, 0, sizeof *s);
-  Tex *t = bound > 0 && bound < ntex ? texs[bound] : &default_tex;
-  s->tex = tex_on && t && t->levels ? t : 0;
+  Tex *t = bound > 0 && bound < ntex ? texs[bound] : &default_tex, *t1 = bound1 > 0 && bound1 < ntex ? texs[bound1] : 0;
+  s->tex = (tex_on || map_on) && t && t->levels ? t : 0;  // a shader samples what is bound, enabled or not
+  s->tex1 = (tex1_on || (map_on && u_mode == 2)) && t1 && t1->levels ? t1 : 0;
+  if (map_on) {
+    s->map = 1; s->mode = u_mode; s->cut = u_cut; s->hazed = u_fog;
+    memcpy(s->haze, u_haze, sizeof s->haze);
+    memcpy(s->hazecol, u_hazecol, sizeof s->hazecol);
+    if (light_set < 0) {  // the lights that are not static, for the per-pixel sum (terrain and buildings)
+      int need = n_light_sets + map_lights * 7;
+      light_sets = grow(light_sets, &cap_light_sets, need ? need : 1, sizeof *light_sets);
+      light_set = n_light_sets;
+      light_set_n = 0;
+      for (int i = 0; i < map_lights; i++) {
+        if (u_lc[i * 4 + 3] >= .5f) continue;
+        float *l = light_sets + n_light_sets;
+        memcpy(l, u_lp + i * 4, 4 * sizeof *l);
+        memcpy(l + 4, u_lc + i * 4, 3 * sizeof *l);
+        n_light_sets += 7;
+        light_set_n++;
+      }
+    }
+    s->lights = light_set; s->nl = light_set_n;
+  }
   s->depth_test = depth_test; s->depth_func = depth_func; s->depth_mask = depth_mask;
   s->alpha_test = alpha_test; s->alpha_func = alpha_func; s->alpha_ref = alpha_ref;
   s->blend = blend; s->bsrc = bsrc; s->bdst = bdst;
@@ -241,13 +285,45 @@ static void light(const float *n, const float *c, float *out) {
   }
   out[3] = clamp01(dif[3]);
 }
-// One vertex: object position p (4), normal (or null), colour, texcoord -> clip space with lit colours and fog distance.
-static void vertex(CV *o, const float *p, const float *n, const float *c, const float *uv) {
+// The map shader's vertex stage for its mode 3 (shapes, MeshLambert per vertex): ambient + sun + every point light
+// (linear to its range), each side's own, unclamped. ne: the eye-space normal, normalized.
+static void map_vertex_light(const float *e, const float *ne, float *front, float *back) {
+  float d = ne[0] * u_sun[0] + ne[1] * u_sun[1] + ne[2] * u_sun[2];
+  for (int k = 0; k < 3; k++) { front[k] = u_amb[k] + u_suncol[k] * (d > 0 ? d : 0); back[k] = u_amb[k] + u_suncol[k] * (d < 0 ? -d : 0); }
+  for (int i = 0; i < map_lights; i++) {
+    const float *lp = u_lp + i * 4, *lc = u_lc + i * 4;
+    float l[3] = {lp[0] - e[0], lp[1] - e[1], lp[2] - e[2]}, r2 = l[0] * l[0] + l[1] * l[1] + l[2] * l[2];
+    if (r2 >= lp[3] * lp[3]) continue;  // out of range: adds 0
+    float r = sqrtf(r2), f = 1 - r / lp[3], k = (ne[0] * l[0] + ne[1] * l[1] + ne[2] * l[2]) / (r > 1e-4f ? r : 1e-4f);
+    for (int j = 0; j < 3; j++) { front[j] += lc[j] * f * (k > 0 ? k : 0); back[j] += lc[j] * f * (k < 0 ? -k : 0); }
+  }
+}
+// One vertex: object position p (4), normal (or null), colour, texcoords -> clip space with lit colours and fog distance.
+static void vertex(CV *o, const float *p, const float *n, const float *c, const float *uv, const float *uv1) {
   float e[4];
   for (int k = 0; k < 4; k++) e[k] = mv[k] * p[0] + mv[4 + k] * p[1] + mv[8 + k] * p[2] + mv[12 + k] * p[3];
   for (int k = 0; k < 4; k++) o->c[k] = proj[k] * e[0] + proj[4 + k] * e[1] + proj[8 + k] * e[2] + proj[12 + k] * e[3];
   o->u = uv[0]; o->v = uv[1];
+  o->u1 = uv1[0]; o->v1 = uv1[1];
+  memcpy(o->e, e, sizeof o->e);
   o->fogd = fabsf(e[2]);
+  if (map_on) {  // the map shader: its haze is by distance; mode 3 lights here, the other modes per pixel
+    o->fogd = sqrtf(e[0] * e[0] + e[1] * e[1] + e[2] * e[2]);
+    memcpy(o->col, c, sizeof o->col);
+    memcpy(o->bcol, c, sizeof o->col);
+    if (u_mode == 3) {
+      float ne[3] = {0, 0, 1}, front[3], back[3];
+      if (n) {
+        update_nmat();
+        for (int k = 0; k < 3; k++) ne[k] = nmat[k * 3] * n[0] + nmat[k * 3 + 1] * n[1] + nmat[k * 3 + 2] * n[2];
+        float l = sqrtf(ne[0] * ne[0] + ne[1] * ne[1] + ne[2] * ne[2]);
+        if (l > 0) for (int k = 0; k < 3; k++) ne[k] /= l;
+      }
+      map_vertex_light(e, ne, front, back);
+      for (int k = 0; k < 3; k++) { o->col[k] = c[k] * front[k]; o->bcol[k] = c[k] * back[k]; }
+    }
+    return;
+  }
   if (lighting) {
     float ne[3] = {0, 0, 1};
     if (n) {
@@ -295,13 +371,15 @@ static void project(SV *s, const CV *v, int back) {
   s->a[A_U] = v->u * iw; s->a[A_V] = v->v * iw;
   for (int k = 0; k < 4; k++) s->a[A_R + k] = c[k] * iw;
   s->a[A_FOG] = v->fogd * iw;
+  s->a[A_U1] = v->u1 * iw; s->a[A_V1] = v->v1 * iw;
+  for (int k = 0; k < 3; k++) s->a[A_PX + k] = v->e[k] * iw;
 }
 static void plane(float *out, const SV *v, float f0, float f1, float f2, float inv_area) {  // f = out[0] + out[1] x + out[2] y
   float dx1 = v[1].x - v[0].x, dy1 = v[1].y - v[0].y, dx2 = v[2].x - v[0].x, dy2 = v[2].y - v[0].y;
   float fx = ((f1 - f0) * dy2 - (f2 - f0) * dy1) * inv_area, fy = ((f2 - f0) * dx1 - (f1 - f0) * dx2) * inv_area;
   out[0] = f0 - fx * v[0].x - fy * v[0].y; out[1] = fx; out[2] = fy;
 }
-static void emit_tri(const SV *v, int st) {
+static void emit_tri(const SV *v, int st, int na) {
   float area = (v[1].x - v[0].x) * (v[2].y - v[0].y) - (v[2].x - v[0].x) * (v[1].y - v[0].y);
   if (!(area != 0) || !isfinite(area)) return;
   float ymin = fminf(v[0].y, fminf(v[1].y, v[2].y)), ymax = fmaxf(v[0].y, fmaxf(v[1].y, v[2].y));
@@ -320,7 +398,8 @@ static void emit_tri(const SV *v, int st) {
   float inv = 1 / area;
   plane(c->t.z, v, v[0].z, v[1].z, v[2].z, inv);
   plane(c->t.iw, v, v[0].iw, v[1].iw, v[2].iw, inv);
-  for (int k = 0; k < NA; k++) plane(c->t.at[k], v, v[0].a[k], v[1].a[k], v[2].a[k], inv);
+  c->t.na = na;
+  for (int k = 0; k < na; k++) plane(c->t.at[k], v, v[0].a[k], v[1].a[k], v[2].a[k], inv);
 }
 static void emit_line(const SV *a, const SV *b, int st) {
   const RState *s = &states[st];
@@ -390,16 +469,29 @@ static void polygon(const CV *const *in, int n) {
   for (int i = 0; i < cnt; i++) { const SV *a = &sv[i], *b = &sv[(i + 1) % cnt]; area += a->x * b->y - b->x * a->y; }
   int back = area > 0;
   if (cull_on && (cull_face == GL_FRONT_AND_BACK || (cull_face == GL_BACK) == back)) return;
-  if (back && lighting && two_side)
+  if (back && (map_on || (lighting && two_side)))  // the map shader picks its side's light, as gl_FrontFacing does
     for (int i = 0; i < cnt; i++) project(&sv[i], &buf[cur][i], 1);
   int st = cur_state();
   if (poly_line) {
     for (int i = 0; i < cnt; i++) emit_line(&sv[i], &sv[(i + 1) % cnt], st);
     return;
   }
+  const RState *s = &states[st];
+  int na = s->tex1 ? NA_UV1 : NA_BASE;
+  if (s->map && s->nl && (s->mode == 1 || s->mode == 2)) {  // eye positions only where a point light reaches
+    float lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
+    for (int i = 0; i < cnt; i++)
+      for (int k = 0; k < 3; k++) { float e = buf[cur][i].e[k]; if (e < lo[k]) lo[k] = e; if (e > hi[k]) hi[k] = e; }
+    for (int i = 0; i < s->nl && na < NA; i++) {
+      const float *l = light_sets + s->lights + i * 7;
+      float d2 = 0;
+      for (int k = 0; k < 3; k++) { float d = l[k] < lo[k] ? lo[k] - l[k] : l[k] > hi[k] ? l[k] - hi[k] : 0; d2 += d * d; }
+      if (d2 < l[3] * l[3]) na = NA;
+    }
+  }
   for (int i = 1; i + 1 < cnt; i++) {
     SV t[3] = {sv[0], sv[i], sv[i + 1]};
-    emit_tri(t, st);
+    emit_tri(t, st, na);
   }
 }
 static void tri3(const CV *a, const CV *b, const CV *c) { const CV *p[3] = {a, b, c}; polygon(p, 3); }
@@ -482,11 +574,47 @@ static inline float factor(int f, int k, const float *s, const float *d) {
   }
 }
 // One fragment: attributes already divided back by w. lambda: texture level of detail (log2 texels per pixel).
-static inline void fragment(const RState *s, size_t at, float z, const float *a, float lambda) {
+static inline void unpack_rgba(uint32_t p, float *t) {
+  t[0] = (p & 255) * (1 / 255.f); t[1] = (p >> 8 & 255) * (1 / 255.f); t[2] = (p >> 16 & 255) * (1 / 255.f); t[3] = (p >> 24) * (1 / 255.f);
+}
+// The map shader's fragment stage (main.cc map_program): 0 texel x colour; 1 the terrain, texel x min(colour (the bake)
+// + lights, 1); 2 a lightmapped building, texel x colour x min(lightmap + lights, 1); 3 texel x the vertex light; the
+// alpha cut; then the haze by distance, mixed by t (2 - t). Point lights here are the ones that are not static, and
+// only on triangles that one reaches (na == NA: eye positions interpolated). 0: discarded.
+static inline int map_fragment(const RState *s, const float *a, float lambda, int na, float *c) {
+  float t[4] = {1, 1, 1, 1};
+  if (s->tex) unpack_rgba(sample(s->tex, a[A_U], a[A_V], lambda), t);
+  if (s->mode == 1) memcpy(c, t, 4 * sizeof *c);
+  else for (int k = 0; k < 4; k++) c[k] = t[k] * a[A_R + k];
+  if (c[3] < s->cut) return 0;
+  if (s->mode == 1 || s->mode == 2) {
+    float add[3] = {0, 0, 0}, base[3];
+    if (na == NA)
+      for (int i = 0; i < s->nl; i++) {
+        const float *l = light_sets + s->lights + i * 7;
+        float d[3] = {a[A_PX] - l[0], a[A_PY] - l[1], a[A_PZ] - l[2]}, d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        if (d2 >= l[3] * l[3]) continue;
+        float f = 1 - sqrtf(d2) / l[3];
+        for (int k = 0; k < 3; k++) add[k] += l[4 + k] * f;
+      }
+    if (s->mode == 1) for (int k = 0; k < 3; k++) base[k] = a[A_R + k];
+    else if (s->tex1) { float m[4]; unpack_rgba(sample(s->tex1, a[A_U1], a[A_V1], 0), m); memcpy(base, m, sizeof base); }
+    else base[0] = base[1] = base[2] = 0;  // an unbound sampler reads black
+    for (int k = 0; k < 3; k++) { float m = base[k] + add[k]; c[k] *= m < 1 ? m : 1; }
+  }
+  if (s->hazed) {  // mixed before the output clamp (fragment's), as the shader's is
+    float h = clamp01((a[A_FOG] - s->haze[0]) / (1.02f * (s->haze[1] - s->haze[0]))), f = h * (2 - h);
+    for (int k = 0; k < 3; k++) c[k] = c[k] * (1 - f) + s->hazecol[k] * f;
+  }
+  return 1;
+}
+static inline void fragment(const RState *s, size_t at, float z, const float *a, float lambda, int na) {
   if (z < 0 || z > 1) return;  // far plane (near is clipped; rounding can leave a hair outside)
   if (s->depth_test && !depth_pass(s->depth_func, z, depth_buf[at])) return;
   float c[4] = {a[A_R], a[A_G], a[A_B], a[A_A]};
-  if (s->tex) {
+  if (s->map) {
+    if (!map_fragment(s, a, lambda, na, c)) return;
+  } else if (s->tex) {
     uint32_t p = sample(s->tex, a[A_U], a[A_V], lambda);
     float t[4] = {(p & 255) * (1 / 255.f), (p >> 8 & 255) * (1 / 255.f), (p >> 16 & 255) * (1 / 255.f), (p >> 24) * (1 / 255.f)};
     if (s->env == 0x1E01) memcpy(c, t, sizeof c);  // REPLACE
@@ -496,8 +624,13 @@ static inline void fragment(const RState *s, size_t at, float z, const float *a,
       c[3] *= t[3];
     }
   }
+  if (!s->map && s->tex1) {  // unit 1, modulate
+    float t[4];
+    unpack_rgba(sample(s->tex1, a[A_U1], a[A_V1], 0), t);
+    for (int k = 0; k < 4; k++) c[k] *= t[k];
+  }
   for (int k = 0; k < 4; k++) c[k] = clamp01(c[k]);
-  if (s->fog) {
+  if (s->fog && !s->map) {  // a shader replaces fixed-function fog
     float f = s->fog_end != s->fog_start ? clamp01((s->fog_end - a[A_FOG]) / (s->fog_end - s->fog_start)) : 1;
     for (int k = 0; k < 3; k++) c[k] = c[k] * f + s->fog_col[k] * (1 - f);
   }
@@ -530,7 +663,7 @@ static void raster_tri(const Cmd *c, int y0, int y1) {
   const RState *s = &states[c->state];
   const Tex *t = s->tex;
   float tw = t ? (float)t->w[0] : 0, th = t ? (float)t->h[0] : 0;
-  int lod = t && t->min != t->mag;
+  int lod = t && t->min != t->mag, na = c->t.na;
   for (int y = y0; y < y1; y++) {
     float yc = y + .5f;
     int xa = s->cx0, xb = s->cx1 - 1;
@@ -548,9 +681,9 @@ static void raster_tri(const Cmd *c, int y0, int y1) {
     enum { SUB = 8 };
     float xc = xa + .5f;
     float z = c->t.z[0] + c->t.z[1] * xc + c->t.z[2] * yc, iw = c->t.iw[0] + c->t.iw[1] * xc + c->t.iw[2] * yc, at[NA], a0[NA];
-    for (int k = 0; k < NA; k++) at[k] = c->t.at[k][0] + c->t.at[k][1] * xc + c->t.at[k][2] * yc;
+    for (int k = 0; k < na; k++) at[k] = c->t.at[k][0] + c->t.at[k][1] * xc + c->t.at[k][2] * yc;
     float w0 = 1 / iw;
-    for (int k = 0; k < NA; k++) a0[k] = at[k] * w0;
+    for (int k = 0; k < na; k++) a0[k] = at[k] * w0;
     size_t row = (size_t)y * W;
     for (int x = xa; x <= xb;) {
       int n = xb - x + 1 < SUB ? xb - x + 1 : SUB;
@@ -562,15 +695,15 @@ static void raster_tri(const Cmd *c, int y0, int y1) {
         lambda = r2 > 0 ? .5f * flog2(r2) : -100;
       }
       iw += c->t.iw[1] * n;
-      for (int k = 0; k < NA; k++) at[k] += c->t.at[k][1] * n;
+      for (int k = 0; k < na; k++) at[k] += c->t.at[k][1] * n;
       float w1 = 1 / iw, inv = 1.f / n;
-      for (int k = 0; k < NA; k++) { a1[k] = at[k] * w1; da[k] = (a1[k] - a0[k]) * inv; }
+      for (int k = 0; k < na; k++) { a1[k] = at[k] * w1; da[k] = (a1[k] - a0[k]) * inv; }
       for (int i = 0; i < n; i++, x++) {
-        fragment(s, row + x, z, a0, lambda);
+        fragment(s, row + x, z, a0, lambda, na);
         z += c->t.z[1];
-        for (int k = 0; k < NA; k++) a0[k] += da[k];
+        for (int k = 0; k < na; k++) a0[k] += da[k];
       }
-      memcpy(a0, a1, sizeof a0);
+      memcpy(a0, a1, na * sizeof *a0);
       w0 = w1;
     }
   }
@@ -587,7 +720,7 @@ static void raster_line(const Cmd *c, int y0, int y1) {
     if (y < y0 || y >= y1 || x < s->cx0 || x >= s->cx1) continue;
     float iw = p->iw + (q->iw - p->iw) * f, w = 1 / iw, a[NA];
     for (int k = 0; k < NA; k++) a[k] = (p->a[k] + (q->a[k] - p->a[k]) * f) * w;
-    fragment(s, (size_t)y * W + x, p->z + (q->z - p->z) * f, a, 0);
+    fragment(s, (size_t)y * W + x, p->z + (q->z - p->z) * f, a, 0, NA_UV1);
   }
 }
 static void raster_point(const Cmd *c, int y0, int y1) {
@@ -599,7 +732,7 @@ static void raster_point(const Cmd *c, int y0, int y1) {
   for (int y = ya; y < ya + n; y++) {
     if (y < y0 || y >= y1 || y < s->cy0 || y >= s->cy1) continue;
     for (int x = xa; x < xa + n; x++)
-      if (x >= s->cx0 && x < s->cx1) fragment(s, (size_t)y * W + x, p->z, a, 0);
+      if (x >= s->cx0 && x < s->cx1) fragment(s, (size_t)y * W + x, p->z, a, 0, NA_UV1);
   }
 }
 static void raster_clear(const Cmd *c, int y0, int y1) {
@@ -664,13 +797,14 @@ static void next_draw(void) {
 }
 static const CV *array_vertex(int i) {
   if (vstamp[i] == draw_id) return &vcache[i];
-  float p[4], n[3], c[4], uv[2] = {cur_uv[0], cur_uv[1]};
+  float p[4], n[3], c[4], uv[2] = {cur_uv[0], cur_uv[1]}, uv1[2] = {0, 0};
   fetch(&va, i, p, 4);
   if (va.size < 4) p[3] = 1;
   if (na.on) fetch(&na, i, n, 3);
   if (ca.on) fetch(&ca, i, c, 4); else memcpy(c, cur_col, sizeof c);
   if (ta.on) fetch(&ta, i, uv, 2);
-  vertex(&vcache[i], p, na.on ? n : 0, c, uv);
+  if (ta1.on) fetch(&ta1, i, uv1, 2);
+  vertex(&vcache[i], p, na.on ? n : 0, c, uv, uv1);
   vstamp[i] = draw_id;
   return &vcache[i];
 }
@@ -692,7 +826,7 @@ static const CV *geo_vertex(int i) {
   const Geo *g = cur_geo;
   float p[4] = {g->pos[i * 3], g->pos[i * 3 + 1], g->pos[i * 3 + 2], 1}, c[4], uv[2] = {g->uv ? g->uv[i * 2] : cur_uv[0], g->uv ? g->uv[i * 2 + 1] : cur_uv[1]};
   if (g->has_col) memcpy(c, g->col + i * 4, sizeof c); else memcpy(c, cur_col, sizeof c);
-  vertex(&vcache[i], p, g->has_nrm ? g->nrm + i * 3 : 0, c, uv);
+  vertex(&vcache[i], p, g->has_nrm ? g->nrm + i * 3 : 0, c, uv, (const float[2]){0, 0});  // ponytail: lists keep unit 0 only
   vstamp[i] = draw_id;
   return &vcache[i];
 }
@@ -818,7 +952,7 @@ static void set_cap(GLenum cap, int on) {
     case GL_DEPTH_TEST: depth_test = on; break;
     case GL_BLEND: blend = on; break;
     case GL_ALPHA_TEST: alpha_test = on; break;
-    case GL_TEXTURE_2D: tex_on = on; break;
+    case GL_TEXTURE_2D: if (active_unit) tex1_on = on; else tex_on = on; break;
     case GL_CULL_FACE: cull_on = on; return;
     case GL_SCISSOR_TEST: scissor_on = on; break;
     case GL_LIGHTING: lighting = on; return;
@@ -885,16 +1019,26 @@ static void free_tex(Tex *t) { for (int l = 0; l < 16; l++) free(t->px[l]); free
 API void sgl_DeleteTextures(GLsizei n, const GLuint *ids) {
   flush();
   for (int i = 0; i < n; i++)
-    if (ids[i] > 0 && (int)ids[i] < ntex && texs[ids[i]]) { free_tex(texs[ids[i]]); texs[ids[i]] = 0; if ((int)ids[i] == bound) bound = 0; }
+    if (ids[i] > 0 && (int)ids[i] < ntex && texs[ids[i]]) {
+      free_tex(texs[ids[i]]);
+      texs[ids[i]] = 0;
+      if ((int)ids[i] == bound) bound = 0;
+      if ((int)ids[i] == bound1) bound1 = 0;
+    }
   dirty();
 }
+static void bind(GLuint id) { if (active_unit) bound1 = id; else bound = id; dirty(); }
 API void sgl_BindTexture(GLenum target, GLuint id) {
   (void)target;
   if (compiling) { list_op(L_BIND, id, 0, 0); return; }
-  bound = id;
-  dirty();
+  bind(id);
 }
-static Tex *bound_tex(void) { return bound > 0 && bound < ntex && texs[bound] ? texs[bound] : &default_tex; }
+static Tex *bound_tex(void) {
+  int id = active_unit ? bound1 : bound;
+  return id > 0 && id < ntex && texs[id] ? texs[id] : &default_tex;
+}
+API void sgl_ActiveTexture(GLenum unit) { active_unit = unit == GL_TEXTURE1; }
+API void sgl_ClientActiveTexture(GLenum unit) { client_unit = unit == GL_TEXTURE1; }
 static void unpack(uint32_t *dst, int dst_w, int x, int y, int w, int h, GLenum format, const void *src) {
   int comps = format == GL_RGB ? 3 : 4, row_px = unpack_row ? unpack_row : w;
   size_t pitch = (size_t)row_px * comps;
@@ -960,6 +1104,7 @@ API void sgl_TexParameteri(GLenum target, GLenum p, GLint v) {
 }
 API void sgl_TexEnvi(GLenum target, GLenum p, GLint v) {
   (void)target;
+  if (active_unit) return;  // unit 1 modulates, the only mode the app gives it
   if (p == GL_TEXTURE_ENV_MODE) env_mode = v;
   else if (p == GL_RGB_SCALE) rgb_scale = (float)v;
   dirty();  // COMBINE_RGB / COMBINE_ALPHA: modulate, the only combine the app asks for
@@ -974,7 +1119,7 @@ API void sgl_End(void) { double t0 = now_ms(); assemble(prim_mode, batch, nbatch
 static void imm_vertex(float x, float y, float z) {
   batch = grow(batch, &cap_batch, nbatch + 1, sizeof *batch);
   float p[4] = {x, y, z, 1};
-  vertex(&batch[nbatch++], p, 0, cur_col, cur_uv);
+  vertex(&batch[nbatch++], p, 0, cur_col, cur_uv, (const float[2]){0, 0});
 }
 API void sgl_Vertex2f(GLfloat x, GLfloat y) { imm_vertex(x, y, 0); }
 API void sgl_Vertex3f(GLfloat x, GLfloat y, GLfloat z) { imm_vertex(x, y, z); }
@@ -989,7 +1134,7 @@ static Array *array_of(GLenum a) {
   switch (a) {
     case GL_VERTEX_ARRAY: return &va;
     case GL_NORMAL_ARRAY: return &na;
-    case GL_TEXTURE_COORD_ARRAY: return &ta;
+    case GL_TEXTURE_COORD_ARRAY: return client_unit ? &ta1 : &ta;
     case GL_COLOR_ARRAY: return &ca;
   }
   return 0;
@@ -998,7 +1143,10 @@ API void sgl_EnableClientState(GLenum a) { Array *p = array_of(a); if (p) p->on 
 API void sgl_DisableClientState(GLenum a) { Array *p = array_of(a); if (p) p->on = 0; }
 API void sgl_VertexPointer(GLint size, GLenum type, GLsizei stride, const void *p) { va.size = size; va.type = type; va.stride = stride; va.p = p; }
 API void sgl_NormalPointer(GLenum type, GLsizei stride, const void *p) { na.size = 3; na.type = type; na.stride = stride; na.p = p; }
-API void sgl_TexCoordPointer(GLint size, GLenum type, GLsizei stride, const void *p) { ta.size = size; ta.type = type; ta.stride = stride; ta.p = p; }
+API void sgl_TexCoordPointer(GLint size, GLenum type, GLsizei stride, const void *p) {
+  Array *a = client_unit ? &ta1 : &ta;
+  a->size = size; a->type = type; a->stride = stride; a->p = p;
+}
 API void sgl_ColorPointer(GLint size, GLenum type, GLsizei stride, const void *p) { ca.size = size; ca.type = type; ca.stride = stride; ca.p = p; }
 API GLuint sgl_GenLists(GLsizei n) {
   static int cap;
@@ -1029,7 +1177,7 @@ API void sgl_CallList(GLuint id) {
     switch (o->op) {
       case L_ENABLE: set_cap(o->arg, 1); break;
       case L_DISABLE: set_cap(o->arg, 0); break;
-      case L_BIND: bound = o->arg; dirty(); break;
+      case L_BIND: bind(o->arg); break;
       case L_COLOR: memcpy(cur_col, o->f, sizeof cur_col); break;
       case L_DRAW: { double t0 = now_ms(); draw_geo(o->geo); st_list += now_ms() - t0; break; }
     }
@@ -1103,10 +1251,80 @@ API const GLubyte *sgl_GetString(GLenum name) {
   return (const GLubyte *)"";  // GL_EXTENSIONS
 }
 
+// GL 2.0: no GLSL compiler. A shader compiles when its source carries the map shader's tag (its LIGHTS read from the
+// source); a program links when both of its shaders do, and then draws as map_vertex_light and map_fragment.
+enum { MAX_SHADERS = 64 };
+static struct { int used, map, lights; } shaders[MAX_SHADERS], programs[MAX_SHADERS];  // index = id
+static int new_id(void *table, size_t size) {
+  for (int i = 1; i < MAX_SHADERS; i++) {
+    int *used = (int *)((char *)table + i * size);
+    if (!*used) { memset(used, 0, size); *used = 1; return i; }
+  }
+  return 0;
+}
+API GLuint sgl_CreateShader(GLenum type) { (void)type; return new_id(shaders, sizeof *shaders); }
+API void sgl_ShaderSource(GLuint id, GLsizei n, const GLchar *const *src, const GLint *len) {
+  if (id >= MAX_SHADERS || !shaders[id].used) return;
+  shaders[id].map = 0;
+  for (int i = 0; i < n; i++) {
+    if (len && len[i] >= 0) continue;  // ponytail: the app passes NUL-terminated sources
+    if (strstr(src[i], "// softgl: map shader")) shaders[id].map = 1;
+    const char *d = strstr(src[i], "#define LIGHTS ");
+    if (d) shaders[id].lights = atoi(d + 15);
+  }
+}
+API void sgl_CompileShader(GLuint id) { (void)id; }
+API void sgl_GetShaderiv(GLuint id, GLenum p, GLint *out) { *out = p == GL_COMPILE_STATUS && id < MAX_SHADERS && shaders[id].map; }
+API void sgl_GetShaderInfoLog(GLuint id, GLsizei len, GLsizei *n, GLchar *out) {
+  (void)id;
+  int k = snprintf(out, len, "softgl draws only the map shader; per-vertex light instead");
+  if (n) *n = k < len ? k : len - 1;
+}
+API GLuint sgl_CreateProgram(void) { int id = new_id(programs, sizeof *programs); if (id) programs[id].map = 1; return id; }
+API void sgl_AttachShader(GLuint p, GLuint s) {
+  if (p >= MAX_SHADERS || s >= MAX_SHADERS) return;
+  programs[p].map = programs[p].map && shaders[s].map;
+  if (shaders[s].lights > programs[p].lights) programs[p].lights = shaders[s].lights;
+}
+API void sgl_LinkProgram(GLuint p) { (void)p; }
+API void sgl_GetProgramiv(GLuint p, GLenum what, GLint *out) { *out = what == GL_LINK_STATUS && p < MAX_SHADERS && programs[p].map; }
+API void sgl_UseProgram(GLuint p) {
+  map_on = p && p < MAX_SHADERS && programs[p].used && programs[p].map;
+  map_lights = map_on ? (programs[p].lights < MAX_LIGHTS ? programs[p].lights : MAX_LIGHTS) : 0;
+  light_set = -1;
+  dirty();
+}
+API GLint sgl_GetUniformLocation(GLuint p, const GLchar *name) {
+  (void)p;
+  for (int i = 0; i < U_COUNT; i++) if (!strcmp(name, uniform_names[i])) return i;
+  return -1;
+}
+API void sgl_Uniform1i(GLint at, GLint v) {
+  if (at == U_MODE) u_mode = v;
+  else if (at == U_FOG) u_fog = v;  // U_TEX, U_LMAP: units 0 and 1, as the app sets them
+  dirty();
+}
+API void sgl_Uniform1f(GLint at, GLfloat v) { if (at == U_CUT) u_cut = v; dirty(); }
+API void sgl_Uniform2f(GLint at, GLfloat x, GLfloat y) { if (at == U_HAZE) { u_haze[0] = x; u_haze[1] = y; } dirty(); }
+API void sgl_Uniform3f(GLint at, GLfloat x, GLfloat y, GLfloat z) {
+  float *u = at == U_HAZECOL ? u_hazecol : at == U_SUN ? u_sun : at == U_SUNCOL ? u_suncol : at == U_AMB ? u_amb : 0;
+  if (u) { u[0] = x; u[1] = y; u[2] = z; }
+  dirty();
+}
+API void sgl_Uniform4fv(GLint at, GLsizei n, const GLfloat *v) {
+  float *u = at == U_LP ? u_lp : at == U_LC ? u_lc : 0;
+  if (!u) return;
+  memcpy(u, v, (size_t)(n < MAX_LIGHTS ? n : MAX_LIGHTS) * 4 * sizeof *v);
+  light_set = -1;
+  dirty();
+}
+API void sgl_DeleteShader(GLuint id) { if (id < MAX_SHADERS) shaders[id].used = 0; }
+API void sgl_DeleteProgram(GLuint id) { if (id < MAX_SHADERS) programs[id].used = 0; }
+
 void *softgl_proc(const char *name) {
   static const struct { const char *name; void *fn; } table[] = {
 #define X(ret, name, args) {"gl" #name, (void *)sgl_##name},
-      GL_FUNCS(X)
+      GL_FUNCS(X) GL13_FUNCS(X) GL2_FUNCS(X)
 #undef X
   };
   for (size_t i = 0; i < sizeof table / sizeof *table; i++)

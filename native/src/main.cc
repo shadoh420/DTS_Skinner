@@ -4653,12 +4653,14 @@ static unsigned lit_program(int *u_light) {
 // take only the lights that are not static (those are in their bakes). Haze: GridRender::getHaze by distance from the
 // eye, t = (d - start) / (1.02 (end - start)), mixed by t (2 - t). Point lights are compiled in, as the page does.
 // ponytail: every light is summed for every terrain and building pixel, as on the page; cull by distance if one stutters.
+// The software renderer (softgl.c) compiles no GLSL: it knows this shader by its tag and draws it in C (map_vertex_light,
+// map_fragment), so a change here needs the same change there.
 struct MapGL {
   unsigned prog = 0, white = 0;
   int lights = 0, u_mode = -1, u_cut = -1, u_fog = -1, u_haze = -1, u_hazecol = -1, u_sun = -1, u_suncol = -1, u_amb = -1, u_lp = -1, u_lc = -1;
 } MG;
 static unsigned map_program(int lights) {
-  std::string head = "#define LIGHTS " + std::to_string(lights) + "\n"
+  std::string head = "// softgl: map shader\n#define LIGHTS " + std::to_string(lights) + "\n"
       "uniform int mode;\n"
       "#if LIGHTS > 0\nuniform vec4 lp[LIGHTS], lc[LIGHTS];\n#endif\n"  // eye position + range; colour + 1 when static
       "varying vec3 pos, front, back; varying vec2 uv0, uv1; varying vec4 col;\n";
