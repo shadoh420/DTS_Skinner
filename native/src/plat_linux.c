@@ -5,6 +5,9 @@
 #include "plat_rename.h"
 #include "plat.h"
 #include "softgl.h"
+#include "third_party/stb/stb_truetype.h"  // Cosmopolitan's own stb (build.sh compiles it from the Cosmopolitan tree)
+#include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -19,7 +22,9 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <strings.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -943,7 +948,90 @@ int plat_clipboard(char *out, int len) {  // ponytail: borrows xclip, xsel or wl
   const char *a[] = {"xclip", "-o", "-selection", "clipboard", 0}, *b[] = {"xsel", "-ob", 0}, *c[] = {"wl-paste", "-n", 0};
   return run(a, out, len) == 1 || run(b, out, len) == 1 || run(c, out, len) == 1;
 }
-int plat_glyph(unsigned cp, int size, unsigned char *alpha) { return 0; }  // ponytail: no system font; the VGA font only
+// System fonts for the characters the VGA font lacks: TrueType/OpenType files under the usual font folders (no
+// fontconfig), plain monospaced faces first as Windows asks for Consolas, each opened on first need. The first face
+// that has the character draws it at an em of `size` pixels, baseline at its ascent, without smoothing (as GDI's
+// NONANTIALIASED_QUALITY). ponytail: the first face of a .ttc only; colour-bitmap emoji fonts draw nothing.
+static struct font { char path[480]; int state; stbtt_fontinfo info; } *fonts;  // state 0 unopened, 1 open, -1 unusable
+static int nfonts;
+static void list_fonts(const char *dir, int depth) {
+  DIR *d = opendir(dir);
+  if (!d) return;  // also every file the walk tries as a folder
+  for (struct dirent *e; (e = readdir(d));) {
+    if (e->d_name[0] == '.') continue;
+    char p[480];
+    if (snprintf(p, sizeof p, "%s/%s", dir, e->d_name) >= (int)sizeof p) continue;
+    const char *x = strrchr(e->d_name, '.');
+    if (x && (!strcasecmp(x, ".ttf") || !strcasecmp(x, ".otf") || !strcasecmp(x, ".ttc"))) {
+      if (!(nfonts & 63) && !(fonts = realloc(fonts, (nfonts + 64) * sizeof *fonts))) { nfonts = 0; break; }
+      memset(&fonts[nfonts], 0, sizeof *fonts);
+      strcpy(fonts[nfonts++].path, p);
+    } else if (depth < 6) list_fonts(p, depth + 1);
+  }
+  closedir(d);
+}
+static int font_rank(const char *path) {  // 0: plain monospaced, 1: monospaced, 2: plain, 3: the rest
+  char n[480];
+  int i = 0;
+  for (const char *c = strrchr(path, '/') + 1; *c; c++) n[i++] = tolower((unsigned char)*c);
+  n[i] = 0;
+  return (strstr(n, "mono") ? 0 : 2) + (strstr(n, "bold") || strstr(n, "italic") || strstr(n, "oblique"));
+}
+static int font_order(const void *a, const void *b) {
+  const char *x = ((const struct font *)a)->path, *y = ((const struct font *)b)->path;
+  return font_rank(x) != font_rank(y) ? font_rank(x) - font_rank(y) : strcmp(x, y);
+}
+static int font_open(struct font *f) {
+  if (f->state) return f->state > 0;
+  f->state = -1;
+  struct stat st;
+  int fd = open(f->path, O_RDONLY);
+  if (fd < 0) return 0;
+  void *m = fstat(fd, &st) || st.st_size < 64 ? MAP_FAILED : mmap(0, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+  close(fd);
+  if (m == MAP_FAILED) return 0;
+  int off = stbtt_GetFontOffsetForIndex(m, 0);
+  if (off < 0 || !stbtt_InitFont(&f->info, m, off)) { munmap(m, st.st_size); return 0; }
+  return f->state = 1;
+}
+int plat_glyph(unsigned cp, int size, unsigned char *alpha) {
+  static int listed;
+  if (!listed) {
+    listed = 1;
+    char p[480];
+    const char *home = getenv("HOME");
+    list_fonts("/usr/share/fonts", 0);
+    list_fonts("/usr/local/share/fonts", 0);
+    if (home && snprintf(p, sizeof p, "%s/.local/share/fonts", home) < (int)sizeof p) list_fonts(p, 0);
+    if (home && snprintf(p, sizeof p, "%s/.fonts", home) < (int)sizeof p) list_fonts(p, 0);
+    if (nfonts) qsort(fonts, nfonts, sizeof *fonts, font_order);
+  }
+  if (size < 4 || size > 64) return 0;
+  static float ascent;  // in ems, of the first face that opens: every face shares its baseline, as GDI's font linking
+  for (int i = 0; i < nfonts; i++) {  // does (Noto CJK's own ascent, 1.16 em, would push its glyphs out of the cell)
+    stbtt_fontinfo *f = &fonts[i].info;
+    int g, asc, x0, y0, x1, y1;
+    if (!font_open(&fonts[i])) continue;
+    if (!ascent) stbtt_GetFontVMetrics(f, &asc, 0, 0), ascent = asc * stbtt_ScaleForMappingEmToPixels(f, 1);
+    if (!(g = stbtt_FindGlyphIndex(f, cp))) continue;
+    float s = stbtt_ScaleForMappingEmToPixels(f, size);
+    stbtt_GetGlyphBitmapBox(f, g, s, s, &x0, &y0, &x1, &y1);
+    int w = x1 - x0, h = y1 - y0, base = (int)(ascent * size + .5f), lit = 0;
+    if (w <= 0 || h <= 0 || w > 4 * size || h > 4 * size) continue;  // no outline here (an emoji bitmap): the next face
+    unsigned char *px = calloc(w, h);
+    if (!px) return 0;
+    stbtt_MakeGlyphBitmap(f, px, w, h, w, s, s, g);
+    memset(alpha, 0, size * size);
+    for (int y = 0; y < h; y++)
+      for (int x = 0; x < w; x++) {
+        int ax = x0 + x, ay = base + y0 + y;
+        if (ax >= 0 && ax < size && ay >= 0 && ay < size && px[y * w + x] > 127) alpha[ay * size + ax] = 255, lit++;
+      }
+    free(px);
+    if (lit) return 1;
+  }
+  return 0;
+}
 void plat_lower(const char *in, char *out, int len) {  // UTF-8 through towlower
   int o = 0;
   while (*in && o < len - 4) {
