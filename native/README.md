@@ -5,6 +5,12 @@ window (Win32 + OpenGL on Windows; X11 or the framebuffer, with the built-in sof
 [Linux](#linux)),
 draws its own UI, and needs no browser, server, Python or runtime. Models, textures, settings and exports stay outside it.
 
+| ![Raindance in the map view, on Linux (X11)](../docs/screenshots/native-linux-map.jpg) | ![The disc launcher's sequences, sounds and textures, on Linux (X11)](../docs/screenshots/native-linux-model.jpg) |
+|:---:|:---:|
+| A map: Raindance, with its sky, rain and haze | A model: the disc launcher's sequences, sounds and textures |
+
+Both are the Linux build in an X11 window; on Windows it looks the same.
+
 What it does today, for Tribes 1 `.dts` shapes and `.dis` interiors:
 
 - **Library:** choose a folder once ("Choose library"), such as a Tribes `base` folder. It is searched recursively for
@@ -230,7 +236,7 @@ only with `--settings`, and refuse to edit tags, families or notes unless `SKINN
 
 ## Linux
 
-The same `skinner.exe` runs on x86-64 Linux; it needs no libraries. Where the system hands `MZ` files to Wine or to
+The same `skinner.exe` runs on x86-64 Linux; it needs no libraries. A downloaded copy needs `chmod +x` first. Where the system hands `MZ` files to Wine or to
 Windows (WSL does), start it through Cosmopolitan's loader: `ape-x86_64.elf skinner.exe ...`. It draws with the
 software renderer above, in one of two ways, chosen with `--video` (or `SKINNER_VIDEO`):
 

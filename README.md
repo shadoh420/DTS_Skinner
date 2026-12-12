@@ -15,7 +15,7 @@ Browse, reskin and export models from Tribes, Quake, Unreal, Wolfenstein and a d
 - **Texture workshop:** a large gallery with your own tags, size and hue search, and rotate/flip copies.
 - **Your own families and notes:** sort models into families per game, and keep a note on any model or map (`local-data/notes.json`, readable by scripts and agents). Tribes 1's catalog comes sorted the way the game's files group it (Armors, Weapons, InteriorShapes and so on).
 
-**DTS Skinner native** (`DTS-Skinner-native-vN-Windows.exe` on each release) is a single Windows program for Tribes 1 that needs no install, browser or data ZIP: run it and choose a Tribes folder. It opens models (from loose files, `.vol` volumes or zips) and maps, plays sequences with their weapon sounds, swaps textures, and exports GLB and OBJ. It shares families, tags and notes with the web app. See [native/README.md](native/README.md).
+**DTS Skinner native** (`DTS-Skinner-native-vN.exe` on each release) is a single program for Tribes 1 that needs no install, browser or data ZIP: run it and choose a Tribes folder. It is built with [Cosmopolitan](https://github.com/jart/cosmopolitan), so the same file runs on Windows and on x86-64 Linux (X11 or the console framebuffer). It opens models (from loose files, `.vol` volumes or zips) and maps, plays sequences with their weapon sounds, swaps textures, and exports GLB and OBJ. It shares families, tags and notes with the web app. See [native/README.md](native/README.md).
 
 Nothing is shipped from the games except the stock Tribes 1 and 2 content in the data ZIP: every other game is imported from your install with its page's **Import** box.
 
