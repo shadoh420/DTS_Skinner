@@ -1,0 +1,695 @@
+// Linux and the BSDs: one window on X11, spoken over its socket (no Xlib). The software GL (softgl.c) draws every
+// frame. SKINNER_VIDEO (or --video): x11, or unset (auto).
+#define PLAT_PREFIX lin
+#include "plat_rename.h"
+#include "plat.h"
+#include "softgl.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <poll.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#include <wctype.h>
+
+enum { NONE, X11 };
+static int backend, width_, height_, mouse_x, mouse_y, quiet, walking, walk_x, walk_y, focused = 1;
+static int shift_, ctrl_, alt_, caps_;
+static PlatEvent queue[256];
+static int head, tail;
+
+static void push(PlatEvent e) {
+  int next = (tail + 1) % 256;
+  if (next == head) return;  // ponytail: drops input when 255 events queue up unread; the app drains every frame
+  queue[tail] = e;
+  tail = next;
+}
+static int mods(void) { return (shift_ ? MOD_SHIFT : 0) | (ctrl_ ? MOD_CTRL : 0); }
+
+// A key as Windows delivers it: WM_KEYDOWN (again while held), WM_KEYUP, and the WM_CHAR TranslateMessage makes,
+// control characters included (Backspace 8, Enter 13, Esc 27, Ctrl+V 22), which the text boxes rely on.
+static void key(int vk, int down, int ch) {
+  PlatEvent e = {0};
+  e.type = down ? EV_KEYDOWN : EV_KEYUP;
+  e.key = vk;
+  e.mods = mods();
+  push(e);
+  if (vk == KEY_SHIFT) shift_ = down;
+  if (vk == 17) ctrl_ = down;
+  if (vk == KEY_ALT) alt_ = down;
+  if (!down || !ch) return;
+  if (ctrl_ && ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z'))) ch &= 0x1f;
+  else if (ctrl_ || alt_) return;
+  e.type = EV_CHAR;
+  e.ch = ch;
+  e.mods = mods();
+  push(e);
+}
+static void mouse(int type, int button, int x, int y) {
+  PlatEvent e = {0};
+  e.type = type; e.button = button; e.x = mouse_x = x; e.y = mouse_y = y; e.mods = mods();
+  push(e);
+}
+static void resized(int w, int h) {
+  if (w == width_ && h == height_) return;
+  width_ = w; height_ = h;
+  softgl_resize(w, h);
+  PlatEvent e = {0};
+  e.type = EV_RESIZE; e.x = w; e.y = h;
+  push(e);
+}
+
+// ---- X11 ----
+static int xfd = -1;
+static uint8_t rbuf[1 << 16];
+static int rlen;
+static uint32_t xid_base, xid_mask, xid_next, root, win, gc, blank_cursor;
+static int max_request, image_msb, min_kc, kpk, nkeys;
+static uint32_t *keysyms;
+static int keymap_stale;
+static uint32_t a_protocols, a_delete, a_net_name, a_utf8, a_state, a_fullscreen, a_active, a_user_time;
+
+static uint32_t u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }  // the server answers in our order
+static uint16_t u16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
+static uint32_t xid(void) { return xid_base | (xid_next++ & xid_mask); }
+
+static int xsend(const void *p, size_t n) {
+  for (const char *c = p; n;) {
+    ssize_t k = write(xfd, c, n);
+    if (k < 0 && errno == EINTR) continue;
+    if (k <= 0) return -1;
+    c += k; n -= k;
+  }
+  return 0;
+}
+// Requests are built in 32-bit words: word 0 is opcode, the byte after it, and the length in words.
+static uint32_t head32(int op, int data, int words) { return op | data << 8 | (uint32_t)words << 16; }
+static int xread(int timeout) {  // more bytes from the server; -1 when it hung up
+  struct pollfd p = {xfd, POLLIN, 0};
+  if (poll(&p, 1, timeout) <= 0) return 0;
+  ssize_t k = read(xfd, rbuf + rlen, sizeof rbuf - rlen);
+  if (k <= 0) return -1;
+  rlen += k;
+  return 1;
+}
+static int msg_size(const uint8_t *p) { return p[0] == 1 || (p[0] & 0x7f) == 35 ? 32 + 4 * (int)u32(p + 4) : 32; }
+
+static uint32_t sym(int kc, int col) {
+  int i = kc - min_kc;
+  return keysyms && i >= 0 && i < nkeys && col < kpk ? keysyms[i * kpk + col] : 0;
+}
+static int vk_of(uint32_t s) {
+  if (s >= 'a' && s <= 'z') return s - 32;
+  if ((s >= 'A' && s <= 'Z') || (s >= '0' && s <= '9') || s == ' ') return s;
+  if (s >= 0xffbe && s <= 0xffc9) return 0x70 + (s - 0xffbe);  // F1-F12
+  if (s >= 0xffb0 && s <= 0xffb9) return 0x60 + (s - 0xffb0);  // keypad digits
+  switch (s) {
+    case 0xff0d: case 0xff8d: return KEY_ENTER;
+    case 0xff1b: return KEY_ESCAPE;
+    case 0xff08: return 8;
+    case 0xff09: return 9;
+    case 0xffff: return 0x2e;
+    case 0xff63: return 0x2d;
+    case 0xff50: return 0x24;
+    case 0xff57: return 0x23;
+    case 0xff55: return 0x21;
+    case 0xff56: return 0x22;
+    case 0xff51: return KEY_LEFT;
+    case 0xff52: return KEY_UP;
+    case 0xff53: return KEY_RIGHT;
+    case 0xff54: return KEY_DOWN;
+    case 0xffe1: case 0xffe2: return KEY_SHIFT;
+    case 0xffe3: case 0xffe4: return 17;
+    case 0xffe9: case 0xffea: case 0xffe7: case 0xffe8: return KEY_ALT;
+    case '`': return KEY_BACKQUOTE;
+    case '-': return 0xbd;
+    case '=': return 0xbb;
+    case '[': return 0xdb;
+    case ']': return 0xdd;
+    case '\\': return 0xdc;
+    case ';': return 0xba;
+    case '\'': return 0xde;
+    case ',': return 0xbc;
+    case '.': return 0xbe;
+    case '/': return 0xbf;
+  }
+  return 0;
+}
+static int ucs_of(uint32_t s) {
+  if ((s >= 0x20 && s <= 0x7e) || (s >= 0xa0 && s <= 0xff)) return s;
+  if ((s & 0xff000000) == 0x01000000) return s & 0xffffff;
+  switch (s) {
+    case 0xff08: return 8;
+    case 0xff09: return 9;
+    case 0xff0d: case 0xff8d: return 13;
+    case 0xff1b: return 27;
+  }
+  return 0;
+}
+
+static void walk_home(void) {  // the pointer back to the hold point, so the next move is a fresh delta
+  uint32_t q[6] = {head32(41, 0, 6), 0, win, 0, 0, (uint32_t)(walk_x & 0xffff) | (uint32_t)walk_y << 16};
+  xsend(q, sizeof q);
+}
+
+static void x_event(const uint8_t *p, const uint8_t *next) {
+  int code = p[0] & 0x7f, x = (int16_t)u16(p + 24), y = (int16_t)u16(p + 26), state = u16(p + 28);
+  switch (code) {
+    case 2: case 3: {  // KeyPress, KeyRelease
+      if (quiet) return;
+      // Held keys repeat as release + press with one timestamp: keep the press only, as Windows repeats WM_KEYDOWN.
+      if (code == 3 && next && (next[0] & 0x7f) == 2 && next[1] == p[1] && u32(next + 4) == u32(p + 4)) return;
+      shift_ = state & 1; ctrl_ = (state & 4) != 0; caps_ = (state & 2) != 0;
+      uint32_t s0 = sym(p[1], 0), s1 = sym(p[1], 1), s = shift_ && s1 ? s1 : s0;
+      if (caps_ && s < 0x100 && ((s >= 'a' && s <= 'z') || (s >= 'A' && s <= 'Z'))) s ^= 0x20;
+      int vk = vk_of(s0);
+      if (vk) key(vk, code == 2, ucs_of(s));
+      return;
+    }
+    case 4: case 5: {  // ButtonPress, ButtonRelease
+      if (quiet) return;
+      shift_ = state & 1; ctrl_ = (state & 4) != 0;
+      int b = p[1];
+      if (b == 4 || b == 5) {
+        if (code == 5) return;
+        PlatEvent e = {0};
+        e.type = EV_WHEEL; e.wheel = b == 4 ? 1 : -1; e.x = mouse_x = x; e.y = mouse_y = y; e.mods = mods();
+        push(e);
+      } else if (b <= 3) {
+        mouse(code == 4 ? EV_MOUSEDOWN : EV_MOUSEUP, b == 1 ? 0 : b == 3 ? 1 : 2, x, y);
+      }
+      return;
+    }
+    case 6:  // MotionNotify
+      if (quiet) return;
+      shift_ = state & 1; ctrl_ = (state & 4) != 0;
+      mouse(EV_MOUSEMOVE, 0, x, y);
+      if (walking && (x != walk_x || y != walk_y)) walk_home();
+      return;
+    case 9: case 10:  // FocusIn, FocusOut (grabs coming and going are not focus changes)
+      if (p[8] == 1 || p[8] == 2) return;
+      focused = code == 9;
+      if (!focused) {
+        PlatEvent e = {0};
+        e.type = EV_BLUR;
+        push(e);
+        shift_ = ctrl_ = alt_ = 0;
+      }
+      return;
+    case 12:  // Expose: draw again
+      if (!u16(p + 16)) { PlatEvent e = {0}; e.type = EV_RESIZE; e.x = width_; e.y = height_; push(e); }
+      return;
+    case 22:  // ConfigureNotify
+      if (u32(p + 8) == win) resized(u16(p + 20), u16(p + 22));
+      return;
+    case 33:  // ClientMessage: the window manager's close button
+      if (u32(p + 8) == a_protocols && u32(p + 12) == a_delete) { PlatEvent e = {0}; e.type = EV_QUIT; push(e); }
+      return;
+    case 34:  // MappingNotify: the keyboard layout changed
+      if (p[4] == 1) keymap_stale = 1;
+      return;
+  }
+}
+// Handles every whole message received; with want_reply it stops at the first reply (or error) and returns it.
+static uint8_t *x_pump(int want_reply) {
+  int at = 0;
+  uint8_t *reply = 0;
+  while (rlen - at >= 32) {
+    int n = msg_size(rbuf + at);
+    if (n > (int)sizeof rbuf) { rlen = 0; return 0; }  // ponytail: a reply over 64 KB is dropped (none is asked for)
+    if (rlen - at < n) break;
+    uint8_t *p = rbuf + at;
+    at += n;
+    if (p[0] <= 1) {  // reply, or error (an error answers our request too: it is returned to whoever waits)
+      if (want_reply && !reply) { reply = malloc(n); memcpy(reply, p, n); break; }
+      if (p[0] == 0) fprintf(stderr, "x11: error %d from request %d\n", p[1], p[10]);
+      continue;
+    }
+    x_event(p, rlen - at >= 32 ? rbuf + at : 0);
+  }
+  memmove(rbuf, rbuf + at, rlen - at);
+  rlen -= at;
+  return reply;
+}
+static uint8_t *x_reply(void) {  // the reply to the request just sent (0 on an error or a lost server)
+  for (;;) {
+    uint8_t *r = x_pump(1);
+    if (r) { if (r[0] == 1) return r; free(r); return 0; }
+    if (xread(-1) < 0) return 0;
+  }
+}
+static uint32_t atom(const char *name) {
+  uint32_t q[16] = {0};
+  int n = strlen(name), words = 2 + (n + 3) / 4;
+  q[0] = head32(16, 0, words);
+  q[1] = n;
+  memcpy(q + 2, name, n);
+  xsend(q, words * 4);
+  uint8_t *r = x_reply();
+  uint32_t a = r ? u32(r + 8) : 0;
+  free(r);
+  return a;
+}
+static void load_keymap(void) {
+  uint32_t q[2] = {head32(101, 0, 2), (uint32_t)min_kc | (uint32_t)nkeys << 8};
+  xsend(q, sizeof q);
+  uint8_t *r = x_reply();
+  if (!r) return;
+  free(keysyms);
+  kpk = r[1];
+  keysyms = malloc(4 * (size_t)nkeys * kpk);
+  memcpy(keysyms, r + 32, 4 * (size_t)nkeys * kpk);
+  free(r);
+  keymap_stale = 0;
+}
+static void set_prop(uint32_t prop, uint32_t type, int format, const void *data, int count) {
+  int bytes = count * format / 8, words = 6 + (bytes + 3) / 4;
+  uint32_t *q = calloc(words, 4);
+  q[0] = head32(18, 0, words);
+  q[1] = win; q[2] = prop; q[3] = type; q[4] = format; q[5] = count;
+  memcpy(q + 6, data, bytes);
+  xsend(q, words * 4);
+  free(q);
+}
+static void x_title(const char *title) {
+  set_prop(39, 31, 8, title, strlen(title));  // WM_NAME, STRING
+  if (a_net_name && a_utf8) set_prop(a_net_name, a_utf8, 8, title, strlen(title));
+}
+static void client_message(uint32_t type, uint32_t d0, uint32_t d1, uint32_t d2) {  // to the window manager
+  uint32_t q[11] = {head32(25, 0, 11), root, 0x180000};  // SendEvent; SubstructureRedirect | SubstructureNotify
+  uint8_t *e = (uint8_t *)(q + 3);
+  e[0] = 33; e[1] = 32;
+  uint32_t body[7] = {win, type, d0, d1, d2, 0, 0};
+  memcpy(e + 4, body, 28);
+  xsend(q, sizeof q);
+}
+
+// MIT-MAGIC-COOKIE-1 for this display number from $XAUTHORITY or ~/.Xauthority (big-endian lengths).
+static int cookie(const char *number, uint8_t *data, int max) {
+  char path[1024];
+  const char *f = getenv("XAUTHORITY"), *home = getenv("HOME");
+  if (!f || !*f) { if (!home) return 0; snprintf(path, sizeof path, "%s/.Xauthority", home); f = path; }
+  FILE *in = fopen(f, "rb");
+  if (!in) return 0;
+  int found = 0;
+  for (;;) {
+    uint8_t h[2], s[4][256];
+    int len[4];
+    if (fread(h, 1, 2, in) != 2) break;  // family
+    int ok = 1;
+    for (int i = 0; i < 4 && ok; i++) {  // address, number, name, data
+      ok = fread(h, 1, 2, in) == 2;
+      len[i] = h[0] << 8 | h[1];
+      ok = ok && len[i] < 256 && fread(s[i], 1, len[i], in) == (size_t)len[i];
+    }
+    if (!ok) break;
+    if ((len[1] == 0 || (len[1] == (int)strlen(number) && !memcmp(s[1], number, len[1]))) &&
+        len[2] == 18 && !memcmp(s[2], "MIT-MAGIC-COOKIE-1", 18) && len[3] <= max) {
+      memcpy(data, s[3], len[3]);
+      found = len[3];
+      break;
+    }
+  }
+  fclose(in);
+  return found;
+}
+
+static int x11_open(const char *title, int w, int h, char *err, int errlen) {
+  const char *d = getenv("DISPLAY");
+  if (!d || !*d) { snprintf(err, errlen, "no DISPLAY"); return -1; }
+  const char *colon = strrchr(d, ':');
+  if (!colon) { snprintf(err, errlen, "DISPLAY=%s is not host:number", d); return -1; }
+  char host[256], number[16];
+  snprintf(host, sizeof host, "%.*s", (int)(colon - d), d);
+  snprintf(number, sizeof number, "%d", atoi(colon + 1));
+  if (!*host || !strcmp(host, "unix")) {
+    // Linux servers also listen on an abstract socket of the same name (a leading NUL), which xcb tries first: it
+    // is there when /tmp/.X11-unix is not this server's to write (another server's mount, a container).
+    struct sockaddr_un a = {0};
+    a.sun_family = AF_UNIX;
+    int n = snprintf(a.sun_path + 1, sizeof a.sun_path - 1, "/tmp/.X11-unix/X%s", number);
+    xfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int ok = xfd >= 0 && !connect(xfd, (struct sockaddr *)&a, offsetof(struct sockaddr_un, sun_path) + 1 + n);
+    if (!ok && xfd >= 0) {
+      close(xfd);
+      memmove(a.sun_path, a.sun_path + 1, n + 1);
+      xfd = socket(AF_UNIX, SOCK_STREAM, 0);
+      ok = xfd >= 0 && !connect(xfd, (struct sockaddr *)&a, sizeof a);
+    }
+    if (!ok) {
+      snprintf(err, errlen, "can't connect to %s: %s", a.sun_path, strerror(errno));
+      if (xfd >= 0) close(xfd);
+      xfd = -1;
+      return -1;
+    }
+  } else {  // host:N is TCP port 6000 + N (ssh -X sets localhost:10)
+    char port[16];
+    struct addrinfo hints = {0}, *ai;
+    hints.ai_socktype = SOCK_STREAM;
+    snprintf(port, sizeof port, "%d", 6000 + atoi(number));
+    if (getaddrinfo(host, port, &hints, &ai)) { snprintf(err, errlen, "can't resolve %.64s", host); return -1; }
+    xfd = socket(ai->ai_family, SOCK_STREAM, 0);
+    if (xfd < 0 || connect(xfd, ai->ai_addr, ai->ai_addrlen)) {
+      snprintf(err, errlen, "can't connect to %.64s port %s: %s", host, port, strerror(errno));
+      freeaddrinfo(ai);
+      if (xfd >= 0) close(xfd);
+      xfd = -1;
+      return -1;
+    }
+    freeaddrinfo(ai);
+  }
+
+  uint8_t auth[64];
+  int nauth = cookie(number, auth, sizeof auth);
+  uint8_t setup[12 + 20 + 64] = {'l', 0, 11, 0, 0, 0};
+  int n = 12;
+  if (nauth) {
+    setup[6] = 18; setup[8] = nauth;
+    memcpy(setup + n, "MIT-MAGIC-COOKIE-1", 18); n += 20;
+    memcpy(setup + n, auth, nauth); n += (nauth + 3) & ~3;
+  }
+  xsend(setup, n);
+  while (rlen < 8) if (xread(5000) <= 0) { snprintf(err, errlen, "the X server at %s did not answer", d); return -1; }
+  int total = 8 + 4 * u16(rbuf + 6);
+  if (total > (int)sizeof rbuf) { snprintf(err, errlen, "X server setup too large"); return -1; }
+  while (rlen < total) if (xread(5000) <= 0) { snprintf(err, errlen, "the X server at %s stopped answering", d); return -1; }
+  const uint8_t *s = rbuf;
+  if (s[0] != 1) { snprintf(err, errlen, "X server refused: %.*s", s[0] == 0 ? s[1] : total - 8, s + 8); return -1; }
+  xid_base = u32(s + 12); xid_mask = u32(s + 16);
+  max_request = u16(s + 26) * 4;
+  int vendor = u16(s + 24), nformats = s[29];
+  image_msb = s[30];
+  min_kc = s[34]; nkeys = s[35] - s[34] + 1;
+  const uint8_t *f = s + 40 + ((vendor + 3) & ~3), *scr = f + 8 * nformats;
+  root = u32(scr);
+  uint32_t visual = u32(scr + 32);
+  int depth = scr[38], bpp = 0, truecolor = 0;
+  for (int i = 0; i < nformats; i++) if (f[8 * i] == depth) bpp = f[8 * i + 1];
+  const uint8_t *dp = scr + 40;
+  for (int i = 0; i < scr[39]; i++) {
+    int nv = u16(dp + 2);
+    for (int v = 0; v < nv; v++) {
+      const uint8_t *vt = dp + 8 + 24 * v;
+      if (u32(vt) == visual) truecolor = vt[4] == 4 && u32(vt + 8) == 0xff0000 && u32(vt + 12) == 0xff00 && u32(vt + 16) == 0xff;
+    }
+    dp += 8 + 24 * nv;
+  }
+  rlen -= total;
+  memmove(rbuf, rbuf + total, rlen);
+  if (bpp != 32 || !truecolor) { snprintf(err, errlen, "the X screen is not 24-bit true colour (depth %d, %d bits a pixel)", depth, bpp); return -1; }
+
+  a_protocols = atom("WM_PROTOCOLS"); a_delete = atom("WM_DELETE_WINDOW");
+  a_net_name = atom("_NET_WM_NAME"); a_utf8 = atom("UTF8_STRING");
+  a_state = atom("_NET_WM_STATE"); a_fullscreen = atom("_NET_WM_STATE_FULLSCREEN");
+  a_active = atom("_NET_ACTIVE_WINDOW"); a_user_time = atom("_NET_WM_USER_TIME");
+  load_keymap();
+
+  win = xid();
+  uint32_t events = 0x1 | 0x2 | 0x4 | 0x8 | 0x40 | 0x8000 | 0x20000 | 0x200000;  // keys, buttons, motion, expose, structure, focus
+  uint32_t cw[10] = {head32(1, 0, 10), win, root, 0, (uint32_t)w | (uint32_t)h << 16, 1 << 16 /* InputOutput */, 0, 0x2 | 0x800, 0, events};
+  xsend(cw, sizeof cw);
+  uint32_t one = a_delete;
+  set_prop(a_protocols, 4, 32, &one, 1);  // ATOM
+  set_prop(67, 31, 8, "dts-skinner\0DTS Skinner", 24);  // WM_CLASS
+  x_title(title);
+  if (quiet) { uint32_t zero = 0; set_prop(a_user_time, 6, 32, &zero, 1); }  // CARDINAL 0: map without taking focus
+  gc = xid();
+  uint32_t cg[4] = {head32(55, 0, 4), gc, win, 0};
+  xsend(cg, sizeof cg);
+  // An invisible cursor for walking: a 1x1 bitmap, cleared, as both shape and mask.
+  uint32_t pm = xid(), pgc = xid();
+  blank_cursor = xid();
+  uint32_t r1[4] = {head32(53, 1, 4), pm, win, 1 | 1 << 16};
+  uint32_t r2[5] = {head32(55, 0, 5), pgc, pm, 0x4, 0};  // foreground 0
+  uint32_t r3[5] = {head32(70, 0, 5), pm, pgc, 0, 1 | 1 << 16};  // PolyFillRectangle 0,0 1x1
+  uint32_t r4[8] = {head32(93, 0, 8), blank_cursor, pm, pm, 0, 0, 0, 0};
+  uint32_t r5[2] = {head32(8, 0, 2), win};  // MapWindow
+  xsend(r1, sizeof r1); xsend(r2, sizeof r2); xsend(r3, sizeof r3); xsend(r4, sizeof r4); xsend(r5, sizeof r5);
+  width_ = w; height_ = h;
+  softgl_resize(w, h);
+  focused = 0;  // until FocusIn says otherwise
+  return 0;
+}
+
+static void x11_swap(void) {
+  const uint32_t *px = softgl_frame();
+  int rows = (max_request - 24) / (width_ * 4);
+  if (rows < 1 || width_ <= 0) return;
+  static uint32_t *flip;
+  static int flip_cap;
+  for (int y = 0; y < height_; y += rows) {  // PutImage in strips that fit one request
+    int r = y + rows <= height_ ? rows : height_ - y;
+    uint32_t q[6] = {head32(72, 2, 6 + width_ * r), win, gc, (uint32_t)width_ | (uint32_t)r << 16, (uint32_t)y << 16, 24 << 8};
+    const uint32_t *data = px + (size_t)y * width_;
+    if (image_msb) {  // ponytail: a big-endian server gets the strip byte-swapped (no such server here to try)
+      if (flip_cap < width_ * r) { free(flip); flip_cap = width_ * r; flip = malloc(4 * (size_t)flip_cap); }
+      for (int i = 0; i < width_ * r; i++) flip[i] = __builtin_bswap32(data[i]);
+      data = flip;
+    }
+    struct iovec v[2] = {{q, sizeof q}, {(void *)data, 4 * (size_t)width_ * r}};
+    for (size_t done = 0, want = v[0].iov_len + v[1].iov_len; done < want;) {
+      ssize_t k = writev(xfd, v, 2);
+      if (k < 0 && errno == EINTR) continue;
+      if (k <= 0) return;
+      done += k;
+      for (int i = 0; i < 2; i++) {
+        size_t take = (size_t)k < v[i].iov_len ? (size_t)k : v[i].iov_len;
+        v[i].iov_base = (char *)v[i].iov_base + take; v[i].iov_len -= take; k -= take;
+      }
+    }
+  }
+}
+
+static int x11_poll(int wait) {
+  for (;;) {
+    while (xread(0) > 0) {}
+    x_pump(0);
+    if (keymap_stale) load_keymap();
+    if (head != tail || !wait) return 0;
+    if (xread(-1) < 0) { PlatEvent e = {0}; e.type = EV_QUIT; push(e); return 0; }
+  }
+}
+
+// ---- the platform layer ----
+void plat_quiet(int on) { quiet = on; }
+
+int plat_open(const char *title, int width, int height, char *err, int errlen) {
+  const char *want = getenv("SKINNER_VIDEO");
+  char xerr[256] = "";
+  if (!want || !*want || !strcmp(want, "auto") || !strcmp(want, "x11")) {
+    if (!x11_open(title, width, height, xerr, sizeof xerr)) { backend = X11; return 0; }
+    snprintf(err, errlen, "X11: %s", xerr);
+    return -1;
+  }
+  snprintf(err, errlen, "--video %s: use x11 or auto", want);
+  return -1;
+}
+
+int plat_poll(PlatEvent *event, int wait) {
+  if (backend == X11) x11_poll(wait);
+  if (head == tail) return 0;
+  *event = queue[head];
+  head = (head + 1) % 256;
+  return 1;
+}
+
+void plat_size(int *w, int *h) { *w = width_; *h = height_; }
+void plat_swap(void) {
+  if (backend == X11) x11_swap();
+}
+void *plat_gl(const char *name) { return softgl_proc(name); }
+int plat_msaa(void) { return 0; }
+void plat_title(const char *title) { if (backend == X11) x_title(title); }
+double plat_time(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return t.tv_sec + t.tv_nsec * 1e-9;
+}
+void plat_close(void) {
+  if (backend == X11 && xfd >= 0) { close(xfd); xfd = -1; }
+  backend = NONE;
+}
+
+// Dialogs: zenity (GNOME) or kdialog (KDE) when they are installed.
+// 1 when the program ran and said yes (exit 0), 0 for no, -1 when it isn't there (or there is no desktop).
+static int run(const char *const *argv, char *out, int len) {
+  if (backend != X11) return -1;
+  int p[2];
+  if (pipe(p)) return 0;
+  pid_t pid = fork();
+  if (pid == 0) {
+    dup2(p[1], 1);
+    int null = open("/dev/null", O_WRONLY);
+    if (null >= 0) dup2(null, 2);
+    close(p[0]); close(p[1]);
+    execvp(argv[0], (char *const *)argv);
+    _exit(127);
+  }
+  close(p[1]);
+  int n = 0;
+  if (pid > 0)
+    for (ssize_t k; out && n < len - 1 && (k = read(p[0], out + n, len - 1 - n)) > 0;) n += k;
+  close(p[0]);
+  int status = 0;
+  if (pid < 0 || waitpid(pid, &status, 0) < 0) return 0;
+  if (out) { while (n && (out[n - 1] == '\n' || out[n - 1] == '\r')) n--; out[n] = 0; }
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 1 : WIFEXITED(status) && WEXITSTATUS(status) == 127 ? -1 : 0;
+}
+// "Description\0*.a;*.b\0..." as zenity's "--file-filter=Description | *.a *.A *.b *.B" (Windows matches any case)
+// and kdialog's "*.a *.A|Description\n...".
+static void filters(const char *filter, char zen[8][512], int *nzen, char *kde, int kde_len) {
+  *nzen = 0;
+  kde[0] = 0;
+  for (const char *f = filter; f && *f && *nzen < 8;) {
+    const char *desc = f, *pat = f + strlen(f) + 1;
+    char pats[400] = "";
+    for (const char *s = pat; *s;) {
+      int n = strcspn(s, ";");
+      char one[64], up[64];
+      snprintf(one, sizeof one, "%.*s", n, s);
+      for (int i = 0; ; i++) { up[i] = one[i] >= 'a' && one[i] <= 'z' ? one[i] - 32 : one[i]; if (!one[i]) break; }
+      size_t at = strlen(pats);
+      snprintf(pats + at, sizeof pats - at, strcmp(one, up) ? "%s%s %s" : "%s%s", at ? " " : "", one, up);
+      s += n + (s[n] == ';');
+    }
+    snprintf(zen[(*nzen)++], 512, "--file-filter=%s | %s", desc, pats);
+    size_t at = strlen(kde);
+    snprintf(kde + at, kde_len - at, "%s%s|%s", at ? "\n" : "", pats, desc);
+    f = pat + strlen(pat) + 1;
+  }
+}
+static int file_dialog(int save, char *path, int len, const char *title, const char *filter, const char *ext) {
+  char zen[8][512], kde[2048], out[4096];
+  int nzen, r;
+  filters(filter, zen, &nzen, kde, sizeof kde);
+  const char *z[20] = {"zenity", "--file-selection", "--title", title};
+  int n = 4;
+  if (save) { z[n++] = "--save"; z[n++] = "--confirm-overwrite"; }
+  if (*path) { z[n++] = "--filename"; z[n++] = path; }
+  for (int i = 0; i < nzen; i++) z[n++] = zen[i];
+  z[n] = 0;
+  r = run(z, out, sizeof out);
+  if (r < 0) {
+    const char *k[] = {"kdialog", "--title", title, save ? "--getsavefilename" : "--getopenfilename", *path ? path : ".", kde, 0};
+    r = run(k, out, sizeof out);
+  }
+  if (r <= 0 || !*out) return 0;
+  const char *base = strrchr(out, '/');
+  if (save && ext && *ext && !strchr(base ? base : out, '.')) snprintf(path, len, "%s.%s", out, ext);
+  else snprintf(path, len, "%s", out);
+  return 1;
+}
+int plat_open_file(char *path, int len, const char *title, const char *filter) { path[0] = 0; return file_dialog(0, path, len, title, filter, 0); }
+int plat_save_file(char *path, int len, const char *title, const char *filter, const char *ext) { return file_dialog(1, path, len, title, filter, ext); }
+int plat_pick_folder(char *path, int len, const char *title) {
+  char out[4096], start[4096];
+  snprintf(start, sizeof start, "%s/", path);
+  const char *z[] = {"zenity", "--file-selection", "--directory", "--title", title, "--filename", start, 0};
+  int r = run(z, out, sizeof out);
+  if (r < 0) { const char *k[] = {"kdialog", "--title", title, "--getexistingdirectory", *path ? path : ".", 0}; r = run(k, out, sizeof out); }
+  if (r <= 0 || !*out) return 0;
+  snprintf(path, len, "%s", out);
+  return 1;
+}
+int plat_list_dir(const char *dir, void (*each)(void *ctx, const char *name, int kind), void *ctx) { return -1; }
+void plat_message(const char *title, const char *text) {
+  const char *z[] = {"zenity", "--info", "--no-markup", "--title", title, "--text", text, 0};
+  const char *k[] = {"kdialog", "--title", title, "--msgbox", text, 0};
+  if (run(z, 0, 0) < 0 && run(k, 0, 0) < 0) fprintf(stderr, "%s: %s\n", title, text);
+}
+int plat_confirm(const char *title, const char *text) {  // no dialog to ask with: no (nothing is changed unasked)
+  const char *z[] = {"zenity", "--question", "--no-markup", "--title", title, "--text", text, 0};
+  const char *k[] = {"kdialog", "--title", title, "--yesno", text, 0};
+  int r = run(z, 0, 0);
+  if (r < 0) r = run(k, 0, 0);
+  if (r < 0) fprintf(stderr, "%s: %s (no dialog program: answered no)\n", title, text);
+  return r == 1;
+}
+int plat_pick_color(unsigned *rgb) {
+  char now[16], out[64];
+  snprintf(now, sizeof now, "#%06x", *rgb & 0xffffff);
+  const char *z[] = {"zenity", "--color-selection", "--color", now, 0};
+  int r = run(z, out, sizeof out);
+  if (r < 0) { const char *k[] = {"kdialog", "--getcolor", "--default", now, 0}; r = run(k, out, sizeof out); }
+  if (r <= 0) return 0;
+  unsigned cr, cg, cb;
+  if (sscanf(out, "rgb(%u,%u,%u)", &cr, &cg, &cb) == 3 || sscanf(out, "rgba(%u,%u,%u", &cr, &cg, &cb) == 3) { *rgb = (cr & 255) << 16 | (cg & 255) << 8 | (cb & 255); return 1; }
+  if (out[0] == '#' && strlen(out) == 7) { *rgb = strtoul(out + 1, 0, 16) & 0xffffff; return 1; }
+  return 0;
+}
+int plat_clipboard(char *out, int len) {  // ponytail: borrows xclip, xsel or wl-paste; the X selection protocol itself later
+  const char *a[] = {"xclip", "-o", "-selection", "clipboard", 0}, *b[] = {"xsel", "-ob", 0}, *c[] = {"wl-paste", "-n", 0};
+  return run(a, out, len) == 1 || run(b, out, len) == 1 || run(c, out, len) == 1;
+}
+int plat_glyph(unsigned cp, int size, unsigned char *alpha) { return 0; }  // ponytail: no system font; the VGA font only
+void plat_lower(const char *in, char *out, int len) {  // UTF-8 through towlower
+  int o = 0;
+  while (*in && o < len - 4) {
+    unsigned c = (unsigned char)*in++;
+    int extra = c >= 0xf0 ? 3 : c >= 0xe0 ? 2 : c >= 0xc0 ? 1 : 0;
+    if (extra) c &= 0x3f >> extra;
+    for (int i = 0; i < extra && (*in & 0xc0) == 0x80; i++) c = c << 6 | (*in++ & 63);
+    c = towlower(c);
+    if (c < 0x80) out[o++] = c;
+    else if (c < 0x800) { out[o++] = 0xc0 | c >> 6; out[o++] = 0x80 | (c & 63); }
+    else if (c < 0x10000) { out[o++] = 0xe0 | c >> 12; out[o++] = 0x80 | ((c >> 6) & 63); out[o++] = 0x80 | (c & 63); }
+    else { out[o++] = 0xf0 | c >> 18; out[o++] = 0x80 | ((c >> 12) & 63); out[o++] = 0x80 | ((c >> 6) & 63); out[o++] = 0x80 | (c & 63); }
+  }
+  out[o] = 0;
+}
+void plat_walk(int on, int x, int y) {
+  walk_x = x; walk_y = y;
+  if (on == walking) return;
+  walking = on;
+  if (backend != X11 || quiet) return;
+  uint32_t q[4] = {head32(2, 0, 4), win, 0x4000, on ? blank_cursor : 0};  // ChangeWindowAttributes: cursor
+  xsend(q, sizeof q);
+  if (on) walk_home();
+}
+void plat_fullscreen(int on) {
+  if (backend == X11 && !quiet) client_message(a_state, on ? 1 : 0, a_fullscreen, 0);
+}
+int plat_front(int raise) {
+  if (backend != X11) return 1;
+  if (raise) {
+    client_message(a_active, 1, 0, 0);
+    for (double until = plat_time() + 1; !focused && plat_time() < until;) { if (xread(50) < 0) break; x_pump(0); }
+  }
+  return focused;
+}
+
+// Self-test hooks: the events the window system would deliver.
+void plat_post_key(int vk, int down) {
+  int ch = vk >= 'A' && vk <= 'Z' ? (shift_ ? vk : vk + 32) : (vk >= '0' && vk <= '9') || vk == ' ' || vk == 8 || vk == 9 || vk == 13 || vk == 27 ? vk : 0;
+  key(vk, down, ch);
+}
+void plat_post_mouse(int button, int x, int y, int held) {
+  if (button < 0) mouse(EV_MOUSEMOVE, 0, x, y);
+  else mouse(held ? EV_MOUSEDOWN : EV_MOUSEUP, button, x, y);
+}
+void plat_post_wheel(float notches, int x, int y) {
+  PlatEvent e = {0};
+  e.type = EV_WHEEL; e.wheel = notches; e.x = mouse_x = x; e.y = mouse_y = y; e.mods = mods();
+  push(e);
+}
+void plat_post_close(void) { PlatEvent e = {0}; e.type = EV_QUIT; push(e); }
+void plat_post_char(int ch) { PlatEvent e = {0}; e.type = EV_CHAR; e.ch = ch; e.mods = mods(); push(e); }
+const char *plat_dropped(void) { return ""; }  // ponytail: no drag and drop yet (XDND)
+
+// ponytail: no sound yet (raw ALSA ioctls on /dev/snd/pcmC0D0p would need no library).
+int plat_audio_start(int rate, int (*mix)(short *out, int frames)) { return 0; }
+void plat_audio_wake(void) {}
+void plat_audio_stats(int *done, int *failed) { *done = *failed = 0; }
+void plat_exit(int code) {
+  fflush(NULL);
+  exit(code);
+}

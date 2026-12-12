@@ -1,6 +1,7 @@
-# DTS Skinner native (Tribes 1 DTS, Windows)
+# DTS Skinner native (Tribes 1 DTS, Windows and Linux)
 
-One executable, `skinner.exe`, built with Cosmopolitan (cosmocc 3.9.2). It opens its own window (Win32 + OpenGL),
+One executable, `skinner.exe`, built with Cosmopolitan (cosmocc 3.9.2), for both Windows and Linux. It opens its own
+window (Win32 + OpenGL on Windows; X11 and the built-in software renderer on Linux, see [Linux](#linux)),
 draws its own UI, and needs no browser, server, Python or runtime. Models, textures, settings and exports stay outside it.
 
 What it does today, for Tribes 1 `.dts` shapes and `.dis` interiors:
@@ -75,7 +76,8 @@ What it does today, for Tribes 1 `.dts` shapes and `.dis` interiors:
   replaced or deleted). A step still running after 0.25 s, such as scanning a big folder, shows a progress screen and
   keeps the window responding; a close meanwhile takes effect when it ends.
 - **Settings** (library folder, last model, thumbnail size, background, FOV, each model's rotation and position) live
-  in `%LOCALAPPDATA%\DTS-Skinner\native-settings.ini`, beside the web app's data folder, never inside it.
+  in `%LOCALAPPDATA%\DTS-Skinner\native-settings.ini` (`~/DTS-Skinner/native-settings.ini` on Linux), beside the web
+  app's data folder, never inside it.
 
 ## Build
 
@@ -189,8 +191,8 @@ hides them and any players or AI players, as the page's. The panel also steps th
 
 `SKINNER_SOFTGL=1` draws with the built-in software renderer (`src/softgl.c`) instead of `opengl32.dll`: the GL 1.1
 subset the app uses, rasterized on every core (`SKINNER_SOFTGL_THREADS=N` caps it), copied to the window with GDI. It
-has no shaders, so maps take the no-shader path above. It is meant for machines without a GL driver, and for the
-coming Linux build.
+has no shaders, so maps take the no-shader path above. It is meant for machines without a GL driver; on Linux it is
+always used.
 
 A model inside a volume is named `volume|member`, as `--list` prints it. `SKINNER_NO_MSAA=1` and
 `SKINNER_NO_SHADERS=1` turn those off; for tests, `SKINNER_NO_COMBINE=1` forces the plain GL 1.1 light,
@@ -219,10 +221,23 @@ screen forced on (saved as `busy.png`); then opens a map from the Maps list, and
 (`notes-window.png`). Self-tests touch settings
 only with `--settings`, and refuse to edit tags, families or notes unless `SKINNER_DATA_DIR` names a scratch folder.
 
+## Linux
+
+The same `skinner.exe` runs on x86-64 Linux; it needs no libraries. Where the system hands `MZ` files to Wine or to
+Windows (WSL does), start it through Cosmopolitan's loader: `ape-x86_64.elf skinner.exe ...`. It opens an X11 window,
+speaking the X protocol over the display's socket (no Xlib), and draws with the software renderer above. `--video x11`
+(or `SKINNER_VIDEO=x11`) asks for X11 outright; unset, it is the default. File, folder and colour dialogs use `zenity`
+or `kdialog` when one is installed, and paste uses `xclip`, `xsel` or `wl-paste`; without them messages go to stderr
+and confirmations answer no. Shared data and settings live in `~/DTS-Skinner` (as the web app's `tools/local_data.py`
+puts them when there is no `LOCALAPPDATA`).
+
+Not on Linux yet: sound, drag and drop, system-font glyphs for characters the VGA font lacks, and the shader's
+per-pixel and point lights (the software renderer has no shaders).
+
 ## Not ported yet
 
 Other games' importers and catalogs, the Sky, Weather and Terrain lists' other games (and weather layers), and
-Linux/macOS windowing (the window and GL layer is Win32 only).
+macOS windowing.
 A classic bitmap's palette comes from its volume's world, not from the mission that uses it
 (only the map importer knows that). Against the 1.40 PNGs of the same names it gives the same colours for every
 bitmap in world volumes and nearly all model textures (Entities 772/772, interiors 395/400); editor and HUD bitmaps

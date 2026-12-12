@@ -1,6 +1,8 @@
 // Win32 + WGL implementation of plat.h, built with Cosmopolitan's NT bindings.
 // opengl32.dll and shell32's drag-and-drop are not in Cosmopolitan's import table, so they are
 // loaded with LoadLibrary/GetProcAddress and called through ms_abi function pointers.
+#define PLAT_PREFIX win
+#include "plat_rename.h"
 #include "plat.h"
 #include "softgl.h"
 #include <stdint.h>
@@ -240,10 +242,6 @@ static int drop_cosmo_exception_handlers(void) {
 #endif
 
 int plat_open(const char *title, int width, int height, char *err, int errlen) {
-  if (!IsWindows()) {
-    snprintf(err, errlen, "native windowing is implemented for Windows only (Win32 + WGL); this OS needs an X11/Wayland or Cocoa backend");
-    return -1;
-  }
   // Sleeps round up to the timer period, 15.6 ms by default, so the 60 fps cap's ~16 ms sleep took ~31 ms (32 fps).
   // 1 ms while the app runs; Windows drops the request when the process ends.
   int64_t winmm = LoadLibraryA("winmm.dll");
