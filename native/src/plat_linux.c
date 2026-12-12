@@ -558,14 +558,25 @@ static void dnd_finish(void) {
   if (dnd_source) dnd_send(a_xdnd_finished, ok, ok ? a_xdnd_copy : 0, 0);
   dnd_source = 0;
 }
+static int x_gone;  // the server hung up: one EV_QUIT (the app drains events until none are left), then no reading
+static void hung_up(void) {
+  if (x_gone) return;
+  x_gone = 1;
+  PlatEvent e = {0};
+  e.type = EV_QUIT;
+  push(e);
+}
 static int x11_poll(int wait) {
   for (;;) {
-    while (xread(0) > 0) {}
+    if (x_gone) return 0;
+    int r;
+    while ((r = xread(0)) > 0) {}
+    if (r < 0) { hung_up(); return 0; }  // also while drawing: with SIGPIPE ignored, no write ends the app
     x_pump(0);
     if (keymap_stale) load_keymap();
     if (dnd_fetch) dnd_finish();
     if (head != tail || !wait) return 0;
-    if (xread(-1) < 0) { PlatEvent e = {0}; e.type = EV_QUIT; push(e); return 0; }
+    if (xread(-1) < 0) { hung_up(); return 0; }
   }
 }
 
@@ -849,6 +860,7 @@ static int run(const char *const *argv, char *out, int len) {
   if (pipe(p)) return 0;
   pid_t pid = fork();
   if (pid == 0) {
+    signal(SIGPIPE, SIG_DFL);  // plat_audio_start ignores it for the app
     dup2(p[1], 1);
     int null = open("/dev/null", O_WRONLY);
     if (null >= 0) dup2(null, 2);
@@ -1115,10 +1127,11 @@ void plat_post_close(void) { PlatEvent e = {0}; e.type = EV_QUIT; push(e); }
 void plat_post_char(int ch) { PlatEvent e = {0}; e.type = EV_CHAR; e.ch = ch; e.mods = mods(); push(e); }
 const char *plat_dropped(void) { return dropped; }  // X11 only: the framebuffer has nothing to drag from
 
-// ---- sound out: the kernel's ALSA PCM interface on /dev/snd (no libasound), four periods of 1024 frames ----
-// ponytail: the hardware device itself, so no resampling (a device without 44.1 kHz 16-bit stereo stays silent) and
-// no sharing: a desktop's sound server (PipeWire, PulseAudio) may hold it. Piping to pw-cat/paplay would share it.
-// The device is closed whenever nothing plays, so other programs can have it meanwhile.
+// ---- sound out: piped to the desktop's sound server's player, else the kernel's ALSA PCM interface on /dev/snd ----
+// With a sound server (PipeWire, PulseAudio) running, its own player (pacat, else pw-cat) reads the samples from a
+// pipe, so the server shares and routes them. Without one (the console, a bare X), the ALSA hardware device itself,
+// four periods of 1024 frames, no libasound. ponytail: no resampling there, so a device without 44.1 kHz 16-bit
+// stereo stays silent. Either is closed whenever nothing plays, so other programs can have the device meanwhile.
 struct SndInterval { uint32_t min, max, flags; };  // flags: openmin 1, openmax 2, integer 4, empty 8
 struct SndHwParams {  // struct snd_pcm_hw_params (sound/asound.h)
   uint32_t flags, masks[3][8], mres[5][8];         // masks: access, format, subformat
@@ -1135,6 +1148,9 @@ _Static_assert(sizeof(struct SndHwParams) == 608 && offsetof(struct SndHwParams,
 enum { AUDIO_PERIOD = 1024, SND_CHANNELS = 10 - 8, SND_RATE = 11 - 8, SND_PERIOD_SIZE = 13 - 8, SND_BUFFER_SIZE = 17 - 8 };
 static char audio_dev[64];
 static int audio_fd = -1, audio_rate, audio_done, audio_failed;  // buffers the device took; writes it refused
+static int audio_server;  // the sound servers running (server_running): pipe to a player (audio_pid while one plays)
+static pid_t audio_pid;
+static const char *audio_player;
 static int (*audio_mix)(short *, int);
 static sem_t audio_sem;
 
@@ -1181,6 +1197,76 @@ static int pcm_open(void) {  // the device as 16-bit stereo at audio_rate, 4 x 1
   }
   return fd;
 }
+static int answers(const char *path) {  // a server listens on this Unix socket (not just a file left behind)
+  struct sockaddr_un a = {.sun_family = AF_UNIX};
+  snprintf(a.sun_path, sizeof a.sun_path, "%s", path);
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0), ok = fd >= 0 && !connect(fd, (struct sockaddr *)&a, sizeof a);
+  if (fd >= 0) close(fd);
+  return ok;
+}
+static int server_running(void) {  // 1: PulseAudio's socket (pipewire-pulse serves one too), 2: PipeWire's own
+  const char *run = getenv("XDG_RUNTIME_DIR"), *pulse = getenv("PULSE_SERVER");
+  char path[512];
+  int found = 0;
+  if (pulse) found |= strncmp(pulse, "unix:", 5) || answers(pulse + 5);  // what pacat will use; another form: trust it
+  else if (run && snprintf(path, sizeof path, "%s/pulse/native", run) && answers(path)) found |= 1;
+  if (run && snprintf(path, sizeof path, "%s/pipewire-0", run) && answers(path)) found |= 2;
+  return found;
+}
+static int player_open(void) {  // a pipe into the server's player, about 40 ms of latency; -1 if none runs
+  char rate[32];
+  snprintf(rate, sizeof rate, "--rate=%d", audio_rate);
+  const char *pa[] = {"pacat", "--playback", "--format=s16le", rate, "--channels=2", "--latency-msec=40",
+                      "--client-name=DTS Skinner", 0};
+  const char *pw[] = {"pw-cat", "--playback", "--raw", "--format=s16", rate, "--channels=2", "--latency=40ms", "-", 0};
+  const char **players[] = {pa, pw};
+  for (int i = 0; i < 2; i++) {
+    if (!(audio_server & (1 << i))) continue;  // each player speaks only its own server's protocol
+    int p[2], e[2];  // the samples; and a pipe that exec closes, or that says why it failed
+    if (pipe2(p, O_CLOEXEC)) return -1;  // close-on-exec: no dialog run() starts inherits the write end
+    if (pipe2(e, O_CLOEXEC)) { close(p[0]); close(p[1]); return -1; }
+    pid_t pid = fork();
+    if (pid == 0) {
+      signal(SIGPIPE, SIG_DFL);
+      dup2(p[0], 0);
+      int null = open("/dev/null", O_WRONLY | O_CLOEXEC);  // its copies on 1 and 2 stay open
+      if (null >= 0) { dup2(null, 1); dup2(null, 2); }
+      execvp(players[i][0], (char *const *)players[i]);
+      int err = errno;
+      write(e[1], &err, sizeof err);
+      _exit(127);
+    }
+    close(p[0]);
+    close(e[1]);
+    int err;
+    ssize_t k = -1;
+    while (pid > 0 && (k = read(e[0], &err, sizeof err)) < 0 && errno == EINTR) {}
+    close(e[0]);
+    if (k == 0) {  // exec'd: keep the pipe to one period, so a sound starts and stops within the player's latency
+      fcntl(p[1], F_SETPIPE_SZ, AUDIO_PERIOD * 4);
+      audio_pid = pid;
+      audio_player = players[i][0];
+      return p[1];
+    }
+    close(p[1]);
+    if (pid > 0) waitpid(pid, 0, 0);
+  }
+  return -1;
+}
+// ponytail: a new player for each sound after a pause: 40-60 ms from start to one period played and drained (pacat
+// and pw-cat on PipeWire); keep the player between sounds if that delay shows.
+static int audio_open(void) { return audio_server ? player_open() : pcm_open(); }
+static void audio_close(void) {  // what is queued plays out first
+  if (audio_pid) {
+    close(audio_fd);  // the player plays what it holds, then exits
+    waitpid(audio_pid, 0, 0);
+    audio_pid = 0;
+  } else {
+    ioctl(audio_fd, SND_DRAIN);
+    close(audio_fd);
+  }
+  audio_fd = -1;
+}
 static int pcm_write(const short *pcm) {  // one period, blocking while the device's buffer is full; 0 if refused
   const char *at = (const char *)pcm;
   size_t left = AUDIO_PERIOD * 4;
@@ -1197,18 +1283,13 @@ static void *audio_thread(void *unused) {
   static short pcm[AUDIO_PERIOD * 2];
   for (;;) {
     while (audio_mix(pcm, AUDIO_PERIOD)) {
-      if (audio_fd < 0 && (audio_fd = pcm_open()) < 0) { __atomic_add_fetch(&audio_failed, 1, __ATOMIC_RELAXED); break; }
+      if (audio_fd < 0 && (audio_fd = audio_open()) < 0) { __atomic_add_fetch(&audio_failed, 1, __ATOMIC_RELAXED); break; }
       if (pcm_write(pcm)) { __atomic_add_fetch(&audio_done, 1, __ATOMIC_RELAXED); continue; }
-      __atomic_add_fetch(&audio_failed, 1, __ATOMIC_RELAXED);
-      close(audio_fd);
-      audio_fd = -1;
+      __atomic_add_fetch(&audio_failed, 1, __ATOMIC_RELAXED);  // the device or the player went away
+      audio_close();
       break;
     }
-    if (audio_fd >= 0) {  // nothing plays: let what is queued finish, then free the device for other programs
-      ioctl(audio_fd, SND_DRAIN);
-      close(audio_fd);
-      audio_fd = -1;
-    }
+    if (audio_fd >= 0) audio_close();  // nothing plays: free the device for other programs
     sem_wait(&audio_sem);  // until a sound starts (a semaphore: see softgl.c on cosmocc's condition variables)
   }
   return unused;
@@ -1216,7 +1297,12 @@ static void *audio_thread(void *unused) {
 int plat_audio_start(int rate, int (*mix)(short *out, int frames)) {
   pick_pcm();
   audio_rate = rate;
-  if ((audio_fd = pcm_open()) < 0) return 0;
+  signal(SIGPIPE, SIG_IGN);  // a player that quits fails the write (EPIPE) instead of ending the app
+  const char *dev = getenv("SKINNER_AUDIO");
+  audio_server = dev && *dev ? 0 : server_running();
+  if (audio_server && (audio_fd = player_open()) < 0) audio_server = 0;  // no player: the device itself
+  if (audio_fd < 0 && (audio_fd = pcm_open()) < 0) { fprintf(stderr, "sound: off (no sound server player; %s refused)\n", audio_dev); return 0; }
+  fprintf(stderr, "sound: %s\n", audio_server ? audio_player : audio_dev);
   audio_mix = mix;
   sem_init(&audio_sem, 0, 0);
   pthread_t t;

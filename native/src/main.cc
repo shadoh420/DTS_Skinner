@@ -8592,14 +8592,15 @@ static int run(int argc, char **argv) {
           // the device took every buffer and played some back (the thread then refilled them)
           check(AU.state == 1 && filled > 4 && done > 0 && !failed, "the sound device opened; its thread filled " + std::to_string(filled) +
                 " buffers, the device played " + std::to_string(done) + " back, refused " + std::to_string(failed) + (AU.muted ? " (muted)" : " (loud)"));
-          // half a second of a looping sound, by the clock: the device keeps playing (a buffer is 23 ms, so about 21)
+          // half a second of a looping sound, by the clock: the device keeps playing (a buffer is 23 ms, so about 21),
+          // and holds only a few buffers ahead (on Linux a sound server's player takes them through a pipe)
           if (const SeqSound *loop = seq_sound("spin"); loop && loop->loop) {
             int done0 = done;
             sound_play(loop->path, true);
             usleep(500000);
             plat_audio_stats(&done, &failed);
             sound_stop();
-            check(done - done0 >= 15 && !failed, "half a second of " + base_of(loop->path) + ": the device played " + std::to_string(done - done0) + " buffers back");
+            check(done - done0 >= 15 && done - done0 <= 30 && !failed, "half a second of " + base_of(loop->path) + ": the device played " + std::to_string(done - done0) + " buffers back");
           }
         }
         plat_post_close();
