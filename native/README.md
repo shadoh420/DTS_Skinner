@@ -246,10 +246,12 @@ to stderr and confirmations answer no. Paste reads the X clipboard itself (up to
 `~/DTS-Skinner` (as the web app's `tools/local_data.py` puts them when there is no `LOCALAPPDATA`). On X11 a file
 dragged from a file manager onto the window opens as on Windows (the XDND protocol; the first local file of a drop).
 
-Sound goes straight to the kernel's ALSA device (`/dev/snd/pcmCxDyp`, no libasound): the first playback device that
-is not HDMI, or the one `SKINNER_AUDIO` names. It needs access to it (the `audio` group) and an unmuted mixer, and
-the device must take 44.1 kHz 16-bit stereo. The device is held only while something plays; if a desktop's sound
-server (PipeWire, PulseAudio) is holding it, there is no sound.
+With a desktop's sound server running (PipeWire, PulseAudio), sound is piped to its own player, `pacat` (PulseAudio,
+or PipeWire's pipewire-pulse), else `pw-cat` (PipeWire alone), so the server mixes and routes it as for any other
+program. Without one, or without either player, or when `SKINNER_AUDIO` names a device, sound goes straight to the
+kernel's ALSA device (`/dev/snd/pcmCxDyp`, no libasound): the first playback device that is not HDMI, or the one
+`SKINNER_AUDIO` names. That needs access to it (the `audio` group) and an unmuted mixer, and the device must take
+44.1 kHz 16-bit stereo. Either is held only while something plays. The app prints which it chose (`sound: pacat`).
 
 Characters the VGA font lacks (accents, CJK, symbols) are drawn from the TrueType/OpenType files in
 `/usr/share/fonts`, `/usr/local/share/fonts`, `~/.local/share/fonts` and `~/.fonts`, monospaced faces first; with no
