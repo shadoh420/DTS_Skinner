@@ -9,6 +9,8 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <poll.h>
+#include <pthread.h>
+#include <semaphore.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -922,10 +924,118 @@ void plat_post_close(void) { PlatEvent e = {0}; e.type = EV_QUIT; push(e); }
 void plat_post_char(int ch) { PlatEvent e = {0}; e.type = EV_CHAR; e.ch = ch; e.mods = mods(); push(e); }
 const char *plat_dropped(void) { return ""; }  // ponytail: no drag and drop yet (XDND)
 
-// ponytail: no sound yet (raw ALSA ioctls on /dev/snd/pcmC0D0p would need no library).
-int plat_audio_start(int rate, int (*mix)(short *out, int frames)) { return 0; }
-void plat_audio_wake(void) {}
-void plat_audio_stats(int *done, int *failed) { *done = *failed = 0; }
+// ---- sound out: the kernel's ALSA PCM interface on /dev/snd (no libasound), four periods of 1024 frames ----
+// ponytail: the hardware device itself, so no resampling (a device without 44.1 kHz 16-bit stereo stays silent) and
+// no sharing: a desktop's sound server (PipeWire, PulseAudio) may hold it. Piping to pw-cat/paplay would share it.
+// The device is closed whenever nothing plays, so other programs can have it meanwhile.
+struct SndInterval { uint32_t min, max, flags; };  // flags: openmin 1, openmax 2, integer 4, empty 8
+struct SndHwParams {  // struct snd_pcm_hw_params (sound/asound.h)
+  uint32_t flags, masks[3][8], mres[5][8];         // masks: access, format, subformat
+  struct SndInterval intervals[12], ires[9];       // intervals: SNDRV_PCM_HW_PARAM_SAMPLE_BITS (8) on
+  uint32_t rmask, cmask, info, msbits, rate_num, rate_den;
+  unsigned long fifo_size;
+  unsigned char reserved[64];
+};
+_Static_assert(sizeof(struct SndHwParams) == 608 && offsetof(struct SndHwParams, intervals) == 260 &&
+               offsetof(struct SndHwParams, rmask) == 512 && offsetof(struct SndHwParams, fifo_size) == 536, "snd_pcm_hw_params");
+#define SND_HW_PARAMS 0xc2604111ul
+#define SND_PREPARE 0x4140ul
+#define SND_DRAIN 0x4144ul
+enum { AUDIO_PERIOD = 1024, SND_CHANNELS = 10 - 8, SND_RATE = 11 - 8, SND_PERIOD_SIZE = 13 - 8, SND_BUFFER_SIZE = 17 - 8 };
+static char audio_dev[64];
+static int audio_fd = -1, audio_rate, audio_done, audio_failed;  // buffers the device took; writes it refused
+static int (*audio_mix)(short *, int);
+static sem_t audio_sem;
+
+// SKINNER_AUDIO names the device; else the first playback device in /proc/asound/pcm ("CC-DD: id : name : playback 1"),
+// one that is not HDMI if there is one.
+static void pick_pcm(void) {
+  const char *env = getenv("SKINNER_AUDIO");
+  if (env && *env) { snprintf(audio_dev, sizeof audio_dev, "%s", env); return; }
+  snprintf(audio_dev, sizeof audio_dev, "/dev/snd/pcmC0D0p");
+  FILE *f = fopen("/proc/asound/pcm", "r");
+  char line[256];
+  int found = 0;  // 1: a device that is not HDMI, 2: an HDMI one, kept until something better turns up
+  while (f && found != 1 && fgets(line, sizeof line, f)) {
+    int c, d;
+    if (sscanf(line, "%d-%d:", &c, &d) != 2 || !strstr(line, "playback")) continue;
+    int hdmi = strstr(line, "HDMI") != 0;
+    if (found == 2 && hdmi) continue;
+    snprintf(audio_dev, sizeof audio_dev, "/dev/snd/pcmC%dD%dp", c, d);
+    found = hdmi ? 2 : 1;
+  }
+  if (f) fclose(f);
+}
+static int pcm_open(void) {  // the device as 16-bit stereo at audio_rate, 4 x 1024 frames; -1 if it can't be
+  int fd = open(audio_dev, O_WRONLY | O_NONBLOCK | O_CLOEXEC);  // a busy device fails at once instead of waiting
+  if (fd < 0) return -1;
+  fcntl(fd, F_SETFL, 0);  // writes block, which paces the thread
+  struct SndHwParams p;
+  memset(&p, 0, sizeof p);
+  memset(p.masks, 0xff, sizeof p.masks);
+  memset(p.mres, 0xff, sizeof p.mres);
+  for (int i = 0; i < 12; i++) p.intervals[i].max = ~0u;
+  for (int i = 0; i < 9; i++) p.ires[i].max = ~0u;
+  p.rmask = ~0u;
+  memset(p.masks[0], 0, 32); p.masks[0][0] = 1u << 3;  // SNDRV_PCM_ACCESS_RW_INTERLEAVED
+  memset(p.masks[1], 0, 32); p.masks[1][0] = 1u << 2;  // SNDRV_PCM_FORMAT_S16_LE
+  struct { int i; uint32_t v; } pin[] = {{SND_CHANNELS, 2}, {SND_RATE, (uint32_t)audio_rate}, {SND_PERIOD_SIZE, AUDIO_PERIOD},
+                                         {SND_BUFFER_SIZE, 4 * AUDIO_PERIOD}};
+  for (size_t k = 0; k < sizeof pin / sizeof *pin; k++) p.intervals[pin[k].i].min = p.intervals[pin[k].i].max = pin[k].v;
+  // The kernel fills in the rest and starts the stream at the first write (start threshold 1).
+  if (ioctl(fd, SND_HW_PARAMS, &p) < 0 || p.intervals[SND_RATE].min != (uint32_t)audio_rate ||
+      p.intervals[SND_CHANNELS].min != 2 || ioctl(fd, SND_PREPARE) < 0) {
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+static int pcm_write(const short *pcm) {  // one period, blocking while the device's buffer is full; 0 if refused
+  const char *at = (const char *)pcm;
+  size_t left = AUDIO_PERIOD * 4;
+  while (left) {
+    ssize_t k = write(audio_fd, at, left);
+    if (k > 0) { at += k; left -= k; continue; }
+    if (k < 0 && errno == EINTR) continue;
+    if (k < 0 && errno == EPIPE && ioctl(audio_fd, SND_PREPARE) == 0) continue;  // it ran dry (an underrun): restart
+    return 0;
+  }
+  return 1;
+}
+static void *audio_thread(void *unused) {
+  static short pcm[AUDIO_PERIOD * 2];
+  for (;;) {
+    while (audio_mix(pcm, AUDIO_PERIOD)) {
+      if (audio_fd < 0 && (audio_fd = pcm_open()) < 0) { __atomic_add_fetch(&audio_failed, 1, __ATOMIC_RELAXED); break; }
+      if (pcm_write(pcm)) { __atomic_add_fetch(&audio_done, 1, __ATOMIC_RELAXED); continue; }
+      __atomic_add_fetch(&audio_failed, 1, __ATOMIC_RELAXED);
+      close(audio_fd);
+      audio_fd = -1;
+      break;
+    }
+    if (audio_fd >= 0) {  // nothing plays: let what is queued finish, then free the device for other programs
+      ioctl(audio_fd, SND_DRAIN);
+      close(audio_fd);
+      audio_fd = -1;
+    }
+    sem_wait(&audio_sem);  // until a sound starts (a semaphore: see softgl.c on cosmocc's condition variables)
+  }
+  return unused;
+}
+int plat_audio_start(int rate, int (*mix)(short *out, int frames)) {
+  pick_pcm();
+  audio_rate = rate;
+  if ((audio_fd = pcm_open()) < 0) return 0;
+  audio_mix = mix;
+  sem_init(&audio_sem, 0, 0);
+  pthread_t t;
+  return !pthread_create(&t, 0, audio_thread, 0) && !pthread_detach(t);
+}
+void plat_audio_wake(void) { sem_post(&audio_sem); }
+void plat_audio_stats(int *done, int *failed) {
+  *done = __atomic_load_n(&audio_done, __ATOMIC_RELAXED);
+  *failed = __atomic_load_n(&audio_failed, __ATOMIC_RELAXED);
+}
 void plat_exit(int code) {
   fflush(NULL);
   exit(code);
