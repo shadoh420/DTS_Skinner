@@ -712,10 +712,15 @@ static void list_families() {
   L.gen++;
 }
 
+static std::string app_dir() {  // as tools/local_data.py: %LOCALAPPDATA%/DTS-Skinner, else ~/DTS-Skinner
+  const char *l = getenv("LOCALAPPDATA");
+  if (!l || !*l) l = getenv("HOME");
+  return l && *l ? std::string(l) + "/DTS-Skinner" : "";
+}
 static std::string data_dir() {  // the web app's shared data folder (read only here)
   if (const char *d = getenv("SKINNER_DATA_DIR")) return d;
-  const char *l = getenv("LOCALAPPDATA");
-  return l ? std::string(l) + "/DTS-Skinner/local-data" : "";
+  std::string a = app_dir();
+  return a.empty() ? "" : a + "/local-data";
 }
 static J read_json_file(const std::string &path, std::string &note) {
   std::vector<uint8_t> bytes;
@@ -4215,7 +4220,7 @@ static bool write_data_file(const std::string &dir, const char *name, const J &r
 static bool edit_data_file(const char *name, const std::function<bool(J &)> &change, std::string &err, J *result = nullptr) {
   if (selftest_mode && !getenv("SKINNER_DATA_DIR")) { err = "Self-test: set SKINNER_DATA_DIR to a scratch folder before editing tags or families."; return false; }
   std::string dir = data_dir();
-  if (dir.empty()) { err = "No shared data folder (LOCALAPPDATA is not set)."; return false; }
+  if (dir.empty()) { err = "No shared data folder (neither LOCALAPPDATA nor HOME is set)."; return false; }
   std::string path = dir + "/" + name;
   J root;
   root.t = 'o';
@@ -4412,7 +4417,7 @@ static bool read_notes(J &notes, std::string &err) {
   notes = J();
   notes.t = 'a';
   std::string dir = data_dir(), path = dir + "/notes.json";
-  if (dir.empty()) { err = "No shared data folder (LOCALAPPDATA is not set)."; return false; }
+  if (dir.empty()) { err = "No shared data folder (neither LOCALAPPDATA nor HOME is set)."; return false; }
   struct stat st;
   if (stat(path.c_str(), &st) != 0) return true;
   std::vector<uint8_t> bytes;
@@ -7250,6 +7255,7 @@ static int run(int argc, char **argv) {
     else if (a == "--selftest" && i + 1 < argc) selftest = argv[++i];
     else if (a == "--textures" && i + 1 < argc) texdir = argv[++i];
     else if (a == "--library" && i + 1 < argc) library = argv[++i];
+    else if (a == "--video" && i + 1 < argc) setenv("SKINNER_VIDEO", argv[++i], 1);  // Linux: x11 or fb (plat_linux.c)
     else if (a == "--list" && i + 1 < argc) list_dir = argv[++i];
     else if (a == "--map-dump" && i + 1 < argc) map_dump = argv[++i];
     else if (a == "--lists" && i + 1 < argc) lists_dir = argv[++i];  // --map-dump: that library's Sky and Weather lists
@@ -7490,11 +7496,8 @@ static int run(int argc, char **argv) {
     }
   }
 
-  // Settings persist only for a normal run (or a self-test given --settings), and only where LOCALAPPDATA exists.
-  if (!settings_given && selftest.empty()) {
-    const char *l = getenv("LOCALAPPDATA");
-    if (l) settings_file = std::string(l) + "/DTS-Skinner/native-settings.ini";
-  }
+  // Settings persist only for a normal run (or a self-test given --settings), beside the shared data folder.
+  if (!settings_given && selftest.empty() && !app_dir().empty()) settings_file = app_dir() + "/native-settings.ini";
   selftest_mode = !selftest.empty();
   if (selftest_mode) setvbuf(stdout, nullptr, _IOLBF, 0);  // a crash keeps every check printed before it
   if (selftest_mode && getenv("SKINNER_AUDIO_TEST")) AU.muted = true;  // the device is opened, but nothing is heard
