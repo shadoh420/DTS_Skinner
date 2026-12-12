@@ -187,6 +187,11 @@ hides them and any players or AI players, as the page's. The panel also steps th
 
 `SKINNER_NO_SHADERS=1` also draws maps without the shader: plain linear fog and no point lights.
 
+`SKINNER_SOFTGL=1` draws with the built-in software renderer (`src/softgl.c`) instead of `opengl32.dll`: the GL 1.1
+subset the app uses, rasterized on every core (`SKINNER_SOFTGL_THREADS=N` caps it), copied to the window with GDI. It
+has no shaders, so maps take the no-shader path above. It is meant for machines without a GL driver, and for the
+coming Linux build.
+
 A model inside a volume is named `volume|member`, as `--list` prints it. `SKINNER_NO_MSAA=1` and
 `SKINNER_NO_SHADERS=1` turn those off; for tests, `SKINNER_NO_COMBINE=1` forces the plain GL 1.1 light,
 `SKINNER_NO_MULTITEXTURE=1` draws a map's buildings sun-lit as without GL 1.3, and

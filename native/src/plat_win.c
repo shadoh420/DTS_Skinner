@@ -2,6 +2,7 @@
 // opengl32.dll and shell32's drag-and-drop are not in Cosmopolitan's import table, so they are
 // loaded with LoadLibrary/GetProcAddress and called through ms_abi function pointers.
 #include "plat.h"
+#include "softgl.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -61,6 +62,7 @@ static void (WINAPI *DragFinish_)(int64_t);
 static int32_t (WINAPI *PostMessage_)(int64_t, uint32_t, uint64_t, int64_t);  // not in cosmocc 3.9.2's imports
 
 static int64_t hwnd, hdc, hglrc, opengl32;
+static int soft;  // SKINNER_SOFTGL: the software GL instead of opengl32.dll
 static void *(WINAPI *wglGetProcAddress_)(const char *);
 static int msaa;  // samples of the window's pixel format, 0 without MSAA
 int plat_msaa(void) { return msaa; }
@@ -135,6 +137,7 @@ static int64_t WindowProc(int64_t h, uint32_t msg, uint64_t wp, int64_t lp) {
       e.type = EV_QUIT; push(e); return 0;
     case 0x0005:  // WM_SIZE
       width_ = x & 0xffff; height_ = y & 0xffff;
+      if (soft) softgl_resize(width_, height_);
       e.type = EV_RESIZE; e.x = width_; e.y = height_; push(e); return 0;
     case 0x0014: return 1;  // WM_ERASEBKGND: GL paints everything.
     case 0x0200:  // WM_MOUSEMOVE
@@ -265,13 +268,17 @@ int plat_open(const char *title, int width, int height, char *err, int errlen) {
   AdjustWindowRect(&r, style, 0);
   char16_t wtitle[256];
   utf8to16(title, wtitle, 256);
-  opengl32 = LoadLibraryA("opengl32.dll");
-  if (!opengl32) { snprintf(err, errlen, "opengl32.dll not found"); return -1; }
-  wglCreateContext_ = GetProcAddress(opengl32, "wglCreateContext");
-  wglMakeCurrent_ = GetProcAddress(opengl32, "wglMakeCurrent");
-  wglDeleteContext_ = GetProcAddress(opengl32, "wglDeleteContext");
-  wglGetProcAddress_ = GetProcAddress(opengl32, "wglGetProcAddress");
-  if (!wglCreateContext_ || !wglMakeCurrent_ || !wglDeleteContext_) { snprintf(err, errlen, "opengl32.dll lacks WGL entry points"); return -1; }
+  const char *sw = getenv("SKINNER_SOFTGL");
+  soft = sw && *sw && strcmp(sw, "0");
+  if (!soft) {
+    opengl32 = LoadLibraryA("opengl32.dll");
+    if (!opengl32) { snprintf(err, errlen, "opengl32.dll not found"); return -1; }
+    wglCreateContext_ = GetProcAddress(opengl32, "wglCreateContext");
+    wglMakeCurrent_ = GetProcAddress(opengl32, "wglMakeCurrent");
+    wglDeleteContext_ = GetProcAddress(opengl32, "wglDeleteContext");
+    wglGetProcAddress_ = GetProcAddress(opengl32, "wglGetProcAddress");
+    if (!wglCreateContext_ || !wglMakeCurrent_ || !wglDeleteContext_) { snprintf(err, errlen, "opengl32.dll lacks WGL entry points"); return -1; }
+  }
   struct Pfd pfd;
   memset(&pfd, 0, sizeof(pfd));
   pfd.nSize = sizeof(pfd); pfd.nVersion = 1;
@@ -286,6 +293,7 @@ int plat_open(const char *title, int width, int height, char *err, int errlen) {
                           r.right - r.left, r.bottom - r.top, 0, 0, wc.hInstance, 0);
     if (!hwnd) { snprintf(err, errlen, "CreateWindowExW failed"); return -1; }
     hdc = GetDC(hwnd);
+    if (soft) break;  // the software GL draws into memory; plat_swap copies its frame to the window
     int format = stage == 1 ? (getenv("SKINNER_TEST_MSAA_FAIL") ? 0 : msaa_format) : ChoosePixelFormat(hdc, &pfd);  // test: stage 2
     bool set = format && SetPixelFormat(hdc, format, &pfd);
     hglrc = set ? wglCreateContext_(hdc) : 0;
@@ -331,6 +339,7 @@ int plat_open(const char *title, int width, int height, char *err, int errlen) {
   struct NtRect c;
   GetClientRect(hwnd, &c);
   width_ = c.right - c.left; height_ = c.bottom - c.top;
+  if (soft) softgl_resize(width_, height_);
   return 0;
 }
 
@@ -350,6 +359,15 @@ int plat_poll(PlatEvent *event, int wait) {
 void plat_size(int *w, int *h) { *w = width_; *h = height_; }
 static int32_t (WINAPI *wglSwapBuffers_)(int64_t);
 void plat_swap(void) {
+  if (soft) {  // the frame, top row first, as a 32-bit DIB (bytes B, G, R, x)
+    static int32_t (WINAPI *blit)(int64_t, int32_t, int32_t, uint32_t, uint32_t, int32_t, int32_t, uint32_t, uint32_t, const void *, const void *, uint32_t);
+    if (!blit) blit = GetProcAddress(LoadLibraryA("gdi32.dll"), "SetDIBitsToDevice");
+    const uint32_t *px = softgl_frame();
+    struct { uint32_t size; int32_t w, h; uint16_t planes, bits; uint32_t compression, image, xppm, yppm, used, important; } bi = {0};
+    bi.size = sizeof bi; bi.w = width_; bi.h = -height_; bi.planes = 1; bi.bits = 32;
+    if (blit && width_ > 0 && height_ > 0) blit(hdc, 0, 0, width_, height_, 0, 0, 0, height_, px, &bi, 0);
+    return;
+  }
   if (!wglSwapBuffers_) wglSwapBuffers_ = GetProcAddress(opengl32, "wglSwapBuffers");
   wglSwapBuffers_(hdc);
 }
@@ -357,6 +375,7 @@ void plat_swap(void) {
 // GL 1.1 comes from opengl32.dll itself; anything newer (shaders, WGL extensions) from the driver, which may return
 // 1, 2, 3 or -1 for a name it lacks.
 void *plat_gl(const char *name) {
+  if (soft) return softgl_proc(name);
   if (!opengl32) return 0;
   void *p = GetProcAddress(opengl32, name);
   if (!p && wglGetProcAddress_) {
