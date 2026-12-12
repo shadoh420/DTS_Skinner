@@ -191,9 +191,11 @@ hides them and any players or AI players, as the page's. The panel also steps th
 `SKINNER_NO_SHADERS=1` also draws maps without the shader: plain linear fog and no point lights.
 
 `SKINNER_SOFTGL=1` draws with the built-in software renderer (`src/softgl.c`) instead of `opengl32.dll`: the GL 1.1
-subset the app uses, rasterized on every core (`SKINNER_SOFTGL_THREADS=N` caps it), copied to the window with GDI. It
-has no shaders, so maps take the no-shader path above. It is meant for machines without a GL driver; on Linux it is
-always used.
+subset the app uses, rasterized on every core (`SKINNER_SOFTGL_THREADS=N` caps it), copied to the window with GDI,
+with GL 1.3's second texture unit for building lightmaps. It compiles no GLSL: it draws the map shader itself, in C
+(lightmaps, the haze by distance, point lights), and the model view takes its per-vertex light instead of the
+per-pixel shader (on average under 1/255 apart). It is meant for machines without a GL driver; on Linux it is always
+used.
 
 A model inside a volume is named `volume|member`, as `--list` prints it. `SKINNER_NO_MSAA=1` and
 `SKINNER_NO_SHADERS=1` turn those off; for tests, `SKINNER_NO_COMBINE=1` forces the plain GL 1.1 light,
@@ -252,8 +254,6 @@ server (PipeWire, PulseAudio) is holding it, there is no sound.
 Characters the VGA font lacks (accents, CJK, symbols) are drawn from the TrueType/OpenType files in
 `/usr/share/fonts`, `/usr/local/share/fonts`, `~/.local/share/fonts` and `~/.fonts`, monospaced faces first; with no
 font files there they show as `?`.
-
-Not on Linux yet: the shader's per-pixel and point lights (the software renderer has no shaders).
 
 ## Not ported yet
 
