@@ -84,6 +84,12 @@ static int max_request, image_msb, min_kc, kpk, nkeys;
 static uint32_t *keysyms;
 static int keymap_stale;
 static uint32_t a_protocols, a_delete, a_net_name, a_utf8, a_state, a_fullscreen, a_active, a_user_time;
+// Drag and drop (XDND, version 5): the dragging program's window while one is over ours, whether it offers
+// text/uri-list, and the fetch of its drop (1: the data is in our XdndSelection property, -1: refused).
+static uint32_t a_xdnd_aware, a_xdnd_enter, a_xdnd_position, a_xdnd_status, a_xdnd_leave, a_xdnd_drop, a_xdnd_finished,
+    a_xdnd_selection, a_xdnd_copy, a_uri_list, dnd_source;
+static int dnd_ok, dnd_fetch;
+static char dropped[1024];
 
 static uint32_t u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }  // the server answers in our order
 static uint16_t u16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
@@ -168,6 +174,15 @@ static void walk_home(void) {  // the pointer back to the hold point, so the nex
   xsend(q, sizeof q);
 }
 
+// XdndStatus (l1 accept, l4 action) or XdndFinished (l1 accepted, l2 action) to the window dragging over ours.
+static void dnd_send(uint32_t type, uint32_t l1, uint32_t l2, uint32_t l4) {
+  uint32_t q[11] = {head32(25, 0, 11), dnd_source, 0};  // SendEvent to the source window's owner, no event mask
+  uint8_t *e = (uint8_t *)(q + 3);
+  e[0] = 33; e[1] = 32;
+  uint32_t body[7] = {dnd_source, type, win, l1, l2, 0, l4};
+  memcpy(e + 4, body, 28);
+  xsend(q, sizeof q);
+}
 static void x_event(const uint8_t *p, const uint8_t *next) {
   int code = p[0] & 0x7f, x = (int16_t)u16(p + 24), y = (int16_t)u16(p + 26), state = u16(p + 28);
   switch (code) {
@@ -218,8 +233,29 @@ static void x_event(const uint8_t *p, const uint8_t *next) {
     case 22:  // ConfigureNotify
       if (u32(p + 8) == win) resized(u16(p + 20), u16(p + 22));
       return;
-    case 33:  // ClientMessage: the window manager's close button
-      if (u32(p + 8) == a_protocols && u32(p + 12) == a_delete) { PlatEvent e = {0}; e.type = EV_QUIT; push(e); }
+    case 33: {  // ClientMessage: the window manager's close button, or a drag and drop
+      uint32_t type = u32(p + 8), l0 = u32(p + 12), l1 = u32(p + 16);
+      if (type == a_protocols && l0 == a_delete) { PlatEvent e = {0}; e.type = EV_QUIT; push(e); }
+      else if (type == a_xdnd_enter) {  // l1 bit 0: more than the three types listed here (then take it on trust)
+        dnd_source = l0;
+        dnd_ok = (l1 & 1) || u32(p + 20) == a_uri_list || u32(p + 24) == a_uri_list || u32(p + 28) == a_uri_list;
+      } else if (type == a_xdnd_position && l0 == dnd_source) {
+        dnd_send(a_xdnd_status, dnd_ok, 0, dnd_ok ? a_xdnd_copy : 0);  // empty rectangle: keep sending positions
+      } else if (type == a_xdnd_leave && l0 == dnd_source) {
+        dnd_source = 0;
+      } else if (type == a_xdnd_drop && l0 == dnd_source) {
+        if (dnd_ok) {  // ConvertSelection: the data, as text/uri-list, into our window's XdndSelection property
+          uint32_t q[6] = {head32(24, 0, 6), win, a_xdnd_selection, a_uri_list, a_xdnd_selection, u32(p + 20)};
+          xsend(q, sizeof q);
+        } else {
+          dnd_send(a_xdnd_finished, 0, 0, 0);
+          dnd_source = 0;
+        }
+      }
+      return;
+    }
+    case 31:  // SelectionNotify: the drop's data has arrived (property None: the source refused)
+      if (u32(p + 8) == win && u32(p + 12) == a_xdnd_selection) dnd_fetch = u32(p + 20) ? 1 : -1;
       return;
     case 34:  // MappingNotify: the keyboard layout changed
       if (p[4] == 1) keymap_stale = 1;
@@ -418,6 +454,10 @@ static int x11_open(const char *title, int w, int h, char *err, int errlen) {
   a_net_name = atom("_NET_WM_NAME"); a_utf8 = atom("UTF8_STRING");
   a_state = atom("_NET_WM_STATE"); a_fullscreen = atom("_NET_WM_STATE_FULLSCREEN");
   a_active = atom("_NET_ACTIVE_WINDOW"); a_user_time = atom("_NET_WM_USER_TIME");
+  a_xdnd_aware = atom("XdndAware"); a_xdnd_enter = atom("XdndEnter"); a_xdnd_position = atom("XdndPosition");
+  a_xdnd_status = atom("XdndStatus"); a_xdnd_leave = atom("XdndLeave"); a_xdnd_drop = atom("XdndDrop");
+  a_xdnd_finished = atom("XdndFinished"); a_xdnd_selection = atom("XdndSelection");
+  a_xdnd_copy = atom("XdndActionCopy"); a_uri_list = atom("text/uri-list");
   load_keymap();
 
   win = xid();
@@ -427,6 +467,8 @@ static int x11_open(const char *title, int w, int h, char *err, int errlen) {
   uint32_t one = a_delete;
   set_prop(a_protocols, 4, 32, &one, 1);  // ATOM
   set_prop(67, 31, 8, "dts-skinner\0DTS Skinner", 24);  // WM_CLASS
+  uint32_t xdnd_version = 5;
+  set_prop(a_xdnd_aware, 4, 32, &xdnd_version, 1);  // ATOM: files may be dropped on the window
   x_title(title);
   if (quiet) { uint32_t zero = 0; set_prop(a_user_time, 6, 32, &zero, 1); }  // CARDINAL 0: map without taking focus
   gc = xid();
@@ -476,11 +518,43 @@ static void x11_swap(void) {
   }
 }
 
+// The first local file of a text/uri-list ("file:///path" or "file://host/path", %XX escapes, CRLF between lines).
+static int uri_path(const char *s, int n, char *out, int len) {
+  for (const char *end = s + n, *eol; s < end; s = eol + 1) {
+    if (!(eol = memchr(s, '\n', end - s))) eol = end;
+    if (eol - s <= 7 || strncmp(s, "file://", 7)) continue;  // a comment, or not a file
+    const char *c = s + 7;
+    while (c < eol && *c != '/') c++;  // past a host name, if any
+    int o = 0;
+    for (unsigned h; c < eol && *c != '\r' && o < len - 1; c++)
+      if (*c == '%' && eol - c > 2 && sscanf(c + 1, "%2x", &h) == 1) out[o++] = (char)h, c += 2;
+      else out[o++] = *c;
+    out[o] = 0;
+    return o > 0;
+  }
+  return 0;
+}
+// Outside x_pump (it asks the server and waits): read the drop's data, queue EV_DROP, tell the source we are done.
+static void dnd_finish(void) {
+  int ok = 0;
+  if (dnd_fetch > 0) {
+    uint32_t q[6] = {head32(20, 1, 6), win, a_xdnd_selection, 0, 0, 4096};  // GetProperty, delete it; any type, 16 KB
+    xsend(q, sizeof q);
+    uint8_t *r = x_reply();
+    if (r && r[1] == 8) ok = uri_path((const char *)r + 32, (int)u32(r + 16), dropped, sizeof dropped);
+    free(r);
+  }
+  dnd_fetch = 0;
+  if (ok) { PlatEvent e = {0}; e.type = EV_DROP; push(e); }
+  if (dnd_source) dnd_send(a_xdnd_finished, ok, ok ? a_xdnd_copy : 0, 0);
+  dnd_source = 0;
+}
 static int x11_poll(int wait) {
   for (;;) {
     while (xread(0) > 0) {}
     x_pump(0);
     if (keymap_stale) load_keymap();
+    if (dnd_fetch) dnd_finish();
     if (head != tail || !wait) return 0;
     if (xread(-1) < 0) { PlatEvent e = {0}; e.type = EV_QUIT; push(e); return 0; }
   }
@@ -922,7 +996,7 @@ void plat_post_wheel(float notches, int x, int y) {
 }
 void plat_post_close(void) { PlatEvent e = {0}; e.type = EV_QUIT; push(e); }
 void plat_post_char(int ch) { PlatEvent e = {0}; e.type = EV_CHAR; e.ch = ch; e.mods = mods(); push(e); }
-const char *plat_dropped(void) { return ""; }  // ponytail: no drag and drop yet (XDND)
+const char *plat_dropped(void) { return dropped; }  // X11 only: the framebuffer has nothing to drag from
 
 // ---- sound out: the kernel's ALSA PCM interface on /dev/snd (no libasound), four periods of 1024 frames ----
 // ponytail: the hardware device itself, so no resampling (a device without 44.1 kHz 16-bit stereo stays silent) and

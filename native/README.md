@@ -241,14 +241,15 @@ software renderer above, in one of two ways, chosen with `--video` (or `SKINNER_
 
 File, folder and colour dialogs use `zenity` or `kdialog` when one is installed (X11 only), and paste uses `xclip`,
 `xsel` or `wl-paste`; without them messages go to stderr and confirmations answer no. Shared data and settings live in
-`~/DTS-Skinner` (as the web app's `tools/local_data.py` puts them when there is no `LOCALAPPDATA`).
+`~/DTS-Skinner` (as the web app's `tools/local_data.py` puts them when there is no `LOCALAPPDATA`). On X11 a file
+dragged from a file manager onto the window opens as on Windows (the XDND protocol; the first local file of a drop).
 
 Sound goes straight to the kernel's ALSA device (`/dev/snd/pcmCxDyp`, no libasound): the first playback device that
 is not HDMI, or the one `SKINNER_AUDIO` names. It needs access to it (the `audio` group) and an unmuted mixer, and
 the device must take 44.1 kHz 16-bit stereo. The device is held only while something plays; if a desktop's sound
 server (PipeWire, PulseAudio) is holding it, there is no sound.
 
-Not on Linux yet: drag and drop, system-font glyphs for characters the VGA font lacks, and the shader's
+Not on Linux yet: system-font glyphs for characters the VGA font lacks, and the shader's
 per-pixel and point lights (the software renderer has no shaders).
 
 ## Not ported yet
