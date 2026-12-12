@@ -8853,8 +8853,9 @@ static int run(int argc, char **argv) {
           type("Was 1 ok");
           map_step = frame + 4;
         } else if (map_phase == 5) {  // still focused after frames with W held; then Esc blurs and saves
-          // the posted W and 2 presses arrive as typed characters too, after the text, as a keyboard's would
-          check(V.note == "Was 1 okw2" && !memcmp(note_eye, V.target, sizeof note_eye) && note_angles[0] == V.theta && note_angles[1] == V.phi,
+          // the posted W and 2 presses arrive as typed characters too: on Windows after the text (TranslateMessage
+          // queues their WM_CHARs behind it), on Linux in order
+          check((V.note == "Was 1 okw2" || V.note == "w2Was 1 ok") && !memcmp(note_eye, V.target, sizeof note_eye) && note_angles[0] == V.theta && note_angles[1] == V.phi,
                 "typing on a map types (\"" + V.note + "\") and moves nothing");
           plat_post_key('W', 0);
           plat_post_key(KEY_ESCAPE, 1);
@@ -8865,7 +8866,7 @@ static int run(int argc, char **argv) {
           std::string err, found;
           read_notes(notes, err);
           for (auto &n : notes.a) if (n.get("page")->s == "/maps/t1/" && n.get("subject")->s == V.note_subject) found = n.get("text")->s;
-          check(V.focus == 0 && found == "Was 1 okw2" && V.note_status == "Saved", "Esc saves the map's note (" + V.note_status + err + ")");
+          check(V.focus == 0 && (found == "Was 1 okw2" || found == "w2Was 1 ok") && V.note_status == "Saved", "Esc saves the map's note (" + V.note_status + err + ")");
           click(V.boxes[F_NOTE]);  // emptied, then Esc: removed
           for (size_t i = u8len(found); i--;) plat_post_char(8);
           plat_post_key(KEY_ESCAPE, 1);

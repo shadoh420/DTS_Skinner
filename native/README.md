@@ -249,8 +249,11 @@ is not HDMI, or the one `SKINNER_AUDIO` names. It needs access to it (the `audio
 the device must take 44.1 kHz 16-bit stereo. The device is held only while something plays; if a desktop's sound
 server (PipeWire, PulseAudio) is holding it, there is no sound.
 
-Not on Linux yet: system-font glyphs for characters the VGA font lacks, and the shader's
-per-pixel and point lights (the software renderer has no shaders).
+Characters the VGA font lacks (accents, CJK, symbols) are drawn from the TrueType/OpenType files in
+`/usr/share/fonts`, `/usr/local/share/fonts`, `~/.local/share/fonts` and `~/.fonts`, monospaced faces first; with no
+font files there they show as `?`.
+
+Not on Linux yet: the shader's per-pixel and point lights (the software renderer has no shaders).
 
 ## Not ported yet
 
