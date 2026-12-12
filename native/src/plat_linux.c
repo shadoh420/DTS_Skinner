@@ -94,6 +94,8 @@ static uint32_t a_protocols, a_delete, a_net_name, a_utf8, a_state, a_fullscreen
 static uint32_t a_xdnd_aware, a_xdnd_enter, a_xdnd_position, a_xdnd_status, a_xdnd_leave, a_xdnd_drop, a_xdnd_finished,
     a_xdnd_selection, a_xdnd_copy, a_uri_list, dnd_source;
 static int dnd_ok, dnd_fetch;
+static uint32_t a_clipboard, a_incr;
+static int paste_state;  // plat_clipboard: 1 waiting for the owner, 2 the text is in our property, -1 none
 static char dropped[1024];
 
 static uint32_t u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }  // the server answers in our order
@@ -261,6 +263,7 @@ static void x_event(const uint8_t *p, const uint8_t *next) {
     }
     case 31:  // SelectionNotify: the drop's data has arrived (property None: the source refused)
       if (u32(p + 8) == win && u32(p + 12) == a_xdnd_selection) dnd_fetch = u32(p + 20) ? 1 : -1;
+      else if (u32(p + 8) == win && u32(p + 12) == a_clipboard && paste_state == 1) paste_state = u32(p + 20) ? 2 : -1;
       return;
     case 34:  // MappingNotify: the keyboard layout changed
       if (p[4] == 1) keymap_stale = 1;
@@ -463,6 +466,7 @@ static int x11_open(const char *title, int w, int h, char *err, int errlen) {
   a_xdnd_status = atom("XdndStatus"); a_xdnd_leave = atom("XdndLeave"); a_xdnd_drop = atom("XdndDrop");
   a_xdnd_finished = atom("XdndFinished"); a_xdnd_selection = atom("XdndSelection");
   a_xdnd_copy = atom("XdndActionCopy"); a_uri_list = atom("text/uri-list");
+  a_clipboard = atom("CLIPBOARD"); a_incr = atom("INCR");
   load_keymap();
 
   win = xid();
@@ -944,9 +948,34 @@ int plat_pick_color(unsigned *rgb) {
   if (out[0] == '#' && strlen(out) == 7) { *rgb = strtoul(out + 1, 0, 16) & 0xffffff; return 1; }
   return 0;
 }
-int plat_clipboard(char *out, int len) {  // ponytail: borrows xclip, xsel or wl-paste; the X selection protocol itself later
-  const char *a[] = {"xclip", "-o", "-selection", "clipboard", 0}, *b[] = {"xsel", "-ob", 0}, *c[] = {"wl-paste", "-n", 0};
-  return run(a, out, len) == 1 || run(b, out, len) == 1 || run(c, out, len) == 1;
+// Paste: the CLIPBOARD selection as UTF8_STRING, converted by its owner into our window's CLIPBOARD property (an
+// owner that does not answer within a second counts as empty). ponytail: no INCR transfers, so at most ~64 KB (the
+// reply buffer), and none on the framebuffer.
+int plat_clipboard(char *out, int len) {
+  if (backend != X11 || len < 2) return 0;
+  uint32_t q[6] = {head32(24, 0, 6), win, a_clipboard, a_utf8, a_clipboard, 0};  // ConvertSelection, CurrentTime
+  xsend(q, sizeof q);
+  paste_state = 1;
+  for (double end = plat_time() + 1; paste_state == 1;) {
+    x_pump(0);  // other events meanwhile are queued as usual
+    int ms = (int)((end - plat_time()) * 1000);
+    if (paste_state != 1 || ms <= 0 || xread(ms) < 0) break;
+  }
+  int n = 0;
+  if (paste_state == 2) {
+    uint32_t words = (len - 1 + 3) / 4 < 16000 ? (len - 1 + 3) / 4 : 16000;
+    uint32_t g[6] = {head32(20, 1, 6), win, a_clipboard, 0, 0, words};  // GetProperty, deleting it; any type
+    xsend(g, sizeof g);
+    uint8_t *r = x_reply();
+    if (r && r[1] == 8 && u32(r + 8) != a_incr) {
+      n = (int)u32(r + 16) < len - 1 ? (int)u32(r + 16) : len - 1;
+      memcpy(out, r + 32, n);
+    }
+    free(r);
+  }
+  paste_state = 0;
+  out[n] = 0;
+  return n > 0;
 }
 // System fonts for the characters the VGA font lacks: TrueType/OpenType files under the usual font folders (no
 // fontconfig), plain monospaced faces first as Windows asks for Consolas, each opened on first need. The first face

@@ -239,8 +239,8 @@ software renderer above, in one of two ways, chosen with `--video` (or `SKINNER_
   back in text mode when the app ends or crashes; Ctrl+C or Alt+F4 quits.
 - unset (or `auto`): X11 when the display answers, else the framebuffer.
 
-File, folder and colour dialogs use `zenity` or `kdialog` when one is installed (X11 only), and paste uses `xclip`,
-`xsel` or `wl-paste`; without them messages go to stderr and confirmations answer no. Shared data and settings live in
+File, folder and colour dialogs use `zenity` or `kdialog` when one is installed (X11 only); without them messages go
+to stderr and confirmations answer no. Paste reads the X clipboard itself (up to about 64 KB of text). Shared data and settings live in
 `~/DTS-Skinner` (as the web app's `tools/local_data.py` puts them when there is no `LOCALAPPDATA`). On X11 a file
 dragged from a file manager onto the window opens as on Windows (the XDND protocol; the first local file of a drop).
 
