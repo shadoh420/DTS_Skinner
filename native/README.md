@@ -1,7 +1,8 @@
 # DTS Skinner native (Tribes 1 DTS, Windows and Linux)
 
 One executable, `skinner.exe`, built with Cosmopolitan (cosmocc 3.9.2), for both Windows and Linux. It opens its own
-window (Win32 + OpenGL on Windows; X11 and the built-in software renderer on Linux, see [Linux](#linux)),
+window (Win32 + OpenGL on Windows; X11 or the framebuffer, with the built-in software renderer, on Linux, see
+[Linux](#linux)),
 draws its own UI, and needs no browser, server, Python or runtime. Models, textures, settings and exports stay outside it.
 
 What it does today, for Tribes 1 `.dts` shapes and `.dis` interiors:
@@ -224,12 +225,19 @@ only with `--settings`, and refuse to edit tags, families or notes unless `SKINN
 ## Linux
 
 The same `skinner.exe` runs on x86-64 Linux; it needs no libraries. Where the system hands `MZ` files to Wine or to
-Windows (WSL does), start it through Cosmopolitan's loader: `ape-x86_64.elf skinner.exe ...`. It opens an X11 window,
-speaking the X protocol over the display's socket (no Xlib), and draws with the software renderer above. `--video x11`
-(or `SKINNER_VIDEO=x11`) asks for X11 outright; unset, it is the default. File, folder and colour dialogs use `zenity`
-or `kdialog` when one is installed, and paste uses `xclip`, `xsel` or `wl-paste`; without them messages go to stderr
-and confirmations answer no. Shared data and settings live in `~/DTS-Skinner` (as the web app's `tools/local_data.py`
-puts them when there is no `LOCALAPPDATA`).
+Windows (WSL does), start it through Cosmopolitan's loader: `ape-x86_64.elf skinner.exe ...`. It draws with the
+software renderer above, in one of two ways, chosen with `--video` (or `SKINNER_VIDEO`):
+
+- `x11`: an X11 window, speaking the X protocol over the display's socket (no Xlib).
+- `fb`: the whole screen of the Linux framebuffer (`/dev/fb0`, or `SKINNER_FB=/dev/fbN`), with keys and the mouse read
+  from `/dev/input/event*` (a US layout) and the pointer drawn by the app. It needs read and write access to those
+  devices (the `video` and `input` groups, or root), and is meant for a console without a desktop. The console is put
+  back in text mode when the app ends or crashes; Ctrl+C or Alt+F4 quits.
+- unset (or `auto`): X11 when the display answers, else the framebuffer.
+
+File, folder and colour dialogs use `zenity` or `kdialog` when one is installed (X11 only), and paste uses `xclip`,
+`xsel` or `wl-paste`; without them messages go to stderr and confirmations answer no. Shared data and settings live in
+`~/DTS-Skinner` (as the web app's `tools/local_data.py` puts them when there is no `LOCALAPPDATA`).
 
 Not on Linux yet: sound, drag and drop, system-font glyphs for characters the VGA font lacks, and the shader's
 per-pixel and point lights (the software renderer has no shaders).

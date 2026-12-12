@@ -1,5 +1,6 @@
-// Linux and the BSDs: one window on X11, spoken over its socket (no Xlib). The software GL (softgl.c) draws every
-// frame. SKINNER_VIDEO (or --video): x11, or unset (auto).
+// Linux and the BSDs: one window on X11, spoken over its socket (no Xlib), or the whole screen on the Linux
+// framebuffer (/dev/fb0, keys and mouse from /dev/input/event*). The software GL (softgl.c) draws every frame.
+// SKINNER_VIDEO (or --video): x11, fb, or unset for X11 when $DISPLAY answers and the framebuffer when not.
 #define PLAT_PREFIX lin
 #include "plat_rename.h"
 #include "plat.h"
@@ -8,20 +9,24 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <poll.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 #include <wctype.h>
 
-enum { NONE, X11 };
+enum { NONE, X11, FB };
 static int backend, width_, height_, mouse_x, mouse_y, quiet, walking, walk_x, walk_y, focused = 1;
 static int shift_, ctrl_, alt_, caps_;
 static PlatEvent queue[256];
@@ -479,23 +484,253 @@ static int x11_poll(int wait) {
   }
 }
 
+// ---- framebuffer ----
+struct FbBit { uint32_t offset, length, msb_right; };
+struct FbVar {  // struct fb_var_screeninfo
+  uint32_t xres, yres, xres_virtual, yres_virtual, xoffset, yoffset, bits_per_pixel, grayscale;
+  struct FbBit red, green, blue, transp;
+  uint32_t rest[20];  // nonstd through reserved: 160 bytes in all
+};
+struct FbFix {  // struct fb_fix_screeninfo
+  char id[16];
+  unsigned long smem_start;
+  uint32_t smem_len, type, type_aux, visual;
+  uint16_t xpanstep, ypanstep, ywrapstep;
+  uint32_t line_length;
+  unsigned long mmio_start;
+  uint32_t mmio_len, accel;
+  uint16_t capabilities, reserved[2];
+};
+struct InputEvent { struct timeval time; uint16_t type, code; int32_t value; };
+static uint8_t *fb;
+static size_t fb_len;
+static int fb_stride, fb_bpp, tty = -1, tty_graphics, tty_raw, ev[64], nev, abs_lo[64][2], abs_hi[64][2], rel_x, rel_y, moved;
+static struct FbVar var;
+static struct termios tio;
+static volatile sig_atomic_t interrupted;
+
+static void fb_restore(void) {  // the console back as it was: text mode, echo, no keys left over for the shell
+  if (tty < 0) return;
+  if (tty_graphics) ioctl(tty, 0x4B3A, 0);  // KDSETMODE KD_TEXT
+  if (tty_raw) { tcflush(tty, TCIFLUSH); tcsetattr(tty, TCSANOW, &tio); }
+  tty_graphics = tty_raw = 0;
+}
+static void fb_signal(int sig) {
+  if (sig == SIGINT && !interrupted) { interrupted = 1; return; }  // the first Ctrl+C asks the app to close
+  fb_restore();
+  signal(sig, SIG_DFL);
+  raise(sig);
+}
+
+static int fb_open(char *err, int errlen) {
+  const char *path = getenv("SKINNER_FB");
+  if (!path || !*path) path = "/dev/fb0";
+  int fd = open(path, O_RDWR);
+  if (fd < 0) { snprintf(err, errlen, "can't open %s: %s (needs the video group, or root)", path, strerror(errno)); return -1; }
+  struct FbFix fix;
+  if (ioctl(fd, 0x4600, &var) || ioctl(fd, 0x4602, &fix)) { snprintf(err, errlen, "%s is not a framebuffer", path); close(fd); return -1; }
+  if (var.bits_per_pixel != 32 && var.bits_per_pixel != 16) { snprintf(err, errlen, "%s has %d bits a pixel (32 or 16 work)", path, var.bits_per_pixel); close(fd); return -1; }
+  fb_len = fix.smem_len;
+  fb = mmap(0, fb_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  close(fd);
+  if (fb == MAP_FAILED) { snprintf(err, errlen, "can't map %s: %s", path, strerror(errno)); fb = 0; return -1; }
+  fb_stride = fix.line_length;
+  fb_bpp = var.bits_per_pixel / 8;
+  fb += (size_t)var.yoffset * fb_stride + (size_t)var.xoffset * fb_bpp;  // the visible page
+  // The console stops drawing (KD_GRAPHICS) and stops echoing keys; both come back on exit, on a crash, on Ctrl+C.
+  tty = open("/dev/tty", O_RDWR);
+  if (tty >= 0) {
+    if (!ioctl(tty, 0x4B3A, 1)) tty_graphics = 1;  // KDSETMODE KD_GRAPHICS
+    if (!tcgetattr(tty, &tio)) {
+      struct termios raw = tio;
+      raw.c_lflag &= ~(ICANON | ECHO);
+      tty_raw = !tcsetattr(tty, TCSANOW, &raw);
+    }
+  }
+  atexit(fb_restore);
+  struct sigaction sa = {0};
+  sa.sa_handler = fb_signal;
+  int sigs[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT};
+  for (int i = 0; i < (int)(sizeof sigs / sizeof *sigs); i++) sigaction(sigs[i], &sa, 0);
+  for (int i = 0; i < 64; i++) {  // every input device: keyboards, mice, touchpads and tablets alike
+    char name[32];
+    snprintf(name, sizeof name, "/dev/input/event%d", i);
+    int e = open(name, O_RDONLY | O_NONBLOCK);
+    if (e < 0) continue;
+    for (int axis = 0; axis < 2; axis++) {  // EVIOCGABS: an absolute pointer's range
+      int32_t info[6] = {0};
+      if (!ioctl(e, 0x80184540 + axis, info) && info[2] > info[1]) { abs_lo[nev][axis] = info[1]; abs_hi[nev][axis] = info[2]; }
+    }
+    ev[nev++] = e;
+  }
+  if (!nev) fprintf(stderr, "framebuffer: no readable /dev/input/event* (needs the input group, or root): no keys or mouse\n");
+  mouse_x = var.xres / 2; mouse_y = var.yres / 2;
+  width_ = height_ = 0;
+  resized(var.xres, var.yres);
+  return 0;
+}
+
+static const char ARROW[16][12] = {
+  "X          ", "XX         ", "X.X        ", "X..X       ", "X...X      ", "X....X     ", "X.....X    ", "X......X   ",
+  "X.......X  ", "X........X ", "X.....XXXXX", "X..X..X    ", "X.X X..X   ", "XX  X..X   ", "X    X..X  ", "     XXXX  "};
+static void fb_put(uint8_t *at, uint32_t c) {  // 0xAARRGGBB into the screen's pixel format
+  if (fb_bpp == 4 && var.red.offset == 16 && var.green.offset == 8 && var.blue.offset == 0) { memcpy(at, &c, 4); return; }
+  uint32_t r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+  uint32_t v = (r >> (8 - var.red.length)) << var.red.offset | (g >> (8 - var.green.length)) << var.green.offset |
+               (b >> (8 - var.blue.length)) << var.blue.offset;
+  memcpy(at, &v, fb_bpp);
+}
+static void fb_swap(void) {
+  const uint32_t *px = softgl_frame();
+  for (int y = 0; y < height_; y++) {
+    uint8_t *row = fb + (size_t)y * fb_stride;
+    const uint32_t *src = px + (size_t)y * width_;
+    if (fb_bpp == 4 && var.red.offset == 16 && var.green.offset == 8 && var.blue.offset == 0) memcpy(row, src, 4 * (size_t)width_);
+    else for (int x = 0; x < width_; x++) fb_put(row + x * fb_bpp, src[x]);
+  }
+  if (walking) return;
+  for (int y = 0; y < 16; y++)  // the pointer, drawn over the frame
+    for (int x = 0; x < 11; x++) {
+      char c = ARROW[y][x];
+      int sx = mouse_x + x, sy = mouse_y + y;
+      if (c != ' ' && sx < width_ && sy < height_) fb_put(fb + (size_t)sy * fb_stride + sx * fb_bpp, c == 'X' ? 0xff000000 : 0xffffffff);
+    }
+}
+
+// Linux key codes (input-event-codes.h) to Windows virtual keys, and a US layout's characters.
+static int linux_vk(int code) {
+  static const char row1[] = "1234567890", row2[] = "QWERTYUIOP", row3[] = "ASDFGHJKL", row4[] = "ZXCVBNM";
+  if (code >= 2 && code <= 11) return row1[code - 2];
+  if (code >= 16 && code <= 25) return row2[code - 16];
+  if (code >= 30 && code <= 38) return row3[code - 30];
+  if (code >= 44 && code <= 50) return row4[code - 44];
+  if (code >= 59 && code <= 68) return 0x70 + code - 59;  // F1-F10
+  switch (code) {
+    case 1: return KEY_ESCAPE;
+    case 12: return 0xbd;
+    case 13: return 0xbb;
+    case 14: return 8;
+    case 15: return 9;
+    case 26: return 0xdb;
+    case 27: return 0xdd;
+    case 28: case 96: return KEY_ENTER;
+    case 29: case 97: return 17;
+    case 39: return 0xba;
+    case 40: return 0xde;
+    case 41: return KEY_BACKQUOTE;
+    case 42: case 54: return KEY_SHIFT;
+    case 43: return 0xdc;
+    case 51: return 0xbc;
+    case 52: return 0xbe;
+    case 53: return 0xbf;
+    case 56: case 100: return KEY_ALT;
+    case 57: return ' ';
+    case 87: return 0x7a;
+    case 88: return 0x7b;
+    case 102: return 0x24;
+    case 103: return KEY_UP;
+    case 104: return 0x21;
+    case 105: return KEY_LEFT;
+    case 106: return KEY_RIGHT;
+    case 107: return 0x23;
+    case 108: return KEY_DOWN;
+    case 109: return 0x22;
+    case 110: return 0x2d;
+    case 111: return 0x2e;
+  }
+  return 0;
+}
+static int linux_char(int code) {
+  static const char plain[] = "\0\0331234567890-=\b\tqwertyuiop[]\r\0asdfghjkl;'`\0\\zxcvbnm,./\0\0\0 ";
+  static const char shifted[] = "\0\033!@#$%^&*()_+\b\tQWERTYUIOP{}\r\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0\0\0 ";
+  if (code == 96) return 13;
+  if (code < 0 || code >= (int)sizeof plain - 1) return 0;
+  int c = (unsigned char)(shift_ ? shifted : plain)[code];
+  if (caps_ && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) c ^= 0x20;
+  return c;
+}
+
+static void fb_input(int dev, const struct InputEvent *e) {
+  if (e->type == 1 && e->code >= 0x110 && e->code <= 0x112) {  // BTN_LEFT, BTN_RIGHT, BTN_MIDDLE
+    if (!quiet) mouse(e->value ? EV_MOUSEDOWN : EV_MOUSEUP, e->code - 0x110, mouse_x, mouse_y);
+  } else if (e->type == 1 && e->code == 0x14a) {  // BTN_TOUCH: a tap is a left click
+    if (!quiet) mouse(e->value ? EV_MOUSEDOWN : EV_MOUSEUP, 0, mouse_x, mouse_y);
+  } else if (e->type == 1 && e->code < 0x100) {  // a key: 1 down, 2 held (repeats), 0 up
+    if (quiet) return;
+    if (e->code == 58 && e->value == 1) caps_ = !caps_;
+    if (e->code == 62 && e->value && alt_) { PlatEvent q = {0}; q.type = EV_QUIT; push(q); return; }  // Alt+F4
+    int vk = linux_vk(e->code);
+    if (vk) key(vk, e->value != 0, linux_char(e->code));
+  } else if (e->type == 2) {  // relative: REL_X, REL_Y, REL_WHEEL
+    if (e->code == 0) rel_x += e->value, moved = 1;
+    else if (e->code == 1) rel_y += e->value, moved = 1;
+    else if (e->code == 8 && !quiet) {
+      PlatEvent q = {0};
+      q.type = EV_WHEEL; q.wheel = e->value; q.x = mouse_x; q.y = mouse_y; q.mods = mods();
+      push(q);
+    }
+  } else if (e->type == 3 && e->code < 2 && abs_hi[dev][e->code] > abs_lo[dev][e->code]) {  // absolute: ABS_X, ABS_Y
+    int size = e->code ? height_ : width_;
+    int to = (int)((int64_t)(e->value - abs_lo[dev][e->code]) * (size - 1) / (abs_hi[dev][e->code] - abs_lo[dev][e->code]));
+    if (e->code) rel_y += to - mouse_y; else rel_x += to - mouse_x;
+    moved = 1;
+  } else if (e->type == 0 && moved && !quiet) {  // SYN_REPORT: one move for all axes
+    moved = 0;
+    if (walking) {  // a delta from the hold point; the pointer stays there
+      mouse(EV_MOUSEMOVE, 0, walk_x + rel_x, walk_y + rel_y);
+      mouse_x = walk_x; mouse_y = walk_y;
+    } else {
+      int x = mouse_x + rel_x, y = mouse_y + rel_y;
+      mouse(EV_MOUSEMOVE, 0, x < 0 ? 0 : x >= width_ ? width_ - 1 : x, y < 0 ? 0 : y >= height_ ? height_ - 1 : y);
+    }
+    rel_x = rel_y = 0;
+  }
+}
+static void fb_poll(int wait) {
+  struct pollfd p[64];
+  for (;;) {
+    for (int i = 0; i < nev; i++) {
+      struct InputEvent e[64];
+      ssize_t k;
+      while ((k = read(ev[i], e, sizeof e)) > 0)
+        for (int j = 0; j < k / (int)sizeof *e; j++) fb_input(i, &e[j]);
+    }
+    if (interrupted == 1) { interrupted = 2; PlatEvent q = {0}; q.type = EV_QUIT; push(q); }
+    if (head != tail || !wait) return;
+    for (int i = 0; i < nev; i++) p[i] = (struct pollfd){ev[i], POLLIN, 0};
+    poll(p, nev, nev ? -1 : 100);
+  }
+}
+
 // ---- the platform layer ----
 void plat_quiet(int on) { quiet = on; }
 
 int plat_open(const char *title, int width, int height, char *err, int errlen) {
   const char *want = getenv("SKINNER_VIDEO");
-  char xerr[256] = "";
-  if (!want || !*want || !strcmp(want, "auto") || !strcmp(want, "x11")) {
+  char xerr[256] = "", fberr[256] = "";
+  if (!want || !*want || !strcmp(want, "auto")) {
+    if (!x11_open(title, width, height, xerr, sizeof xerr)) { backend = X11; return 0; }
+    if (!fb_open(fberr, sizeof fberr)) { backend = FB; return 0; }
+    snprintf(err, errlen, "no X11 (%s) and no framebuffer (%s)", xerr, fberr);
+    return -1;
+  }
+  if (!strcmp(want, "x11")) {
     if (!x11_open(title, width, height, xerr, sizeof xerr)) { backend = X11; return 0; }
     snprintf(err, errlen, "X11: %s", xerr);
     return -1;
   }
-  snprintf(err, errlen, "--video %s: use x11 or auto", want);
+  if (!strcmp(want, "fb")) {
+    if (!fb_open(fberr, sizeof fberr)) { backend = FB; return 0; }
+    snprintf(err, errlen, "framebuffer: %s", fberr);
+    return -1;
+  }
+  snprintf(err, errlen, "--video %s: use x11, fb or auto", want);
   return -1;
 }
 
 int plat_poll(PlatEvent *event, int wait) {
   if (backend == X11) x11_poll(wait);
+  else if (backend == FB) fb_poll(wait);
   if (head == tail) return 0;
   *event = queue[head];
   head = (head + 1) % 256;
@@ -505,6 +740,7 @@ int plat_poll(PlatEvent *event, int wait) {
 void plat_size(int *w, int *h) { *w = width_; *h = height_; }
 void plat_swap(void) {
   if (backend == X11) x11_swap();
+  else if (backend == FB) fb_swap();
 }
 void *plat_gl(const char *name) { return softgl_proc(name); }
 int plat_msaa(void) { return 0; }
@@ -516,10 +752,11 @@ double plat_time(void) {
 }
 void plat_close(void) {
   if (backend == X11 && xfd >= 0) { close(xfd); xfd = -1; }
+  if (backend == FB) fb_restore();
   backend = NONE;
 }
 
-// Dialogs: zenity (GNOME) or kdialog (KDE) when they are installed.
+// Dialogs: zenity (GNOME) or kdialog (KDE) when there is a desktop; none on the framebuffer.
 // 1 when the program ran and said yes (exit 0), 0 for no, -1 when it isn't there (or there is no desktop).
 static int run(const char *const *argv, char *out, int len) {
   if (backend != X11) return -1;
